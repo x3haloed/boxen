@@ -1185,7 +1185,8 @@ pub fn execute(
     run.diagnostic(
         Level::Debug,
         "inference.context.loaded",
-        || json!({"elapsed_ms":context_started.elapsed().as_millis()}),
+        || json!({"elapsed_ms":context_started.elapsed().as_millis(),
+            "source_entries":source.entries.len(),"audit_records_indexed":source.audit_records()}),
         || Value::Null,
     );
     let mut system = format!(

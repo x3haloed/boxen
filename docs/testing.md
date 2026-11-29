@@ -171,6 +171,17 @@ python3 scripts/journal-profile.py ./boxen.com --scratch /var/tmp \
   --resident-snapshot-bytes 220000 --wakes 10 --activations 6 --idle-seconds 15
 ```
 
+For long built-in conversations, `--context-audit` seeds retained inference
+messages, boundaries and input-exposure records. The activation benchmark
+measures peak and retained RSS after follow-up activations, then checks exact
+historical record lookup, coverage and recall through the authenticated API.
+
+```sh
+python3 scripts/journal-profile.py ./boxen.com --scratch /var/tmp \
+  --context-audit --residents 1 --runs 120 --events 128 --payload-bytes 20000 \
+  --activations 3 --idle-seconds 2
+```
+
 Run the same command with a native Linux binary for comparison. An archive
 generated immediately before startup can be partly cached. Compare results
 under comparable storage and cache conditions. The script prints JSON with the

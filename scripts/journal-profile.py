@@ -142,7 +142,7 @@ def event(seq, at, kind, data):
                       separators=(",", ":")).encode() + b"\n"
 
 
-def archive(home, owner, residents, runs, rows, payload_bytes, snapshot_bytes):
+def archive(home, owner, residents, runs, rows, payload_bytes, snapshot_bytes, context_audit):
     at = now_ms() - 86_400_000
     resident_frame = {
         "step": 0, "purpose": "workload",
@@ -164,7 +164,9 @@ def archive(home, owner, residents, runs, rows, payload_bytes, snapshot_bytes):
              identity="i" * (snapshot_bytes - snapshot_bytes // 2))
         for resident in residents
     ] if snapshot_bytes else residents
-    record_bytes = 0
+    record_bytes = journal_bytes = 0
+    selected = [f"{hashlib.sha256(f'profile-source-{n}'.encode()).hexdigest()}:2"
+                for n in range(payload_bytes // 68)] if context_audit else []
     for count in range(runs):
         ident = hashlib.sha256(f"profile-run-{count}".encode()).hexdigest()
         resident = snapshots[count % len(snapshots)]
@@ -182,9 +184,53 @@ def archive(home, owner, residents, runs, rows, payload_bytes, snapshot_bytes):
             record["resident"] = resident
         encoded = json.dumps(record).encode() + b"\n"
         (run / "record.json").write_bytes(encoded)
-        (run / "events.jsonl").write_bytes(journal)
+        if context_audit:
+            context_journal = run / "events.jsonl"
+            with context_journal.open("wb") as output:
+                output.write(event(1, at, "status", {"status": "running"}))
+                output.write(event(2, at, "inference_message",
+                                   {"role": "user", "content": f"Retained profile input {count}"}))
+                for seq in range(3, rows):
+                    if seq % 4 == 3:
+                        output.write(event(seq, at, "context_boundary", {
+                            "id": hashlib.sha256(f"profile-boundary-{count}-{seq}".encode()).hexdigest(),
+                            "source_count": 1, "selected": [f"{ident}:2"], "masked": [],
+                            "summary": {"text": "Synthetic retained summary " + "x" * payload_bytes},
+                        }))
+                    else:
+                        output.write(event(seq, at, "context_exposure", {
+                            "selected": selected, "masked": [], "at": at,
+                        }))
+                output.write(event(rows, at, "status", {"status": "completed"}))
+                journal_bytes += output.tell()
+        else:
+            (run / "events.jsonl").write_bytes(journal)
+            journal_bytes += len(journal)
         record_bytes += len(encoded)
-    return len(journal) * runs, record_bytes
+    return journal_bytes, record_bytes
+
+
+def verify_context_archive(operation, resident):
+    historical_run = hashlib.sha256(b"profile-run-0").hexdigest()
+    boundary_id = hashlib.sha256(b"profile-boundary-0-3").hexdigest()
+
+    def context(action, **args):
+        return operation({"op": "context", "thread_id": resident,
+                          "args": {"action": action, **args}})
+
+    by_id = context("record", id=boundary_id)
+    assert by_id == context("record", id=f"{historical_run}:3")
+    if "record" in by_id:
+        assert by_id["record"]["data"]["selected"] == [f"{historical_run}:2"]
+    else:
+        assert by_id["event_id"] == f"{historical_run}:3"
+        assert by_id["next_byte_offset"] > 0
+    coverage = context("coverage", boundary_id=boundary_id)
+    assert coverage["entries"][0]["id"] == f"{historical_run}:2"
+    assert coverage["entries"][0]["state"] == "verbatim"
+    recalled = context("read", id=f"{historical_run}:2", limit=1)
+    assert recalled["entries"][0]["message"]["content"] == "Retained profile input 0"
+
 
 
 def publish_samples(operation, home, count):
@@ -240,6 +286,8 @@ def main():
     parser.add_argument("--events", type=int, default=200, help="Events per synthetic run")
     parser.add_argument("--payload-bytes", type=int, default=500)
     parser.add_argument("--residents", type=int, default=12)
+    parser.add_argument("--context-audit", action="store_true",
+                        help="Use retained context boundaries, exposures and verbatim entries")
     parser.add_argument("--resident-snapshot-bytes", type=int, default=0,
                         help="Bytes of identity and memory retained in each historical record")
     parser.add_argument("--wakes", type=int, default=0,
@@ -253,7 +301,7 @@ def main():
     if platform.system() != "Linux":
         parser.error("This benchmark uses Linux /proc accounting")
     if (min(args.runs, args.residents, args.activations) < 1
-            or args.events < 2 or min(args.payload_bytes, args.wakes) < 0
+            or args.events < (5 if args.context_audit else 2) or min(args.payload_bytes, args.wakes) < 0
             or not 0 <= args.resident_snapshot_bytes <= 1024 * 1024
             or min(args.idle_seconds, args.timeout) <= 0
             or args.events * (args.payload_bytes + 256) > 128 * 1024 * 1024):
@@ -284,7 +332,8 @@ def main():
                     baseline = {"ready_seconds": round(seconds, 3),
                                 "idle": gauge(process, lambda: time.sleep(args.idle_seconds))}
                 size, record_bytes = archive(home, owner, residents, args.runs, args.events,
-                                             args.payload_bytes, args.resident_snapshot_bytes)
+                                             args.payload_bytes, args.resident_snapshot_bytes,
+                                             args.context_audit)
                 with daemon(*settings) as (process, operation, seconds):
                     ready = process_stats(process.pid)
                     idle = gauge(process, lambda: time.sleep(args.idle_seconds))
@@ -293,6 +342,8 @@ def main():
                     latencies = [activate(process, operation, residents[0]["id"], args.timeout)
                                  for _ in range(args.activations)]
                     post = process_stats(process.pid)
+                    if args.context_audit:
+                        verify_context_archive(operation, residents[0]["id"])
             finally:
                 provider.shutdown()
                 worker.join()
@@ -300,7 +351,7 @@ def main():
         "artifact": "ape" if binary.suffix == ".com" else "native",
         "sha256": digest, "architecture": platform.machine(), "kernel": platform.release(),
         "runs": args.runs, "events": args.runs * args.events, "journal_bytes": size,
-        "record_bytes": record_bytes, "residents": args.residents,
+        "record_bytes": record_bytes, "residents": args.residents, "context_audit": args.context_audit,
         "wake_samples": args.wakes, "notification_load": wakes,
         "baseline": baseline, "ready_seconds": round(seconds, 3), "ready": ready,
         "idle": idle, "activations": latencies, "post_activation": post,

@@ -82,10 +82,66 @@ impl Entry {
         self.message.to_string().len()
     }
 }
+#[derive(Default)]
 pub struct Source {
     pub entries: Vec<Entry>,
-    pub events: Vec<Value>,
+    events: Vec<ContextEvent>,
 }
+
+enum ContextEvent {
+    Inline(Value),
+    Journal {
+        run: Arc<Run>,
+        run_id: Arc<str>,
+        record: jobs::ContextRecord,
+    },
+}
+
+impl ContextEvent {
+    fn kind(&self) -> &str {
+        match self {
+            Self::Inline(event) => event["kind"].as_str().unwrap_or_default(),
+            Self::Journal { record, .. } => record.kind,
+        }
+    }
+
+    fn read(&self) -> Result<Cow<'_, Value>> {
+        Ok(match self {
+            Self::Inline(event) => Cow::Borrowed(event),
+            Self::Journal {
+                run,
+                run_id,
+                record,
+            } => {
+                let event = run.read_context_record(record)?;
+                let mut value =
+                    json!({"id":format!("{run_id}:{}",event.seq),"at":event.at,"kind":event.kind});
+                value["data"] = event.data;
+                Cow::Owned(value)
+            }
+        })
+    }
+
+    fn could_match(&self, id: &str, address: Option<(&str, u64)>, revision: Option<u64>) -> bool {
+        match self {
+            Self::Inline(_) => true,
+            Self::Journal { run_id, record, .. } => {
+                record.matches(id, revision)
+                    || address.is_some_and(|(run, seq)| {
+                        run_id.as_ref() == run && record.sequence() == seq
+                    })
+            }
+        }
+    }
+
+    fn data(&self) -> Result<Value> {
+        Ok(match self {
+            Self::Inline(event) => event["data"].clone(),
+            Self::Journal { run, record, .. } => run.read_context_record(record)?.data,
+        })
+    }
+}
+
 // Bounded client/model previews point to exact paged journal records.
 fn preview(record: &Value) -> Value {
     let mut p = record.clone();
@@ -130,54 +186,111 @@ fn preview(record: &Value) -> Value {
 }
 impl Source {
     pub fn from_runs(runs: &[Arc<Run>]) -> Result<Self> {
-        let mut source = Self {
-            entries: Vec::new(),
-            events: Vec::new(),
-        };
+        let mut source = Self::default();
         for run in runs {
             let mut after = 0;
             source.extend_run(run, &mut after)?;
         }
         Ok(source)
     }
-    pub(crate) fn extend_run(&mut self, run: &Run, after: &mut u64) -> Result<()> {
-        let (events, through) = run.context_events_after(*after)?;
-        if !events.is_empty() {
-            let snapshot = run.snapshot();
+
+    pub(crate) fn extend_run(&mut self, run: &Arc<Run>, after: &mut u64) -> Result<()> {
+        let (events, records, through) = run.context_events_after(*after)?;
+        if !events.is_empty() || !records.is_empty() {
+            let run_id = run.context_run_id();
+            let mut context_events = Vec::new();
+            for record in records {
+                context_events.push((
+                    record.sequence(),
+                    ContextEvent::Journal {
+                        run: run.clone(),
+                        run_id: run_id.clone(),
+                        record,
+                    },
+                ));
+            }
             for event in events {
+                let id = format!("{run_id}:{}", event.seq);
                 if event.kind == "inference_message" {
+                    let provenance = run.context_provenance(event.seq);
                     self.entries.push(Entry {
-                        id: format!("{}:{}", snapshot.record.spec.id, event.seq),
+                        id,
                         at: event.at,
                         message: event.data,
-                        provenance: if let Some(import)=&snapshot.record.transcript_import {
-                            json!({"run_id":snapshot.record.spec.id,"thread_id":snapshot.record.spec.thread_id,"backend":"transcript_import","source":import.source,"source_message_id":event.seq.checked_sub(2).and_then(|i|import.message_ids.get(i as usize)),"model":import.source.model,"resident_id":snapshot.record.spec.resident_id,"imported_at":import.imported_at})
-                        } else {json!({"run_id":snapshot.record.spec.id,"thread_id":snapshot.record.spec.thread_id,"backend":snapshot.record.spec.backend,"model":snapshot.record.inference_model(),"resident_id":snapshot.record.spec.resident_id,"scheduled":snapshot.record.scheduled})},
+                        provenance,
                     });
                 } else {
-                    self.events.push(json!({"id":format!("{}:{}",snapshot.record.spec.id,event.seq),"at":event.at,"kind":event.kind,"data":event.data}));
+                    context_events.push((
+                        event.seq,
+                        ContextEvent::Inline(
+                            json!({"id":id,"at":event.at,"kind":event.kind,"data":event.data}),
+                        ),
+                    ));
                 }
             }
+            context_events.sort_unstable_by_key(|(sequence, _)| *sequence);
+            self.events
+                .extend(context_events.into_iter().map(|(_, event)| event));
         }
         *after = through;
         Ok(())
     }
-    pub fn boundary(&self) -> Option<&Value> {
+
+    pub(crate) fn audit_records(&self) -> usize {
+        self.events
+            .iter()
+            .filter(|e| matches!(e, ContextEvent::Journal { .. }))
+            .count()
+    }
+
+    fn latest_data(&self, kind: &str) -> Result<Option<Value>> {
         self.events
             .iter()
             .rev()
-            .find(|e| e["kind"] == "context_boundary")
-            .map(|e| &e["data"])
+            .find(|e| e.kind() == kind)
+            .map(ContextEvent::data)
+            .transpose()
     }
-    fn approved_notes(&self) -> Vec<Value> {
-        let mut seen = HashSet::new();
-        let mut notes = Vec::new();
-        for event in self
+
+    fn exact_record(&self, id: &str, revision: Option<u64>) -> Result<Cow<'_, Value>> {
+        let address = id
+            .rsplit_once(':')
+            .and_then(|(run, seq)| Some((run, seq.parse::<u64>().ok()?)));
+        for record in self
             .events
             .iter()
             .rev()
-            .filter(|e| e["kind"] == "context_note" && e["data"]["approved"] == true)
+            .filter(|e| e.could_match(id, address, revision))
         {
+            let event = record.read()?;
+            if (event["id"] == id || event["data"]["id"] == id)
+                && revision.is_none_or(|r| event["data"]["revision"].as_u64() == Some(r))
+            {
+                return Ok(event);
+            }
+        }
+        Err("context record or revision is unavailable".into())
+    }
+
+    fn boundary_by_id(&self, id: &str) -> Result<Option<Value>> {
+        self.events
+            .iter()
+            .find(|e| e.kind() == "context_boundary" && e.could_match(id, None, None))
+            .map(ContextEvent::data)
+            .transpose()
+    }
+
+    fn approved_notes(&self) -> Vec<Value> {
+        let mut seen = HashSet::new();
+        let mut notes = Vec::new();
+        for event in self.events.iter().rev().filter_map(|e| match e {
+            ContextEvent::Inline(e)
+                if e["kind"] == "context_note" && e["data"]["approved"] == true =>
+            {
+                Some(e)
+            }
+            _ => None,
+        }) {
             if let Some(id) = event["data"]["id"].as_str()
                 && seen.insert(id.to_owned())
             {
@@ -190,7 +303,10 @@ impl Source {
     pub fn objects(&self, kind: &str) -> Vec<Value> {
         let mut result = Vec::new();
         let mut seen = HashSet::new();
-        for e in self.events.iter().rev().filter(|e| e["kind"] == kind) {
+        for e in self.events.iter().rev().filter_map(|e| match e {
+            ContextEvent::Inline(e) if e["kind"] == kind => Some(e),
+            _ => None,
+        }) {
             let d = &e["data"];
             if let Some(id) = d["id"].as_str()
                 && seen.insert(id.to_owned())
@@ -359,17 +475,7 @@ impl Source {
         }
         if action == "record" {
             let id = args["id"].as_str().ok_or("record requires an id")?;
-            let e = self
-                .events
-                .iter()
-                .rev()
-                .find(|e| {
-                    (e["id"] == id || e["data"]["id"] == id)
-                        && args["revision"]
-                            .as_u64()
-                            .is_none_or(|r| e["data"]["revision"].as_u64() == Some(r))
-                })
-                .ok_or("context record or revision is unavailable")?;
+            let e = self.exact_record(id, args["revision"].as_u64())?;
             let text = e.to_string();
             let mut begin = (args["byte_offset"].as_u64().unwrap_or(0) as usize).min(text.len());
             while !text.is_char_boundary(begin) {
@@ -392,17 +498,14 @@ impl Source {
             let bundles = self.objects("context_bundle");
             let notes = self.objects("context_note");
             return Ok(
-                json!({"budget_usage":self.events.iter().rev().find(|e| e["kind"]=="context_budget").map(|e| &e["data"]),"boundary":self.boundary().map(preview),"entries":self.entries.len(),"bundles":bundles.iter().skip(offset).take(8).map(preview).collect::<Vec<_>>(),"bundle_count":bundles.len(),"notes":notes.iter().skip(offset).take(4).map(preview).collect::<Vec<_>>(),"note_count":notes.len(),"next_bundle_offset":if offset+8<bundles.len(){Some(offset+8)}else{None},"next_note_offset":if offset+4<notes.len(){Some(offset+4)}else{None}}),
+                json!({"budget_usage":self.latest_data("context_budget")?,"boundary":self.latest_data("context_boundary")?.as_ref().map(preview),"entries":self.entries.len(),"bundles":bundles.iter().skip(offset).take(8).map(preview).collect::<Vec<_>>(),"bundle_count":bundles.len(),"notes":notes.iter().skip(offset).take(4).map(preview).collect::<Vec<_>>(),"note_count":notes.len(),"next_bundle_offset":if offset+8<bundles.len(){Some(offset+8)}else{None},"next_note_offset":if offset+4<notes.len(){Some(offset+4)}else{None}}),
             );
         }
         if action == "coverage" {
             let b = if let Some(id) = args["boundary_id"].as_str() {
-                self.events
-                    .iter()
-                    .find(|e| e["kind"] == "context_boundary" && e["data"]["id"] == id)
-                    .map(|e| &e["data"])
+                self.boundary_by_id(id)?
             } else {
-                self.boundary()
+                self.latest_data("context_boundary")?
             }
             .ok_or("no installed context boundary")?;
             let selected: HashSet<_> = b["selected"]
@@ -421,7 +524,7 @@ impl Source {
             let count = b["source_count"].as_u64().unwrap_or(0) as usize;
             let page:Vec<_>=self.entries.iter().take(count).skip(offset).take((reply_limit/512).clamp(1,50)).map(|e|json!({"id":e.id,"at":e.at,"role":e.message["role"],"state":if masked.contains(e.id.as_str()){"observation_reference"}else if selected.contains(e.id.as_str()){"verbatim"}else{"omitted"},"reason":if masked.contains(e.id.as_str()){"older_tool_body"}else if !selected.contains(e.id.as_str()){"prompt_budget"}else{"selected"}})).collect();
             return Ok(
-                json!({"boundary_id":b["id"],"source_count":count,"returned":page.len(),"has_more":offset+page.len()<count,"next_offset":if offset+page.len()<count{Some(offset+page.len())}else{None},"entries":page,"boundary_record_id":b["id"],"excluded_bundles":preview(b)["excluded_bundles"],"excluded_bundle_count":b["excluded_bundles"].as_array().map_or(0,Vec::len),"notes":preview(b)["notes"]}),
+                json!({"boundary_id":b["id"],"source_count":count,"returned":page.len(),"has_more":offset+page.len()<count,"next_offset":if offset+page.len()<count{Some(offset+page.len())}else{None},"entries":page,"boundary_record_id":b["id"],"excluded_bundles":preview(&b)["excluded_bundles"],"excluded_bundle_count":b["excluded_bundles"].as_array().map_or(0,Vec::len),"notes":preview(&b)["notes"]}),
             );
         }
         if !mutating {
@@ -479,11 +582,7 @@ impl Source {
                     return Err("note review revision conflict; the draft remains unchanged".into());
                 }
                 let visible = self
-                    .events
-                    .iter()
-                    .rev()
-                    .find(|e| e["kind"] == "context_exposure")
-                    .map(|e| &e["data"])
+                    .latest_data("context_exposure")?
                     .ok_or("note review requires an exposed source view")?;
                 for id in n["sources"].as_array().into_iter().flatten() {
                     if !visible["selected"]
@@ -540,7 +639,7 @@ impl Source {
                     .and_then(|n| n["revision"].as_u64())
                     .unwrap_or(0)
                     + 1;
-                json!({"id":id,"revision":revision,"kind":if args["kind"]=="semantic_signpost"{"semantic_signpost"}else{"continuity_note"},"text":text,"sources":refs,"author":{"kind":if action=="draft"{"helper"}else{actor},"submitted_by":actor,"peer_id":run.snapshot().record.owner,"label":args["author_label"],"run_id":run.snapshot().record.spec.id,"model":run.snapshot().record.inference_model()},"approved":action=="note","parent":ancestor.as_ref().map(|n|json!({"id":n["id"],"revision":n["revision"]})),"derivation_depth":ancestor.as_ref().and_then(|n|n["derivation_depth"].as_u64()).unwrap_or(0)+1,"created_at":jobs::now(),"source_exposure":{"boundary_id":self.boundary().map(|b|b["id"].clone()),"source_ids":refs,"detail":"Source pointers and prior input selection establish availability only, not reading or understanding."}})
+                json!({"id":id,"revision":revision,"kind":if args["kind"]=="semantic_signpost"{"semantic_signpost"}else{"continuity_note"},"text":text,"sources":refs,"author":{"kind":if action=="draft"{"helper"}else{actor},"submitted_by":actor,"peer_id":run.snapshot().record.owner,"label":args["author_label"],"run_id":run.snapshot().record.spec.id,"model":run.snapshot().record.inference_model()},"approved":action=="note","parent":ancestor.as_ref().map(|n|json!({"id":n["id"],"revision":n["revision"]})),"derivation_depth":ancestor.as_ref().and_then(|n|n["derivation_depth"].as_u64()).unwrap_or(0)+1,"created_at":jobs::now(),"source_exposure":{"boundary_id":self.latest_data("context_boundary")?.map(|mut b|b["id"].take()),"source_ids":refs,"detail":"Source pointers and prior input selection establish availability only, not reading or understanding."}})
             };
             if value.to_string().len() > 16384 {
                 return Err(
@@ -725,18 +824,14 @@ impl View {
         settings.validate()?;
         Ok(Self {
             settings,
-            boundary: source.boundary().cloned(),
+            boundary: source.latest_data("context_boundary")?,
             force: source
                 .events
                 .iter()
-                .rposition(|e| e["kind"] == "context_compact_requested")
-                .is_some_and(|r| {
-                    source
-                        .events
-                        .iter()
-                        .rposition(|e| e["kind"] == "context_boundary")
-                        .is_none_or(|b| r > b)
-                }),
+                .rev()
+                .map(ContextEvent::kind)
+                .find(|kind| matches!(*kind, "context_compact_requested" | "context_boundary"))
+                == Some("context_compact_requested"),
         })
     }
     pub fn plan(&self, source: &Source) -> Result<Plan> {
@@ -1315,7 +1410,7 @@ mod tests {
             provenance: Value::Null,
             message: json!({"role":"user","content":"What remains open?"}),
         });
-        s.events.push(json!({"kind":"context_bundle","data":{"id":"bundle","active":true,"entries":["source:0","source:1"]}}));
+        s.events.push(ContextEvent::Inline(json!({"kind":"context_bundle","data":{"id":"bundle","active":true,"entries":["source:0","source:1"]}})));
         let p = View::new(settings(), &s).unwrap().plan(&s).unwrap();
         assert_eq!(&p.selected[..2], &["source:0", "source:1"]);
         assert_eq!(p.messages[0], s.entries[0].message);
@@ -1408,7 +1503,7 @@ mod tests {
             json!({"role":"assistant","content":"pin ".repeat(10000)}),
             json!({"role":"user","content":"current request"}),
         ]);
-        s.events.push(json!({"kind":"context_bundle","data":{"id":"oversized","active":true,"entries":["source:0"]}}));
+        s.events.push(ContextEvent::Inline(json!({"kind":"context_bundle","data":{"id":"oversized","active":true,"entries":["source:0"]}})));
         let p = View::new(settings(), &s).unwrap().plan(&s).unwrap();
         assert_eq!(p.excluded[0]["id"], "oversized");
         assert!(p.selected.contains(&"source:1".into()));
@@ -1496,14 +1591,14 @@ mod tests {
     #[test]
     fn unreviewed_revision_does_not_displace_an_approved_note() {
         let mut s = source(vec![json!({"role":"user","content":"current"})]);
-        s.events.push(json!({"kind":"context_note","data":{"id":"note","revision":1,"approved":true,"text":"accepted source-grounded note"}}));
-        s.events.push(json!({"kind":"context_note","data":{"id":"note","revision":2,"approved":false,"text":"unreviewed replacement"}}));
+        s.events.push(ContextEvent::Inline(json!({"kind":"context_note","data":{"id":"note","revision":1,"approved":true,"text":"accepted source-grounded note"}})));
+        s.events.push(ContextEvent::Inline(json!({"kind":"context_note","data":{"id":"note","revision":2,"approved":false,"text":"unreviewed replacement"}})));
         assert_eq!(s.objects("context_note")[0]["revision"], 2);
         assert_eq!(
             View::new(settings(), &s).unwrap().plan(&s).unwrap().notes[0]["revision"],
             1
         );
-        s.events.push(json!({"kind":"context_note","data":{"id":"note","revision":2,"approved":true,"text":"reviewed replacement"}}));
+        s.events.push(ContextEvent::Inline(json!({"kind":"context_note","data":{"id":"note","revision":2,"approved":true,"text":"reviewed replacement"}})));
         assert_eq!(
             View::new(settings(), &s).unwrap().plan(&s).unwrap().notes[0]["revision"],
             2

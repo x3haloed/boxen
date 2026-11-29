@@ -271,7 +271,8 @@ mod tests {
         let (last, _) = run.batch(3, false).unwrap();
         assert_eq!(last.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![4, 5]);
         assert_eq!(last[0].data["text"], large);
-        let (context, cursor) = run.context_events_after(3).unwrap();
+        let (context, records, cursor) = run.context_events_after(3).unwrap();
+        assert!(records.is_empty());
         assert_eq!(cursor, 5);
         assert_eq!(context.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![5]);
         assert_eq!(context[0].data["text"], "retained");
@@ -618,6 +619,22 @@ struct InferenceFrameType<'a> {
     kind: Cow<'a, str>,
 }
 
+const CONTEXT_AUDIT_KINDS: [&str; 3] = ["context_boundary", "context_exposure", "context_budget"];
+
+#[derive(Deserialize)]
+struct ContextAuditRoute<'a> {
+    #[serde(borrow)]
+    id: Option<&'a RawValue>,
+    #[serde(borrow)]
+    revision: Option<&'a RawValue>,
+}
+
+#[derive(Clone)]
+struct ContextAuditKey {
+    id: Arc<str>,
+    revision: Option<u64>,
+}
+
 #[derive(Default)]
 enum EventProjection {
     #[default]
@@ -626,6 +643,7 @@ enum EventProjection {
     CompletedItem,
     InferenceHealth,
     WorkloadPayment,
+    ContextAudit(ContextAuditKey),
 }
 
 impl EventProjection {
@@ -656,6 +674,7 @@ struct Journal {
     // exact compact wire lengths in their offsets.
     loaded_events: usize,
     by_kind: HashMap<String, Vec<usize>>,
+    context_audit_keys: HashMap<usize, ContextAuditKey>,
     native_sessions: Vec<usize>,
     completed_items: Vec<usize>,
     inference_health_frames: Vec<usize>,
@@ -670,6 +689,7 @@ impl Journal {
             ends: Vec::new(),
             loaded_events: 0,
             by_kind: HashMap::new(),
+            context_audit_keys: HashMap::new(),
             native_sessions: Vec::new(),
             completed_items: Vec::new(),
             inference_health_frames: Vec::new(),
@@ -693,6 +713,9 @@ impl Journal {
         }
         match projection {
             EventProjection::None => {}
+            EventProjection::ContextAudit(key) => {
+                self.context_audit_keys.insert(index, key);
+            }
             EventProjection::NativeSession => self.native_sessions.push(index),
             EventProjection::CompletedItem => self.completed_items.push(index),
             EventProjection::InferenceHealth => self.inference_health_frames.push(index),
@@ -713,6 +736,12 @@ impl Journal {
                     .as_u64()
                     .and_then(|status| status.try_into().ok()),
             ),
+            kind if CONTEXT_AUDIT_KINDS.contains(&kind) => event.data["id"].as_str()
+                .map(|id| EventProjection::ContextAudit(ContextAuditKey {
+                    id: Arc::from(id),
+                    revision: event.data["revision"].as_u64(),
+                }))
+                .unwrap_or_default(),
             _ => EventProjection::None,
         };
         self.index(&event.kind, event.at, bytes, projection);
@@ -810,28 +839,64 @@ impl Run {
             payload,
         );
     }
-    pub(crate) fn context_events_after(&self, after: u64) -> Result<(Vec<Event>, u64)> {
+    pub(crate) fn context_events_after(
+        &self,
+        after: u64,
+    ) -> Result<(Vec<Event>, Vec<ContextRecord>, u64)> {
         let inner = self.inner.lock().unwrap();
-        let kinds = [
-            "inference_message",
-            "context_boundary",
-            "context_bundle",
-            "context_note",
-            "context_compact_requested",
-            "context_exposure",
-            "context_budget",
-        ];
-        let positions = Journal::ordered(kinds.iter().flat_map(|kind| {
+        let positions = |kind| {
             let positions = inner.journal.positions(kind);
             let start = positions.partition_point(|index| (*index as u64) < after);
             positions[start..].iter().copied()
-        }));
+        };
+        let kinds = [
+            "inference_message",
+            "context_bundle",
+            "context_note",
+            "context_compact_requested",
+        ];
+        let records = CONTEXT_AUDIT_KINDS.into_iter()
+            .flat_map(|kind| positions(kind).map(move |index| (kind, index)))
+            .map(|(kind, index)| ContextRecord {
+                kind,
+                index,
+                key: inner.journal.context_audit_keys.get(&index).cloned(),
+            })
+            .collect();
         let events = inner
             .journal
-            .read(positions.into_iter())
+            .read(Journal::ordered(kinds.into_iter().flat_map(positions)).into_iter())
             .collect::<Result<_>>()?;
-        Ok((events, inner.snapshot.last_seq))
+        Ok((events, records, inner.snapshot.last_seq))
     }
+
+    pub(crate) fn context_run_id(&self) -> Arc<str> {
+        Arc::from(self.inner.lock().unwrap().snapshot.record.spec.id.as_str())
+    }
+
+    pub(crate) fn context_provenance(&self, sequence: u64) -> Value {
+        let inner = self.inner.lock().unwrap();
+        let record = &inner.snapshot.record;
+        if let Some(import) = &record.transcript_import {
+            json!({"run_id":record.spec.id,"thread_id":record.spec.thread_id,"backend":"transcript_import","source":import.source,"source_message_id":sequence.checked_sub(2).and_then(|i|import.message_ids.get(i as usize)),"model":import.source.model,"resident_id":record.spec.resident_id,"imported_at":import.imported_at})
+        } else {
+            json!({"run_id":record.spec.id,"thread_id":record.spec.thread_id,"backend":record.spec.backend,"model":record.inference_model(),"resident_id":record.spec.resident_id,"scheduled":record.scheduled})
+        }
+    }
+
+    pub(crate) fn read_context_record(&self, record: &ContextRecord) -> Result<Event> {
+        let inner = self.inner.lock().unwrap();
+        let event = inner
+            .journal
+            .read(std::iter::once(record.index))
+            .next()
+            .expect("one indexed record")?;
+        if event.kind != record.kind {
+            return Err("context record no longer matches its index".into());
+        }
+        Ok(event)
+    }
+
     pub fn cancellation_requested(&self) -> bool {
         self.inner.lock().unwrap().cancel_requested
     }
@@ -1348,6 +1413,14 @@ fn load_run(path: &std::path::Path, id: &str) -> Result<Arc<Run>> {
                     )
                 })
                 .unwrap_or_default(),
+            kind if CONTEXT_AUDIT_KINDS.contains(&kind) =>
+                serde_json::from_str::<ContextAuditRoute<'_>>(row.data.get()).ok()
+                    .and_then(|route| Some(ContextAuditKey {
+                        id: Arc::from(serde_json::from_str::<Cow<'_, str>>(route.id?.get()).ok()?.as_ref()),
+                        revision: route.revision.and_then(|r| r.get().parse().ok()),
+                    }))
+                    .map(EventProjection::ContextAudit)
+                    .unwrap_or_default(),
             "activation_input" => {
                 snapshot.activation_input_seq.get_or_insert(row.seq);
                 EventProjection::None
@@ -1388,6 +1461,24 @@ fn load_run(path: &std::path::Path, id: &str) -> Result<Arc<Run>> {
         }),
         changed: Condvar::new(),
     }))
+}
+
+pub(crate) struct ContextRecord {
+    pub(crate) kind: &'static str,
+    index: usize,
+    key: Option<ContextAuditKey>,
+}
+
+impl ContextRecord {
+    pub(crate) fn sequence(&self) -> u64 {
+        self.index as u64 + 1
+    }
+
+    pub(crate) fn matches(&self, id: &str, revision: Option<u64>) -> bool {
+        self.key.as_ref().is_some_and(|key| {
+            key.id.as_ref() == id && revision.is_none_or(|revision| key.revision == Some(revision))
+        })
+    }
 }
 
 pub struct History {
