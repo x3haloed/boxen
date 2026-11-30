@@ -188,3 +188,21 @@ under comparable storage and cache conditions. The script prints JSON with the
 binary hash and archive sizes. Optional `--max-idle-core-fraction` and
 `--max-peak-rss-mib` arguments turn environment-specific budgets into failing
 checks. The profile uses neither installed daemon state nor live inference.
+
+For acceptance memory, an `allocation-profile` build reports live and
+cumulative requested Rust heap bytes at directory selection, history
+selection, durable journal publication, and settlement. This is scoped to
+the daemon's Rust system allocator. Linux RSS and swap are measured
+separately and include effects such as allocator retention. Concurrent
+activity can contribute to the process-wide counters. Keep the profiling
+feature out of deployed release builds.
+
+```sh
+COSMO_HOME="$PWD/work/cosmo" cargo build --locked --release --features ape,allocation-profile
+python3 scripts/journal-profile.py ./boxen.com --scratch /var/tmp \
+  --allocation-profile --residents 1 --runs 400 --events 4 \
+  --resident-snapshot-bytes 220000 --activations 5 --idle-seconds 2
+```
+
+The same fixture with `--codex tests/fake-codex.py` exercises the shared
+acceptance path through the controlled Codex app server.

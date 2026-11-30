@@ -43,7 +43,7 @@ def wait_until(probe, process, timeout):
 
 
 @contextmanager
-def daemon(command, home, owner, provider_port, scratch, timeout):
+def daemon(command, home, owner, provider_port, scratch, timeout, codex):
     peer = port()
     ui = port(peer)
     started = time.monotonic()
@@ -53,7 +53,7 @@ def daemon(command, home, owner, provider_port, scratch, timeout):
                 "--data-dir", str(home), "serve", "--listen", f"127.0.0.1:{peer}",
                 "--ui", f"127.0.0.1:{ui}", "--openrouter-endpoint",
                 f"http://127.0.0.1:{provider_port}/chat",
-            ],
+            ] + (["--codex", str(codex)] if codex else []),
             stdout=output, stderr=subprocess.STDOUT,
         )
         try:
@@ -175,7 +175,7 @@ def archive(home, owner, residents, runs, rows, payload_bytes, snapshot_bytes, c
         run.mkdir(mode=0o700)
         record = {
             "spec": {"id": ident, "thread_id": thread, "resident_id": thread,
-                     "backend": "openrouter", "model": "fixture", "cwd": str(home),
+                     "backend": resident["backend"], "model": "fixture", "cwd": str(home),
                      "prompt": "Synthetic archive input."},
             "created_at": at + count, "owner": owner,
             "mailbox": {"message_ids": [], "reason": "manual", "directions": ""},
@@ -278,6 +278,38 @@ def activate(process, operation, resident, timeout):
             "daemon": process_stats(process.pid)}
 
 
+def allocation_samples(path):
+    runs = {}
+    for line in path.read_text().splitlines():
+        row = json.loads(line)
+        if row["event"] == "logging.dropped":
+            raise RuntimeError("Allocation profile lost diagnostic records")
+        run = row["context"]["run_id"]
+        phases = runs.setdefault(run, {})
+        fields = row["fields"]
+        phase = "settled" if row["event"] == "execution.settled" else fields["phase"]
+        phases[phase] = fields
+    samples = []
+    for phases in runs.values():
+        differences = {}
+        for name, begin, end in [
+            ("directory", "directory_start", "directory_selected"),
+            ("history_selection", "history_start", "history_selected"),
+            ("journal", "journal_start", "journal_published"),
+            ("settlement", "history_start", "settled"),
+        ]:
+            before, after = phases[begin], phases[end]
+            if before["heap_live_bytes"] is None or after["heap_live_bytes"] is None:
+                raise RuntimeError("Executable was built without allocation-profile")
+            differences[name] = {
+                "live_delta_bytes": after["heap_live_bytes"] - before["heap_live_bytes"],
+                "requested_delta_bytes": after["heap_requested_bytes"] - before["heap_requested_bytes"],
+            }
+        differences["prior_runs"] = phases["history_selected"]["prior_runs"]
+        samples.append(differences)
+    return samples
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -286,6 +318,10 @@ def main():
     parser.add_argument("--events", type=int, default=200, help="Events per synthetic run")
     parser.add_argument("--payload-bytes", type=int, default=500)
     parser.add_argument("--residents", type=int, default=12)
+    parser.add_argument("--codex", type=Path,
+                        help="Controlled Codex fixture to use instead of the local inference provider")
+    parser.add_argument("--allocation-profile", action="store_true",
+                        help="Measure scoped Rust allocator counters from an allocation-profile build")
     parser.add_argument("--context-audit", action="store_true",
                         help="Use retained context boundaries, exposures and verbatim entries")
     parser.add_argument("--resident-snapshot-bytes", type=int, default=0,
@@ -302,6 +338,7 @@ def main():
         parser.error("This benchmark uses Linux /proc accounting")
     if (min(args.runs, args.residents, args.activations) < 1
             or args.events < (5 if args.context_audit else 2) or min(args.payload_bytes, args.wakes) < 0
+            or (args.context_audit and args.codex)
             or not 0 <= args.resident_snapshot_bytes <= 1024 * 1024
             or min(args.idle_seconds, args.timeout) <= 0
             or args.events * (args.payload_bytes + 256) > 128 * 1024 * 1024):
@@ -309,6 +346,9 @@ def main():
     binary = args.binary.resolve(strict=True)
     command = (["/bin/bash"] if binary.suffix == ".com" else []) + [str(binary)]
     digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+    codex = args.codex.resolve(strict=True) if args.codex else None
+    backend = "codex" if codex else "openrouter"
+    allocations = None
 
     with tempfile.TemporaryDirectory(prefix="boxen-journal-profile-", dir=args.scratch) as tmp:
         home = Path(tmp) / "data"
@@ -318,14 +358,14 @@ def main():
             worker = threading.Thread(target=provider.serve_forever, daemon=True)
             worker.start()
             try:
-                settings = (command, home, owner, provider.server_port, tmp, args.timeout)
+                settings = (command, home, owner, provider.server_port, tmp, args.timeout, codex)
                 with daemon(*settings) as (process, operation, seconds):
                     residents = []
                     for _ in range(args.residents):
                         resident = operation({
                             "op": "resident_create",
                             "spec": {"id": secrets.token_hex(32), "name": "Profile resident",
-                                     "backend": "openrouter", "model": "fixture",
+                                     "backend": backend, "model": "fixture",
                                      "cwd": str(home), "auto_activate": True},
                         })
                         residents.append(resident)
@@ -339,9 +379,18 @@ def main():
                     idle = gauge(process, lambda: time.sleep(args.idle_seconds))
                     wakes = gauge(process, lambda: publish_samples(operation, home, args.wakes)) \
                         if args.wakes else None
+                    if args.allocation_profile:
+                        diagnostics = Path(tmp) / "allocation.jsonl"
+                        operation({"op": "log_file", "path": str(diagnostics), "filter": {
+                            "level": "debug", "events": ["submission.phase", "execution.settled"],
+                        }})
                     latencies = [activate(process, operation, residents[0]["id"], args.timeout)
                                  for _ in range(args.activations)]
                     post = process_stats(process.pid)
+                    if args.allocation_profile:
+                        operation({"op": "log_off"})
+                        allocations = allocation_samples(diagnostics)
+                        assert len(allocations) == args.activations
                     if args.context_audit:
                         verify_context_archive(operation, residents[0]["id"])
             finally:
@@ -353,6 +402,7 @@ def main():
         "runs": args.runs, "events": args.runs * args.events, "journal_bytes": size,
         "record_bytes": record_bytes, "residents": args.residents, "context_audit": args.context_audit,
         "wake_samples": args.wakes, "notification_load": wakes,
+        "backend": backend, "allocation_samples": allocations,
         "baseline": baseline, "ready_seconds": round(seconds, 3), "ready": ready,
         "idle": idle, "activations": latencies, "post_activation": post,
     }, indent=2))

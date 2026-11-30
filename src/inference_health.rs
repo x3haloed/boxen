@@ -9,9 +9,10 @@ use std::{collections::BTreeMap, sync::Arc};
 
 pub(crate) fn project(runs: &[Arc<Run>]) -> Result<Vec<Value>> {
     let mut ordered = runs.to_vec();
-    ordered.sort_by_key(|r| {
-        let s = r.snapshot();
-        (s.record.created_at, s.record.spec.id)
+    ordered.sort_by_cached_key(|run| {
+        let inner = run.inner.lock().unwrap();
+        let record = &inner.snapshot.record;
+        (record.created_at, record.spec.id.clone())
     });
     let mut rows: BTreeMap<(String, String, String), Value> = BTreeMap::new();
     for run in ordered {
@@ -125,7 +126,7 @@ impl Jobs {
             .lock()
             .unwrap()
             .values()
-            .filter(|r| r.snapshot().record.owner == owner)
+            .filter(|run| run.inner.lock().unwrap().snapshot.record.owner == owner)
             .cloned()
             .collect();
         let mut rows = project(&runs)?;

@@ -289,6 +289,25 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+fn submission_phase(owner: &str, spec: &Spec, phase: &str, prior_runs: Option<usize>) {
+    logging::record(
+        Level::Debug,
+        Target::Workload,
+        "submission.phase",
+        Context::run(&spec.id, &spec.thread_id, owner),
+        || {
+            #[cfg(feature = "allocation-profile")]
+            let allocation = Some(crate::allocation_profile::counters());
+            #[cfg(not(feature = "allocation-profile"))]
+            let allocation: Option<(u64, u64)> = None;
+            json!({"phase":phase,"backend":spec.backend,"prior_runs":prior_runs,
+                "heap_live_bytes":allocation.map(|stats|stats.0),
+                "heap_requested_bytes":allocation.map(|stats|stats.1)})
+        },
+        || Value::Null,
+    );
+}
+
 pub fn valid_id(id: &str) -> Result<()> {
     state::key(id).map(|_| ())
 }
@@ -1209,7 +1228,15 @@ impl Run {
         self.diagnostic(
             Level::Info,
             "execution.settled",
-            || json!({"status":status}),
+            || {
+                #[cfg(feature = "allocation-profile")]
+                {
+                    let (live, requested) = crate::allocation_profile::counters();
+                    json!({"status":status,"heap_live_bytes":live,"heap_requested_bytes":requested})
+                }
+                #[cfg(not(feature = "allocation-profile"))]
+                json!({"status":status})
+            },
             || json!({"detail":detail}),
         );
         Ok(())
@@ -1524,7 +1551,7 @@ impl History {
                 self.runs
                     .iter()
                     .rev()
-                    .find_map(|r| r.snapshot().record.spec.context)
+                    .find_map(|r| r.inner.lock().unwrap().snapshot.record.spec.context.clone())
             })
             .unwrap_or_default()
     }
@@ -1532,7 +1559,12 @@ impl History {
         inference_health::context(&self.runs)
     }
     pub fn transcript_context(&self) -> String {
-        let sources:Vec<_>=self.runs.iter().filter_map(|r|r.snapshot().record.transcript_import).map(|p|json!({"source":p.source,"message_count":p.message_ids.len(),"history_sha256":p.request_sha256})).collect();
+        let sources: Vec<_> = self.runs.iter().filter_map(|run| {
+            let inner = run.inner.lock().unwrap();
+            inner.snapshot.record.transcript_import.as_ref().map(|import| {
+                json!({"source":import.source,"message_count":import.message_ids.len(),"history_sha256":import.request_sha256})
+            })
+        }).collect();
         if sources.is_empty() {
             String::new()
         } else {
@@ -3937,22 +3969,40 @@ impl Jobs {
         {
             return Err("accepted move history is unavailable".into());
         }
+        submission_phase(owner, &spec, "directory_start", None);
         let requested_cwd = spec.cwd.clone();
         spec.cwd = self.resolve_working_directory(&spec.thread_id, &requested_cwd, false)?;
+        submission_phase(owner, &spec, "directory_selected", None);
         if runs.values().filter(|run| run.is_active()).take(8).count() >= 8 {
             return Err("this prototype allows eight active runs per machine".into());
         }
+        submission_phase(owner, &spec, "history_start", None);
+        struct PriorRun<'a> {
+            id: &'a str,
+            run: &'a Arc<Run>,
+            created_at: u64,
+            owned: bool,
+            active: bool,
+        }
         let mut previous: Vec<_> = runs
-            .values()
-            .filter_map(|run| {
+            .iter()
+            .filter_map(|(id, run)| {
                 let inner = run.inner.lock().unwrap();
-                (inner.snapshot.record.spec.thread_id == spec.thread_id)
-                    .then(|| inner.snapshot.clone())
+                let snapshot = &inner.snapshot;
+                (snapshot.record.spec.thread_id == spec.thread_id).then(|| PriorRun {
+                    id,
+                    run,
+                    created_at: snapshot.record.created_at,
+                    owned: snapshot.record.owner == owner,
+                    active: !terminal(&snapshot.status),
+                })
             })
             .collect();
-        previous.sort_by_key(|s| (s.record.created_at, s.record.spec.id.clone()));
-        let head = previous.last();
-        let previous_active = previous.iter().any(|prior| !terminal(&prior.status));
+        previous.sort_unstable_by_key(|prior| (prior.created_at, prior.id));
+        submission_phase(owner, &spec, "history_selected", Some(previous.len()));
+        let head_snapshot = previous.last().map(|prior| prior.run.snapshot());
+        let head = head_snapshot.as_ref();
+        let previous_active = previous.iter().any(|prior| prior.active);
         let continuation = (previous_active
             && backend == Backend::Antigravity
             && resident.is_none()
@@ -3978,10 +4028,10 @@ impl Jobs {
                 })
         });
         for prior in &previous {
-            if prior.record.owner != owner {
+            if !prior.owned {
                 return Err("thread belongs to a different peer".into());
             }
-            if !terminal(&prior.status) && !reuses_live_session {
+            if prior.active && !reuses_live_session {
                 return Err("thread already has an active run; another request is accepted after it ends, and steering is a separate control operation".into());
             }
         }
@@ -4051,34 +4101,40 @@ impl Jobs {
                     "current":{"machine":self.machine_id(),"cwd":spec.cwd,"model":spec.model}
                 })
             });
-        let resume = if changed_machine {
-            None
-        } else {
-            previous.iter().rev().find_map(|s| s.backend_thread.clone())
-        };
-        let recovery = previous.last().filter(|r|r.status=="interrupted").map(|r|json!({"prior_run_id":r.record.spec.id,"detail":"Previous execution and tool effects are uncertain. This run continues the canonical conversation with a new message. Boxen has not resubmitted the previous prompt or replayed its tool actions; repeating those actions can duplicate effects that already occurred."}));
-        let history = History {
-            native_import: previous
-                .iter()
-                .find(|r| {
-                    r.record.imported.is_some()
-                        && self
-                            .run_machine(&r.record.spec.id)
-                            .is_ok_and(|machine| machine == self.machine_id())
+        let latest_session = (!changed_machine)
+            .then(|| {
+                previous.iter().rev().find_map(|prior| {
+                    let inner = prior.run.inner.lock().unwrap();
+                    let snapshot = &inner.snapshot;
+                    snapshot.backend_thread.as_ref().map(|thread| {
+                        (thread.clone(), snapshot.record.mailbox.is_none())
+                    })
                 })
-                .and_then(|r| r.record.imported.clone()),
+            })
+            .flatten();
+        let recovery = head.filter(|r|r.status=="interrupted").map(|r|json!({"prior_run_id":r.record.spec.id,"detail":"Previous execution and tool effects are uncertain. This run continues the canonical conversation with a new message. Boxen has not resubmitted the previous prompt or replayed its tool actions; repeating those actions can duplicate effects that already occurred."}));
+        let history = History {
+            native_import: previous.iter().find_map(|prior| {
+                let imported = prior.run.inner.lock().unwrap().snapshot.record.imported.clone()?;
+                self.run_machine(prior.id)
+                    .is_ok_and(|machine| machine == self.machine_id())
+                    .then_some(imported)
+            }),
             directory: self.directory.clone(),
             thread_id: spec.thread_id.clone(),
             rebuild_reason: if changed_machine {
                 Some("The conversation moved to another machine. A new backend session can use retained Boxen history, while the old native session remains on its machine.".into())
+            } else if latest_session.as_ref().is_some_and(|(_, anonymous)| *anonymous)
+                && spec.resident_id.is_some()
+                && resident.as_ref().is_none_or(|resident| resident.promotion.is_none())
+            {
+                Some("Resident communication migrated from direct turns to mailbox activations; tools are registered in a new backend session beneath the same canonical conversation.".into())
             } else {
-                previous.iter().rev().find(|r|r.backend_thread.is_some()).filter(|r|spec.resident_id.is_some()&&r.record.mailbox.is_none()&&resident.as_ref().is_none_or(|r|r.promotion.is_none())).map(|_|"Resident communication migrated from direct turns to mailbox activations; tools are registered in a new backend session beneath the same canonical conversation.".into())
+                None
             },
-            runs: previous
-                .iter()
-                .map(|r| runs[&r.record.spec.id].clone())
-                .collect(),
+            runs: previous.iter().map(|prior| Arc::clone(prior.run)).collect(),
         };
+        let resume = latest_session.map(|(thread, _)| thread);
         let runtime_policy = crate::runtime_policy::Policy::load(
             self.directory.parent().ok_or("run directory has no home")?,
         )?;
@@ -4153,8 +4209,10 @@ impl Jobs {
                     .saturating_add(1),
             ),
         };
+        submission_phase(owner, &spec, "journal_start", None);
         state::publish_new(&path.join("record.json"), &serde_json::to_vec(&record)?)?;
         state::write_new(&path.join("events.jsonl"), b"")?;
+        submission_phase(owner, &spec, "journal_published", None);
         let (sender, receiver) = mpsc::channel();
         let run = Arc::new(Run {
             inner: Mutex::new(Inner {
@@ -4225,13 +4283,13 @@ impl Jobs {
                 if let Some(execution) = &run.snapshot().record.execution {
                     execution.own_managed_path(&jobs.directory)?;
                     for previous in &history.runs {
-                        jobs.attachments.prepare_execution(
-                            &previous.snapshot().record.spec.attachments,
-                            execution,
-                        )?;
-                        execution.own_run_history(
-                            &jobs.directory.join(&previous.snapshot().record.spec.id),
-                        )?;
+                        let (directory, attachments) = {
+                            let inner = previous.inner.lock().unwrap();
+                            let spec = &inner.snapshot.record.spec;
+                            (jobs.directory.join(&spec.id), spec.attachments.clone())
+                        };
+                        jobs.attachments.prepare_execution(&attachments, execution)?;
+                        execution.own_run_history(&directory)?;
                     }
                     execution.own_run_history(&jobs.directory.join(&spec.id))?;
                     run.diagnostic(Level::Info, "execution.storage_prepared",

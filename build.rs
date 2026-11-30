@@ -8,6 +8,9 @@ fn main() {
         if cfg!(feature = "inference-probe") {
             args.extend(["--features".into(), "inference-probe".into()]);
         }
+        if cfg!(feature = "allocation-profile") {
+            args.extend(["--features".into(), "allocation-profile".into()]);
+        }
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         cosmo_build::apeify_with(&args);
     }

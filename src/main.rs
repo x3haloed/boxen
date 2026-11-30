@@ -3,6 +3,8 @@ extern crate cosmo_compat as _;
 
 mod acp_form;
 mod agent_tools;
+#[cfg(feature = "allocation-profile")]
+mod allocation_profile;
 mod antigravity;
 mod attachments;
 #[path = "../shared/browser_assignment.rs"]
