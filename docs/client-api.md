@@ -26,7 +26,7 @@ Operations:
 | `{"op":"list","summary_page":{"after":null}}` | Up to 128 compact run summaries and a `next_after` cursor |
 | `{"op":"get","id":"RUN_ID"}` | One network-operator-accessible run snapshot |
 | `{"op":"start","spec":SPEC}` | Accepted or previously accepted snapshot |
-| `{"op":"thread_import","spec":{"id":"BOXEN_ID","backend_thread_id":"CODEX_UUID"}}` | Read-only history import snapshot; no model execution or resident attachment |
+| `{"op":"thread_import","spec":{"id":"BOXEN_ID","backend_thread_id":"CODEX_UUID"}}` | Read-only history snapshot with no model execution or resident attachment. Claude Code supplies `backend:"claude"` and the original absolute `cwd`. |
 | `{"op":"resident_promote","spec":{"thread_id":"BOXEN_ID","name":"Name"}}` | Resident identity/mailbox attached to the existing conversation; no model execution |
 | `{"op":"control","id":"RUN_ID","action":{"type":"steer","text":"..."}}` | `{"accepted":true}` |
 | `{"op":"control","id":"RUN_ID","action":{"type":"cancel"}}` | `{"accepted":true}` |

@@ -1,5 +1,8 @@
 # Import an existing Codex thread
 
+Claude Code uses a separate native history reader and the same authenticated import
+operation. See [Claude Code session import](claude.md#import-a-local-claude-code-session).
+
 Import brings an existing **host-local native Codex thread** into Boxen as an
 ordinary identity-less conversation. It is separate from creating or promoting a
 resident. There are no new GUI controls in this slice.

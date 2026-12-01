@@ -99,6 +99,7 @@ boxen [--data-dir PATH] context HOST:PORT PUBLIC_KEY THREAD_ID JSON\n\
 boxen [--data-dir PATH] runs HOST:PORT PUBLIC_KEY\n\
 boxen [--data-dir PATH] import-transcript HOST:PORT PUBLIC_KEY REQUEST_JSON_FILE\n\
 boxen [--data-dir PATH] import-codex HOST:PORT PUBLIC_KEY NATIVE_THREAD_ID [--id BOXEN_ID]\n\
+boxen [--data-dir PATH] import-claude HOST:PORT PUBLIC_KEY NATIVE_SESSION_ID CWD [--id BOXEN_ID]\n\
 boxen [--data-dir PATH] watch HOST:PORT PUBLIC_KEY RUN_ID [--after SEQUENCE] [--once]\n\
 boxen [--data-dir PATH] cancel HOST:PORT PUBLIC_KEY RUN_ID\n\n\
 boxen [--data-dir PATH] steer HOST:PORT PUBLIC_KEY RUN_ID MESSAGE\n\
@@ -629,10 +630,16 @@ Workloads use managed CLIs or the built-in inference runtime with Full access on
                 )?)?
             );
         }
-        "import-codex" => {
+        "import-codex" | "import-claude" => {
+            let claude = command == "import-claude";
             let id = take_option(&mut args, "--id")?.unwrap_or(state::random_hex()?);
-            if args.len() != 3 {
-                return Err("import-codex accepts HOST:PORT PUBLIC_KEY NATIVE_THREAD_ID and optional --id BOXEN_ID".into());
+            if args.len() != if claude { 4 } else { 3 } {
+                return Err(format!("{command} accepts HOST:PORT PUBLIC_KEY NATIVE_THREAD_ID{} and optional --id BOXEN_ID", if claude { " CWD" } else { "" }).into());
+            }
+            let mut spec = serde_json::json!({"id":id,"backend_thread_id":args[2]});
+            if claude {
+                spec["backend"] = "claude".into();
+                spec["cwd"] = args[3].clone().into();
             }
             println!(
                 "{}",
@@ -640,7 +647,7 @@ Workloads use managed CLIs or the built-in inference runtime with Full access on
                     &state,
                     &args[0],
                     &args[1],
-                    serde_json::json!({"op":"thread_import","spec":{"id":id,"backend_thread_id":args[2]}})
+                    serde_json::json!({"op":"thread_import","spec":spec})
                 )?)?
             );
         }

@@ -13,3 +13,42 @@ Native prompt completion and run settlement are separate. A tool may return a ba
 The controlled protocol suite runs with `python3 scripts/claude-smoke.py` and in the portable Linux rotation. The optional live check `python3 scripts/codex-runtime-live.py target/release/boxen --claude /opt/example/bin/claude --claude-background` uses the account's plan and exercises execution, resumption, selective correspondence, no-send completion, and a background wake.
 
 [T3 Code's Claude provider discovery](https://github.com/pingdotgg/t3code/blob/8cfd2b5211/apps/server/src/provider/ClaudeProvider.ts) · [T3 Code's Claude adapter](https://github.com/pingdotgg/t3code/blob/8cfd2b5211/apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts) · [Agent SDK model and lifecycle reference](https://code.claude.com/docs/en/agent-sdk/typescript)
+
+## Import a local Claude Code session
+
+```sh
+boxen import-claude HOST:PORT PUBLIC_KEY NATIVE_SESSION_UUID /original/workspace --id BOXEN_ID
+boxen watch HOST:PORT PUBLIC_KEY BOXEN_ID --once
+boxen start HOST:PORT PUBLIC_KEY /original/workspace MODEL "New request" --backend claude --thread BOXEN_ID
+```
+
+The authenticated `thread_import` operation accepts
+`{"id":"BOXEN_ID","backend":"claude","backend_thread_id":"NATIVE_SESSION_UUID","cwd":"/original/workspace"}`
+as its `spec`. The Boxen ID and native UUID address different authorities.
+For a Desktop conversation the UI identifier can differ from the native UUID.
+The daemon reads the native UUID's project JSONL from the configured workload
+account's normal Claude Code store (`CLAUDE_CONFIG_DIR`, default `~/.claude`).
+The current reader supports the standard path-encoded project directory and
+requires the daemon to run as the workload account. The source file is limited
+to 64 MiB and 100,000 records. Quiescing the source conversation gives the
+strongest snapshot consistency. The file metadata check detects changes during
+the read without acquiring a native writer lock.
+
+The existing run journal retains a snapshot of user and assistant text along the
+active branch, with historical event provenance and the saved title when
+available. Tool payloads, thinking, attachments, compact summaries and side
+branches stay in the native store. A completed import means the snapshot was
+accepted. It starts no inference, creates no mailbox and executes no historical
+effect. Exact ID retries return the accepted snapshot, including after restart or
+loss of the source file. A second import of the same native session is rejected.
+
+An explicit follow-up on the source host resumes the same native session after
+the other client stops writing to it. If that native session is unavailable,
+continuation fails and the snapshot remains readable. The imported Boxen thread
+uses ordinary request/response behavior. Claude Code import is exposed through
+the CLI and authenticated API. Existing clients can display the imported thread
+through their ordinary catalog and event replay.
+
+The controlled `scripts/claude-smoke.py` suite covers active-branch projection,
+catalog and replay, exact retries, same-session continuation and refusal when the
+native session is missing.

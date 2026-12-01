@@ -308,6 +308,7 @@ struct Turn<'a> {
     private: bool,
     secret: &'a str,
     session: Option<String>,
+    expected_session: Option<&'a str>,
     answer: String,
     join_text: bool,
     tools: OutstandingWork,
@@ -354,6 +355,12 @@ impl Turn<'_> {
             (Some("system"), Some("init")) => {
                 if self.session.is_none() {
                     let session = bounded_id(&frame["session_id"])?;
+                    if self
+                        .expected_session
+                        .is_some_and(|expected| expected != session)
+                    {
+                        return Err("Claude Code reported a different native session after imported continuation began; its effects may be uncertain".into());
+                    }
                     let model = frame["model"]
                         .as_str()
                         .filter(|model| model.len() <= 256)
@@ -555,6 +562,15 @@ pub fn execute(
 ) -> Result<RunOutcome> {
     let record = run.snapshot().record;
     let spec = &record.spec;
+    let imported_session = history
+        .native_import
+        .as_ref()
+        .map(|import| import.backend_thread_id.as_str());
+    if imported_session.is_some()
+        && (resume.as_deref() != imported_session || history.rebuild_reason.is_some())
+    {
+        return Ok(RunOutcome::Failed("Imported Claude Code continuation requires the original native session on its executing machine.".into()));
+    }
     let bridge = match &record.resident {
         Some(resident) => Bridge::start(jobs.clone(), run.clone(), resident.clone())?,
         None => Bridge::start_work(jobs.clone(), run.clone())?,
@@ -590,6 +606,9 @@ pub fn execute(
         ));
     }
     if matches!(init?, Setup::MissingSession) {
+        if imported_session.is_some() {
+            return Ok(RunOutcome::Failed("Claude Code could not find the imported native session. Its retained history remains available.".into()));
+        }
         rebuild = Some("Claude Code reported that its native session is unavailable.".into());
         drop(stream);
         stream = launch(None)?;
@@ -673,6 +692,7 @@ pub fn execute(
         private,
         secret: &bridge.token,
         session: None,
+        expected_session: imported_session,
         answer: String::new(),
         join_text: false,
         tools: OutstandingWork::default(),

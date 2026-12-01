@@ -133,7 +133,7 @@ fn extract_run_turns(run: &Arc<Run>, start_index: usize) -> Result<Vec<Extracted
     let spec = &record.spec;
     let (events, _) = run.batch(0, false)?;
 
-    // Imported Codex threads store multiple historical turns inside a single run.
+    // Imported native threads store multiple historical turns inside a single run.
     if record.imported.is_some() {
         let mut turns = Vec::new();
         let mut cur_user = String::new();
@@ -154,7 +154,7 @@ fn extract_run_turns(run: &Arc<Run>, start_index: usize) -> Result<Vec<Extracted
                 created_at: record.created_at,
                 backend: spec.backend.clone(),
                 model: spec.model.clone(),
-                status: snapshot.status.clone(),
+                status: if spec.backend == "claude" { "historical".into() } else { snapshot.status.clone() },
                 status_detail: None,
                 recovery: record.recovery.clone(),
                 user: std::mem::take(cur_user),
@@ -177,6 +177,10 @@ fn extract_run_turns(run: &Arc<Run>, start_index: usize) -> Result<Vec<Extracted
                 has_any = true;
                 if let Some(t) = ev.data["text"].as_str() {
                     cur_user = t.to_owned();
+                }
+            } else if ev.kind == "assistant_message" && ev.data["historical"] == true {
+                if let Some(text) = ev.data["text"].as_str().filter(|s| !s.trim().is_empty()) {
+                    cur_assistant.push(text.to_owned());
                 }
             } else if ev.kind == "backend" && ev.data["method"] == "item/completed" {
                 let item = &ev.data["params"]["item"];

@@ -2572,7 +2572,7 @@ impl Jobs {
                     .map(|name| self.describe_chat_endpoint(&format!("chat-completions:{name}"))),
             )
             .collect();
-        let mut info = json!({"native_thread_import":{"backend":"codex","history":"public_turn_item_snapshot","starts_execution":false,"resident_promotion":true},"messaging":{"protocol":"boxen-messaging-v1","instance_scoped":true,"builtin":"boxen","agent_tool":"boxen_messages","managed_tools":"registered_on_new_native_sessions"},"observations":{"protocol":"boxen-adapter-v1","input":"bounded_json","delivery":["activation","explicit_tool_read","adapter_result"],"managed_tools":"registered_on_new_native_sessions","pending_store_bytes":4194304}});
+        let mut info = json!({"native_thread_import":{"backend":"codex","backends":["codex","claude"],"claude_history":"active_branch_text","history":"public_turn_item_snapshot","starts_execution":false,"resident_promotion":true},"messaging":{"protocol":"boxen-messaging-v1","instance_scoped":true,"builtin":"boxen","agent_tool":"boxen_messages","managed_tools":"registered_on_new_native_sessions"},"observations":{"protocol":"boxen-adapter-v1","input":"bounded_json","delivery":["activation","explicit_tool_read","adapter_result"],"managed_tools":"registered_on_new_native_sessions","pending_store_bytes":4194304}});
         info["backends"] = json!(backends);
         info["checked_requests"] = json!({"start":"start_checked","resident_activate":"resident_activate_checked","completion_handoff":"start_until_handoff"});
         info["platform"] =
@@ -3283,7 +3283,9 @@ impl Jobs {
         }
         let done = terminal(&inner.snapshot.status);
         let mut response = None;
-        if done {
+        let imported_claude = inner.snapshot.record.imported.is_some()
+            && inner.snapshot.record.spec.backend == "claude";
+        if done && !imported_claude {
             let positions = Journal::ordered(
                 inner
                     .journal
@@ -3487,7 +3489,10 @@ impl Jobs {
                 let spec = &record.spec;
                 let resident_id = spec.resident_id.as_deref()
                     .or_else(|| record.resident.as_ref().map(|resident| resident.id.as_str()));
-                let title: String = spec.prompt.lines().next().filter(|line| !line.trim().is_empty())
+                let title: String = record.imported.as_ref()
+                    .and_then(|import| import.metadata["title"].as_str())
+                    .filter(|title| !title.trim().is_empty())
+                    .or_else(|| spec.prompt.lines().next().filter(|line| !line.trim().is_empty()))
                     .or_else(|| spec.attachments.first().map(|file| file.name.as_str()))
                     .unwrap_or("Untitled thread").chars().take(72).collect();
                 json!({
@@ -4116,8 +4121,8 @@ impl Jobs {
         let history = History {
             native_import: previous.iter().find_map(|prior| {
                 let imported = prior.run.inner.lock().unwrap().snapshot.record.imported.clone()?;
-                self.run_machine(prior.id)
-                    .is_ok_and(|machine| machine == self.machine_id())
+                (backend == Backend::Claude || self.run_machine(prior.id)
+                    .is_ok_and(|machine| machine == self.machine_id()))
                     .then_some(imported)
             }),
             directory: self.directory.clone(),

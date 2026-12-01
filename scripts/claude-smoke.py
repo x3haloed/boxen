@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Claude Code streams, lifecycle and session recovery through two paired daemons."""
 import json
+import os
+import re
 import pathlib
 import secrets
 import socket
@@ -10,6 +12,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 from smoke_helpers import PipeLines, python_launcher
 
@@ -30,6 +33,9 @@ with tempfile.TemporaryDirectory(prefix='boxen-claude-smoke-') as directory:
     homes = [scratch / name for name in ('viewer', 'runtime')]
     workspace = scratch / 'workspace'
     workspace.mkdir()
+    config = scratch / 'claude-config'
+    project = config / 'projects' / re.sub(r'[^a-zA-Z0-9]', '-', str(workspace))
+    project.mkdir(parents=True)
     addresses = [f'127.0.0.1:{port()}' for _ in homes]
     controls = [f'127.0.0.1:{port()}' for _ in homes]
     processes, tokens = [], []
@@ -49,6 +55,7 @@ with tempfile.TemporaryDirectory(prefix='boxen-claude-smoke-') as directory:
             command + ['--data-dir', str(homes[index]), 'serve', '--listen', addresses[index],
                        '--ui', controls[index], *runtime],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            env=os.environ | {'CLAUDE_CONFIG_DIR': str(config)},
         )
         lines = PipeLines(process.stdout)
         for _ in range(3):
@@ -229,9 +236,64 @@ with tempfile.TemporaryDirectory(prefix='boxen-claude-smoke-') as directory:
         processes[1].wait(timeout=5)
         processes[1], tokens[1] = boot(1)
         assert held_phase(restarted_source, 'returned')['reason'] == 'predecessor_interrupted'
+        native = str(uuid.uuid4())
+        ident = secrets.token_hex(32)
+        source = project / (native + '.jsonl')
+        def entry(record_id, parent, role, content, **fields):
+            return {'uuid': record_id, 'parentUuid': parent, 'sessionId': native, 'cwd': str(workspace),
+                    'type': role, 'message': {'role': role, 'content': content}, **fields}
+
+        rows = [
+            {'type': 'custom-title', 'sessionId': native, 'customTitle': 'Imported fixture'},
+            entry('user', None, 'user', 'Original user request'),
+            entry('rewound', 'user', 'assistant', 'Abandoned reply'),
+            entry('tool', 'user', 'assistant', [{'type': 'tool_use', 'input': {'secret': 'Tool payload'}}]),
+            entry('result', 'tool', 'user', [{'type': 'tool_result', 'content': 'Tool result'}]),
+            entry('answer', 'result', 'assistant', 'Original answer'),
+            entry('hidden', 'answer', 'assistant', 'Sidechain response', isSidechain=True),
+        ]
+        source.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        args = ('import-claude', *remote, native, str(workspace), '--id', ident)
+        imported = json.loads(cli(0, *args))
+        assert imported['backend_thread'] == native and imported['status'] == 'completed'
+        assert imported['record']['spec']['backend'] == 'claude'
+        summary = call({'op': 'list', 'summary_page': {'after': None}})
+        assert [item['title'] for item in summary['summaries']
+                if item['record']['spec']['id'] == ident] == ['Imported fixture']
+        history, _ = collect(ident)
+        assert [(event['kind'], event['data']['text']) for event in history if 'text' in event['data']] == [
+            ('user_message', 'Original user request'), ('assistant_message', 'Original answer'),
+        ]
+        assert call({'op': 'thread_result', 'id': ident})['response'] is None
+        assert not any(event['kind'] == 'backend_prompt_started' for event in history)
+        assert json.loads(cli(0, *args)) == imported
+        try:
+            call({'op': 'thread_import', 'spec': {
+                'id': secrets.token_hex(32), 'backend': 'claude',
+                'backend_thread_id': native.upper(), 'cwd': str(workspace)}})
+        except urllib.error.HTTPError as error:
+            assert error.code == 422 and 'already registered' in error.read().decode()
+        else:
+            raise AssertionError('A duplicate Claude Code session was accepted')
+        (workspace / '.claude-fixture-session').write_text(native)
+        follow = start('Continue from import', thread=ident)
+        replay, finished = collect(follow['id'])
+        assert finished['backend_thread'] == native and finished['status'] == 'completed'
+        assert not any(event['kind'] == 'backend_session_rebuilt' for event in replay)
+        processes[1].kill()
+        processes[1].wait(timeout=5)
+        processes[1], tokens[1] = boot(1)
+        source.unlink()
+        assert json.loads(cli(0, *args)) == imported and collect(ident)[0] == history
+        (workspace / '.claude-fixture-session').unlink()
+        failed = start('Missing imported session', thread=ident)
+        replay, finished = collect(failed['id'])
+        assert finished['status'] == 'failed' and finished['backend_thread'] is None
+        assert not any(event['kind'] in ('backend_session_rebuilt', 'backend_prompt_started') for event in replay)
+        print('PASS Claude Code import, active-branch text, duplicate rejection, warm resume, restart replay and missing-session refusal')
         print('PASS held Claude follow-up, independent contributors, revision checks, cancellation and restart')
-        replay, snapshot = collect(broken['id'])
-        assert events == replay and snapshot['status'] == 'interrupted'
+        broken_replay, snapshot = collect(broken['id'])
+        assert events == broken_replay and snapshot['status'] == 'interrupted'
         print('PASS Claude model discovery, exact-ID submission, late background wake, native model change and resume, explicit reconstruction, cancellation and interrupted replay')
     finally:
         for process in processes:

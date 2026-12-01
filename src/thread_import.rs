@@ -5,11 +5,34 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::time::Instant;
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[path = "claude_history.rs"]
+mod claude_history;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum NativeBackend {
+    #[default]
+    Codex,
+    Claude,
+}
+
+impl NativeBackend {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub id: String,
     pub backend_thread_id: String,
+    #[serde(default)]
+    backend: NativeBackend,
+    cwd: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -19,6 +42,8 @@ pub struct Provenance {
     pub imported_at: u64,
     pub history_sha256: String,
     pub turn_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_cwd: Option<String>,
 }
 
 fn native_id(id: &str) -> Result<()> {
@@ -31,7 +56,7 @@ fn native_id(id: &str) -> Result<()> {
             }
         })
     {
-        return Err("Codex thread import requires a native UUID thread ID".into());
+        return Err("native thread import requires a UUID session ID".into());
     }
     Ok(())
 }
@@ -40,24 +65,33 @@ impl Jobs {
     fn prior_import(&self, owner: &str, spec: &Request) -> Result<Option<Snapshot>> {
         valid_id(&spec.id)?;
         native_id(&spec.backend_thread_id)?;
+        match (spec.backend, spec.cwd.as_deref()) {
+            (NativeBackend::Codex, None) => {}
+            (NativeBackend::Claude, Some(cwd)) if Path::new(cwd).is_absolute() && cwd.len() <= 4096 => {}
+            _ => return Err("Claude Code import takes an absolute working directory; Codex obtains it from the native thread".into()),
+        }
         let runs = self.runs.lock().unwrap();
         if let Some(run) = runs.get(&spec.id) {
             let old = run.snapshot();
             if old.record.owner == owner
-                && old
-                    .record
-                    .imported
-                    .as_ref()
-                    .is_some_and(|p| p.backend_thread_id == spec.backend_thread_id)
+                && old.record.spec.backend == spec.backend.id()
+                && old.record.imported.as_ref().is_some_and(|p| {
+                    p.backend_thread_id == spec.backend_thread_id && p.source_cwd == spec.cwd
+                })
             {
                 return Ok(Some(old));
             }
             return Err("import ID already belongs to a different request or owner".into());
         }
-        if runs
-            .values()
-            .any(|r| r.snapshot().backend_thread.as_deref() == Some(&spec.backend_thread_id))
-        {
+        if runs.values().any(|run| {
+            let inner = run.inner.lock().unwrap();
+            let snapshot = &inner.snapshot;
+            snapshot.record.spec.backend == spec.backend.id()
+                && snapshot
+                    .backend_thread
+                    .as_ref()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(&spec.backend_thread_id))
+        }) {
             return Err("native thread is already registered on this daemon; its existing Boxen conversation retains ownership".into());
         }
         if self.residents.all().iter().any(|r| r.id == spec.id) {
@@ -66,16 +100,32 @@ impl Jobs {
         Ok(None)
     }
 
-    pub fn import_codex(&self, owner: &str, spec: Request) -> Result<Snapshot> {
+    pub fn import_native(&self, owner: &str, mut spec: Request) -> Result<Snapshot> {
+        if spec.backend == NativeBackend::Claude {
+            spec.backend_thread_id.make_ascii_lowercase();
+        }
+        self.read_and_import(owner, &spec).inspect_err(|_| {
+            logging::record(
+                Level::Warn,
+                Target::Workload,
+                "thread_import.rejected",
+                Context::run(&spec.id, &spec.id, owner),
+                || json!({"backend":spec.backend.id()}),
+                || Value::Null,
+            );
+        })
+    }
+
+    fn read_and_import(&self, owner: &str, spec: &Request) -> Result<Snapshot> {
         logging::record(
             Level::Info,
             Target::Workload,
             "thread_import.requested",
             Context::run(&spec.id, &spec.id, owner),
-            || json!({"backend":"codex","backend_thread_id":spec.backend_thread_id}),
+            || json!({"backend":spec.backend.id(),"backend_thread_id":spec.backend_thread_id}),
             || Value::Null,
         );
-        if let Some(old) = self.prior_import(owner, &spec)? {
+        if let Some(old) = self.prior_import(owner, spec)? {
             logging::record(
                 Level::Debug,
                 Target::Workload,
@@ -97,47 +147,37 @@ impl Jobs {
                 "native history import awaits the configured account's macOS login session".into(),
             );
         }
-        let mut reader =
-            NativeReader::open(&self.codex_path, owner, &execution, "thread_import", None)?;
-        let mut metadata = reader.request(
-            "thread/read",
-            json!({"threadId":spec.backend_thread_id,"includeTurns":false}),
-        )?["thread"]
-            .clone();
-        if metadata["id"] != spec.backend_thread_id {
-            return Err("native thread read returned a different identity".into());
-        }
+        let (metadata, turns) = match spec.backend {
+            NativeBackend::Codex => self.read_codex_history(owner, spec, &execution)?,
+            NativeBackend::Claude => {
+                if self.claude_path.is_none() {
+                    return Err("Claude Code is unavailable on the executing machine".into());
+                }
+                let source = claude_history::read(
+                    &execution,
+                    &spec.backend_thread_id,
+                    spec.cwd.as_deref().unwrap(),
+                )?;
+                logging::record(
+                    Level::Debug,
+                    Target::Runtime,
+                    "thread_import.claude_history_read",
+                    Context::run(&spec.id, &spec.id, owner),
+                    || json!({"backend_thread_id":spec.backend_thread_id,"turns":source.1.len()}),
+                    || Value::Null,
+                );
+                source
+            }
+        };
         let cwd = metadata["cwd"]
             .as_str()
-            .ok_or("native thread has no working directory")?
-            .to_string();
-        if !std::path::Path::new(&cwd).is_absolute() {
-            return Err("native working directory is not absolute on this host".into());
-        }
-        // Import is possible before workspace repair; execution still checks existence.
-        let model = metadata["model"].as_str().unwrap_or("").to_string();
-        metadata
-            .as_object_mut()
-            .ok_or("invalid native thread metadata")?
-            .remove("turns");
-        if serde_json::to_vec(&metadata)?.len() > 256 * 1024 {
-            return Err("native thread metadata exceeds 256 KiB; no import was accepted".into());
-        }
-        let turns = read_history(&mut reader, owner, &spec.backend_thread_id)?;
-        let after = reader.request(
-            "thread/read",
-            json!({"threadId":spec.backend_thread_id,"includeTurns":false}),
-        )?["thread"]
-            .clone();
-        for key in ["id", "updatedAt", "cwd", "model", "modelProvider"] {
-            if metadata[key] != after[key] {
-                return Err("native thread changed during import; no snapshot was accepted and a retry can read its current history".into());
-            }
-        }
+            .filter(|cwd| Path::new(cwd).is_absolute())
+            .ok_or("native working directory is not absolute on this host")?
+            .to_owned();
+        let model = metadata["model"].as_str().unwrap_or("").to_owned();
         let digest = state::hex(&Sha256::digest(serde_json::to_vec(&turns)?));
-        drop(reader);
         let _transition = self.transitions.lock().unwrap();
-        if let Some(old) = self.prior_import(owner, &spec)? {
+        if let Some(old) = self.prior_import(owner, spec)? {
             logging::record(
                 Level::Debug,
                 Target::Workload,
@@ -172,6 +212,7 @@ impl Jobs {
                 imported_at: at,
                 history_sha256: digest,
                 turn_count: turns.len(),
+                source_cwd: spec.cwd.clone(),
             }),
             observations: Vec::new(),
             scheduled: None,
@@ -187,7 +228,7 @@ impl Jobs {
                 resident_id: None,
                 id: spec.id.clone(),
                 thread_id: spec.id.clone(),
-                backend: "codex".into(),
+                backend: spec.backend.id().into(),
                 cwd,
                 model,
                 prompt: String::new(),
@@ -200,7 +241,7 @@ impl Jobs {
                 seq: 1,
                 at,
                 kind: "thread_imported".into(),
-                data: json!({"backend_thread_id":spec.backend_thread_id,"history":"Read-only snapshot of Codex's public turn/item projection; native session remains the execution continuity authority","turn_count":turns.len()}),
+                data: json!({"backend":spec.backend.id(),"backend_thread_id":spec.backend_thread_id,"history":match spec.backend { NativeBackend::Codex => "Public native turn/item snapshot", NativeBackend::Claude => "Active native branch user and assistant text snapshot" },"turn_count":turns.len()}),
             },
             Event {
                 seq: 2,
@@ -222,6 +263,19 @@ impl Jobs {
             Ok(())
         };
         for mut turn in turns {
+            if spec.backend == NativeBackend::Claude {
+                for message in turn.as_array().ok_or("native text turn is not an array")? {
+                    append(
+                        if message["role"] == "user" {
+                            "user_message"
+                        } else {
+                            "assistant_message"
+                        },
+                        message.clone(),
+                    )?;
+                }
+                continue;
+            }
             let items = turn
                 .as_object_mut()
                 .ok_or("native turn is not an object")?
@@ -258,7 +312,7 @@ impl Jobs {
         }
         append(
             "status",
-            json!({"status":"completed","detail":"History snapshot imported; no model turn was executed. Original turn statuses are retained separately."}),
+            json!({"status":"completed","detail":"History snapshot imported; import did not execute a model turn."}),
         )?;
         let snapshot = self.publish_history(record, events, &mut runs)?;
         logging::record(
@@ -270,6 +324,43 @@ impl Jobs {
             || Value::Null,
         );
         Ok(snapshot)
+    }
+
+    fn read_codex_history(
+        &self,
+        owner: &str,
+        spec: &Request,
+        execution: &crate::execution::Execution,
+    ) -> Result<(Value, Vec<Value>)> {
+        let mut reader =
+            NativeReader::open(&self.codex_path, owner, execution, "thread_import", None)?;
+        let mut metadata = reader.request(
+            "thread/read",
+            json!({"threadId":spec.backend_thread_id,"includeTurns":false}),
+        )?["thread"]
+            .clone();
+        if metadata["id"] != spec.backend_thread_id {
+            return Err("native thread read returned a different identity".into());
+        }
+        metadata
+            .as_object_mut()
+            .ok_or("invalid native thread metadata")?
+            .remove("turns");
+        if serde_json::to_vec(&metadata)?.len() > 256 * 1024 {
+            return Err("native thread metadata exceeds 256 KiB; no import was accepted".into());
+        }
+        let turns = read_history(&mut reader, owner, &spec.backend_thread_id)?;
+        let after = reader.request(
+            "thread/read",
+            json!({"threadId":spec.backend_thread_id,"includeTurns":false}),
+        )?["thread"]
+            .clone();
+        for key in ["id", "updatedAt", "cwd", "model", "modelProvider"] {
+            if metadata[key] != after[key] {
+                return Err("native thread changed during import; no snapshot was accepted and a retry can read its current history".into());
+            }
+        }
+        Ok((metadata, turns))
     }
 }
 
