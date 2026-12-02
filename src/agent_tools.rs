@@ -244,6 +244,8 @@ pub fn resident_tool(
                 body: String,
                 reply_to: Option<Address>,
                 in_reply_to: Option<String>,
+                #[serde(default)]
+                attachments: Vec<String>,
             }
             let input: Input = serde_json::from_value(args)?;
             let source = format!("run:{run_id}:{call_id}");
@@ -254,13 +256,85 @@ pub fn resident_tool(
                     None => crate::state::random_hex()?,
                 },
             };
+            crate::jobs::valid_id(&id)?;
+            let sender = Address::Resident {
+                id: resident.id.clone(),
+            };
+            let mut attachments = Vec::new();
+            let mut attachment_request = None;
+            if !input.attachments.is_empty() {
+                use sha2::{Digest, Sha256};
+                if input.attachments.len() > crate::attachments::MESSAGE_LIMIT
+                    || input
+                        .attachments
+                        .iter()
+                        .any(|path| path.is_empty() || path.len() > 4096)
+                {
+                    return Err(
+                        "mail carries at most eight attachment paths of 1–4096 bytes".into(),
+                    );
+                }
+                if matches!(input.to, Address::Connector { .. }) {
+                    return Err(
+                        "attachment paths in this tool address Boxen resident or client mail"
+                            .into(),
+                    );
+                }
+                let fingerprint = format!(
+                    "{:x}",
+                    Sha256::digest(serde_json::to_vec(&(&id, &input.attachments))?)
+                );
+                let run = jobs.get(owner, run_id)?;
+                if let Some(prior) =
+                    jobs.mailboxes
+                        .outgoing_attachment_retry(&sender, &id, &fingerprint)?
+                {
+                    attachments = prior;
+                    run.diagnostic(
+                        crate::logging::Level::Debug,
+                        "mailbox.attachments_recovered",
+                        || json!({"message_id":id,"count":attachments.len()}),
+                        || Value::Null,
+                    );
+                } else {
+                    let record = run.snapshot().record;
+                    let execution = record
+                        .execution
+                        .as_ref()
+                        .ok_or("attachment capture requires the accepted workload account")?;
+                    for path in input.attachments {
+                        if run.cancellation_requested() {
+                            return Err(
+                                "attachment capture was cancelled before mail acceptance".into()
+                            );
+                        }
+                        let path = std::path::Path::new(&record.spec.cwd).join(path);
+                        let captured = jobs.attachments.capture_for_run(&path, execution);
+                        if captured.is_err() {
+                            run.diagnostic(
+                                crate::logging::Level::Warn,
+                                "mailbox.attachment_capture_failed",
+                                || json!({"message_id":id,"captured":attachments.len()}),
+                                || Value::Null,
+                            );
+                        }
+                        attachments.push(captured?);
+                    }
+                    run.diagnostic(
+                        crate::logging::Level::Info,
+                        "mailbox.attachments_prepared",
+                        || json!({"message_id":id,"count":attachments.len()}),
+                        || Value::Null,
+                    );
+                }
+                attachment_request = Some(fingerprint);
+            }
             let message = jobs.send_mail(
                 owner,
-                Address::Resident {
-                    id: resident.id.clone(),
-                },
+                sender,
                 MailSend {
-                    attachments: vec![],
+                    attachments,
+                    attachment_request,
                     service: None,
                     id,
                     to: input.to,
@@ -272,6 +346,10 @@ pub fn resident_tool(
                 source,
             )?;
             let mut receipt = crate::messaging::legacy_send_result(jobs, &message)?;
+            receipt
+                .as_object_mut()
+                .expect("mail receipt object")
+                .remove("attachment_request");
             receipt["status"] = receipt["delivery"]["status"].clone();
             Ok(receipt)
         }
@@ -320,7 +398,7 @@ pub fn resident_tools() -> Vec<Value> {
         json!({"type":"function","name":"boxen_messages","description":"This tool lists messaging connector instances associated with this resident, reads its inbox, sends messages, reads delivery status, and inspects permissions or manages attention. Policy controls permission; attention never grants access. permissions and attention take instance. watch/unwatch and mute/unmute take instance, expected_revision and scope; scope kinds are conversation, space (Discord guild), parent, user, direct or all. update_attention replaces attention at expected_revision. Watching selects ordinary messages, while default direct_messages, mentions and replies select directed correspondence; muted scopes override interest. Existing receive bindings seed the initial watched conversations. Outgoing messages remain independent of attention. call queues a declared connector operation with to, operation and arguments; list exposes tools and their permission requirements. A call waits up to wait_ms (default 5000, maximum 20000) for a service result; timeout leaves the retained request available through status, without repeating its effect. Addresses contain instance and conversation; the built-in boxen instance uses resident:ID or client:MACHINE:ID conversations. External instances declare account identity and explicit receive/send bindings. Send takes body and to, with optional subject, id and in_reply_to (a Boxen message id). A retained id makes an exact send retry idempotent across calls; each new call without an id can create new correspondence. Boxen mail requires a subject; external conversations can accept a subject-free message. Success can mean locally queued; status distinguishes service acceptance, rejection and uncertain effects. Status takes the outgoing id, or in_reply_to alone for the default reply made with boxen_send_message. An uncertain external send is not automatically repeated. Inbox originals retain connector/account/conversation/native-author provenance; presentation is distinct from understanding. Assistant text outside sending tools remains private narration, and an activation can finish without replying.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["list","inbox","send","status","call","permissions","attention","watch","unwatch","mute","unmute","update_attention"]},"id":{"type":"string"},"after":{"type":"integer","minimum":0},"instance":{"type":"string"},"operation":{"type":"string"},"arguments":{"type":"object"},"wait_ms":{"type":"integer","minimum":0,"maximum":20000},"expected_revision":{"type":"integer","minimum":1},"scope":{"type":"object","properties":{"kind":{"type":"string","enum":["all","conversation","space","parent","user","direct"]},"id":{"type":"string"}},"required":["kind"],"additionalProperties":false},"attention":{"type":"object"},"to":{"type":"object","properties":{"instance":{"type":"string"},"conversation":{"type":"string"}},"required":["instance","conversation"],"additionalProperties":false},"subject":{"type":"string"},"body":{"type":"string"},"in_reply_to":{"type":"string"}},"required":["action"],"additionalProperties":false}}),
         json!({"type":"function","name":"boxen_schedule","description":"This tool manages host-local one-time and recurring activations of this resident. A create spec saves id, name, directions, at_ms (Unix milliseconds), and optional interval_ms (1000–31536000000). The saved schedule and later activations retain the creating run and tool call. Timing acceptance leaves the later execution outcome open. Creation does not send mail. An interval is anchored elapsed wall time, not a local-calendar rule. Overdue recurring ticks coalesce and active targets wait. list returns up to limit (default 20, maximum 50) definitions without direction bodies, with next_after_id for the next page; get returns one full definition; history returns occurrence records after an optional sequence cursor. update applies a patch when expected_revision matches; enabled false pauses future dispatch, delete true retains a tombstone, and neither cancels an accepted run. interval_ms 0 removes recurrence on update. Output remains private narration unless this resident explicitly sends a message. Schedule dispatch acceptance is distinct from workload completion; linked run journals own outcomes.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["list","get","history","create","update"]},"id":{"type":"string"},"after":{"type":"integer","minimum":0},"after_id":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":50},"spec":{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"directions":{"type":"string"},"at_ms":{"type":"integer","minimum":1},"interval_ms":{"type":"integer","minimum":1000}},"required":["id","name","at_ms"],"additionalProperties":false},"patch":{"type":"object","properties":{"expected_revision":{"type":"integer","minimum":1},"name":{"type":"string"},"directions":{"type":"string"},"at_ms":{"type":"integer","minimum":1},"interval_ms":{"type":"integer","minimum":0},"enabled":{"type":"boolean"},"delete":{"type":"boolean"}},"required":["expected_revision"],"additionalProperties":false}},"required":["action"],"additionalProperties":false}}),
         json!({"type":"function","name":"boxen_mailbox","description":"This tool reads this resident's durable inbox after an optional sequence cursor. Queued messages have not been included in an activation; presented_in identifies the run whose recorded input contains them. Presentation does not prove understanding or require a reply. Assistant text outside sending tools is private activity, not delivered mail.","inputSchema":{"type":"object","properties":{"after":{"type":"integer","minimum":0}},"additionalProperties":false}}),
-        json!({"type":"function","name":"boxen_send_message","description":"This tool explicitly sends mail from this resident. Its JSON receipt contains id, status and delivery details. Accepted means the destination accepted the message; queued means Boxen retained it for delivery. A missing or unreadable receipt leaves the outcome unknown. A nonblank subject and body are conditions of acceptance. With in_reply_to and no id, the resident and incoming message determine one reply ID. An exact retry recovers the existing send and changed input under that ID is rejected. boxen_messages status with in_reply_to looks up that default reply without sending. An explicit 64-character lowercase hex id identifies a separate send, including a deliberate follow-up, and makes exact retries idempotent; status with id looks up that send. The incoming reply_to address identifies its return destination. Finishing an activation does not require sending.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"to":address,"subject":{"type":"string"},"body":{"type":"string"},"reply_to":address,"in_reply_to":{"type":"string"}},"required":["to","subject","body"],"additionalProperties":false}}),
+        json!({"type":"function","name":"boxen_send_message","description":"This tool explicitly sends mail from this resident. Its JSON receipt contains id, status and delivery details. Accepted means the destination accepted the message; queued means Boxen retained it for delivery. A missing or unreadable receipt leaves the outcome unknown. A nonblank subject and either text or attachments are conditions of acceptance. For resident or client mail, attachments contains up to eight local file paths of regular files up to 32 MiB each. Relative paths resolve in the accepted run workspace. Boxen retains the bytes before accepting mail; exact retries reuse that snapshot. With in_reply_to and no id, the resident and incoming message determine one reply ID. An exact retry recovers the existing send and changed input under that ID is rejected. boxen_messages status with in_reply_to looks up that default reply without sending. An explicit 64-character lowercase hex id identifies a separate send, including a deliberate follow-up, and makes exact retries idempotent; status with id looks up that send. The incoming reply_to address identifies its return destination. Finishing an activation does not require sending.","inputSchema":{"type":"object","properties":{"attachments":{"type":"array","items":{"type":"string"},"maxItems":8},"id":{"type":"string"},"to":address,"subject":{"type":"string"},"body":{"type":"string"},"reply_to":address,"in_reply_to":{"type":"string"}},"required":["to","subject","body"],"additionalProperties":false}}),
         json!({"type":"function","name":"boxen_thread_request","description":"This tool submits an ordinary request to an identity-less workload thread. request_id is a new 64-character lowercase hex id retained across retries of the exact request. thread_id identifies an existing anonymous conversation; omission starts a new thread. The request returns run metadata immediately; boxen_thread_result retrieves its eventual conventional response. This channel is distinct from sending mailbox messages. Working directory and model default to this resident's configured values.","inputSchema":{"type":"object","properties":{"request_id":{"type":"string"},"thread_id":{"type":"string"},"prompt":{"type":"string"},"cwd":{"type":"string"},"model":{"type":"string"}},"required":["request_id","prompt"],"additionalProperties":false}}),
         json!({"type":"function","name":"boxen_thread_result","description":"This tool returns an identity-less request's current status and, when finished, its conventional assistant response. request_id is the run id returned by boxen_thread_request. Reading a pending result does not create another request or send mail. Resident narration is not available through this request/response tool.","inputSchema":{"type":"object","properties":{"request_id":{"type":"string"}},"required":["request_id"],"additionalProperties":false}}),
     ]

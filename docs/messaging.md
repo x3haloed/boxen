@@ -110,7 +110,11 @@ the outcome unknown. `boxen_messages` with `action: "status"` and the original
 `in_reply_to` reads the default reply's current receipt without sending. An
 exact retry recovers the existing send, and a rewritten draft conflicts. An
 explicit fresh ID permits a deliberate follow-up, and its receipt is available
-by outgoing `id`.
+by outgoing `id`. For Boxen resident and client mail, `attachments` lists up to
+eight regular files of at most 32 MiB each. Relative paths use the accepted run's
+working directory. Boxen reads files under the workload account and retains
+their bytes before accepting the message. An exact retry with the same ordered
+paths reuses those snapshots, even after a source file changes or disappears.
 
 `inbox` reads this resident's shared intake, or an operator-supplied Boxen
 `conversation`, after an optional global `after` cursor. Messages retain native

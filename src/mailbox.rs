@@ -51,6 +51,8 @@ impl Address {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Send {
+    #[serde(skip)]
+    pub attachment_request: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<crate::attachments::Attachment>,
 
@@ -67,6 +69,8 @@ pub struct Send {
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Message {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_request: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<crate::attachments::Attachment>,
 
@@ -101,6 +105,7 @@ impl Message {
             && self.in_reply_to == spec.in_reply_to
             && self.service == spec.service
             && self.attachments == spec.attachments
+            && self.attachment_request == spec.attachment_request
     }
 }
 pub enum Route<'a> {
@@ -472,6 +477,7 @@ impl Mailboxes {
         }
         let message = Message {
             attachments: spec.attachments,
+            attachment_request: spec.attachment_request,
             network: destination
                 .map(|d| json!({"source_machine":self.machine,"destination_machine":d})),
             service: spec.service,
@@ -534,6 +540,7 @@ impl Mailboxes {
             || message.body.len() > 32768
             || message.service.is_some()
             || message.origin.is_some()
+            || message.attachment_request.is_some()
             || message.source.len() > 256
             || serde_json::to_vec(&message.network)?.len() > 512
             || crate::state::key(&message.owner).is_err()
@@ -581,6 +588,32 @@ impl Mailboxes {
             .map(|m| m.owner.clone())
             .collect()
     }
+    pub fn outgoing_attachment_retry(
+        &self,
+        sender: &Address,
+        id: &str,
+        fingerprint: &str,
+    ) -> Result<Option<Vec<crate::attachments::Attachment>>> {
+        self.check()?;
+        let inner = self.inner.lock().unwrap();
+        match inner
+            .ids
+            .get(id)
+            .and_then(|index| inner.messages.get(*index))
+        {
+            Some(message)
+                if &message.sender == sender
+                    && message.attachment_request.as_deref() == Some(fingerprint) =>
+            {
+                Ok(Some(message.attachments.clone()))
+            }
+            Some(_) => {
+                Err("message id already accepted with different attachment input or sender".into())
+            }
+            None => Ok(None),
+        }
+    }
+
     pub fn retry(&self, sender: &Address, spec: &Send, source: &str) -> Result<Option<Message>> {
         self.check()?;
         let inner = self.inner.lock().unwrap();

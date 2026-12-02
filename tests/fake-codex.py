@@ -304,20 +304,29 @@ def work(prompt):
             if incoming["body"] != "RECOVER_REPLY":
                 continue
             lookup = {"action": "status", "in_reply_to": incoming["id"]}
+            file = pathlib.Path("review-fixture.md")
             reply = {"to": incoming["reply_to"], "subject": "Original reply",
-                     "body": "Original draft", "in_reply_to": incoming["id"]}
+                     "body": "Original draft", "in_reply_to": incoming["id"],
+                     "attachments": [str(file)]}
+            response, _ = invoke("boxen_send_message", reply, 267, dynamic=True)
+            assert not response["success"]
             response, _ = invoke("boxen_messages", lookup, 260, dynamic=True)
             assert not response["success"]
+            file.write_bytes(b"# Resident attachment\nOriginal bytes.\n")
             invoke("boxen_send_message", reply, 261, dynamic=True, discard_receipt=True)
+            file.unlink()
             response, recovered = invoke("boxen_messages", lookup, 262, dynamic=True)
             assert response["success"] and recovered["body"] == reply["body"]
             response, retry = invoke("boxen_send_message", reply, 263, dynamic=True)
             assert response["success"] and retry["id"] == recovered["id"]
+            assert retry["attachments"] == recovered["attachments"]
+            response, conflict = invoke("boxen_send_message", {**reply, "attachments": ["other.md"]}, 266, dynamic=True)
+            assert not response["success"] and "different attachment input" in conflict["error"]
             assert retry["status"] == retry["delivery"]["status"]
             assert retry["status"] in ("queued", "accepted")
             response, conflict = invoke("boxen_send_message", {**reply, "body": "Rewritten draft"}, 264, dynamic=True)
             assert not response["success"] and "different input" in conflict["error"]
-            follow_up = {**reply, "id": secrets.token_hex(32), "body": "Intentional follow-up"}
+            follow_up = {**reply, "id": secrets.token_hex(32), "body": "Intentional follow-up", "attachments": []}
             response, sent = invoke("boxen_send_message", follow_up, 265, dynamic=True)
             assert response["success"] and sent["id"] == follow_up["id"]
         relays=[m for m in activation["messages"] if m["body"].startswith("RELAY:")]

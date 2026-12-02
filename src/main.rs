@@ -67,6 +67,15 @@ fn main() {
 
 fn run() -> Result<()> {
     let mut args: Vec<String> = env::args().skip(1).collect();
+    if let [command, path] = args.as_slice()
+        && command == "internal-read-attachment"
+    {
+        use std::io::Write;
+        std::io::stdout().lock().write_all(&attachments::Store::read_local(
+            std::path::Path::new(path),
+        )?)?;
+        return Ok(());
+    }
     let directory = take_option(&mut args, "--data-dir")?
         .map(PathBuf::from)
         .or_else(|| env::var_os("BOXEN_HOME").map(PathBuf::from))

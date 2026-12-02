@@ -328,6 +328,7 @@ fn accept_wake(jobs: &Jobs, args: &Value) -> Result<Value> {
         )),
     };
     let spec = Send {
+        attachment_request: None,
         id: id.into(),
         to: Address::Resident {
             id: resident.into(),

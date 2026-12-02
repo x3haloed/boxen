@@ -585,7 +585,11 @@ fn deliver(
         };
         jobs.attachments
             .transfer(&message.attachments, &mut request)?;
-        let receipt = request(json!({"op":"network_mail","message":message}))?;
+        let mut envelope = serde_json::to_value(message)?;
+        if let Some(fields) = envelope.as_object_mut() {
+            fields.remove("attachment_request");
+        }
+        let receipt = request(json!({"op":"network_mail","message":envelope}))?;
         if receipt["id"] != message.id
             || receipt["accepted_on"] != destination
             || receipt["status"] != "accepted"

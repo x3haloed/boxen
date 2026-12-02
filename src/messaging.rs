@@ -665,6 +665,7 @@ pub fn operation(
                     owner,
                     Address::Resident { id: r.into() },
                     Send {
+                        attachment_request: None,
                         attachments: vec![],
                         service: Some(service),
                         id: message_id,
@@ -804,6 +805,7 @@ pub fn operation(
                     .or_else(|| jobs.mailboxes.source_id(&source))
                     .unwrap_or(state::random_hex()?);
                 let spec = Send {
+                    attachment_request: None,
                     attachments: vec![],
                     service: None,
                     id: message_id,
@@ -1336,6 +1338,7 @@ pub(crate) fn guest_chat_send_files(
             id: resident.id.clone(),
         },
         Send {
+            attachment_request: None,
             id,
             to: target,
             body: input.body,
@@ -1425,6 +1428,7 @@ fn guest_chat_send(jobs: &Jobs, owner: &str, id: &str, args: &Value) -> Result<V
         owner,
         guest.clone(),
         Send {
+            attachment_request: None,
             attachments,
             service: None,
             id: message_id.clone(),
@@ -1536,6 +1540,7 @@ fn ingest_locked(jobs: &Jobs, owner: &str, id: &str, args: &Value) -> Result<Val
                     conversation: conversation.into(),
                 },
                 Send {
+                    attachment_request: None,
                     attachments: vec![],
                     service: None,
                     id: mid,

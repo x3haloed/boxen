@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Test real daemons/transport/storage against a deterministic backend fixture."""
 from smoke_helpers import fake_codex
+import base64
+import hashlib
 import json
 import os
 import pathlib
@@ -151,7 +153,16 @@ with tempfile.TemporaryDirectory(prefix="boxen-workloads-") as temporary:
         recovered = inbox(recovery_client)
         assert [m["body"] for m in recovered] == ["Original draft", "Intentional follow-up"]
         assert all(m["in_reply_to"] == incoming["id"] for m in recovered)
-        print("PASS Codex reply receipt recovery, exact retry, changed-draft rejection and deliberate follow-up")
+        assert recovered[0]["sender"] == {"type": "resident", "id": ident}
+        assert "attachment_request" not in recovered[0]
+        original = b"# Resident attachment\nOriginal bytes.\n"
+        file, = recovered[0]["attachments"]
+        assert file == {"name": "review-fixture.md", "size": len(original),
+                        "digest": hashlib.sha256(original).hexdigest()}
+        downloaded = request({"op": "attachment", "action": "read", "file": file, "offset": 0},
+                             destination={"peer": keys[0], "address": ""})
+        assert base64.b64decode(downloaded["data"]) == original
+        print("PASS Codex reply attachment delivery and byte recovery after source removal, exact retry, and deliberate follow-up")
 
         recipient=resident("Recipient resident")
         send(ident,"RELAY:"+recipient["id"],clients[0])

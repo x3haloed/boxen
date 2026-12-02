@@ -94,6 +94,46 @@ impl Store {
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or("attachment filename is UTF-8")?;
+        self.capture(name, &Self::read_local(path)?)
+    }
+    pub(crate) fn capture_for_run(
+        &self,
+        path: &Path,
+        execution: &crate::execution::Execution,
+    ) -> Result<Attachment> {
+        #[cfg(unix)]
+        if execution.uid != Some(unsafe { libc::geteuid() }) {
+            if execution.mode != crate::execution::Mode::UserSession
+                || execution.platform != "macos"
+            {
+                return Err("attachment reads require the workload account".into());
+            }
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or("attachment filename is UTF-8")?;
+            let output = execution
+                .command(crate::platform::executable()?)
+                .arg("internal-read-attachment")
+                .arg(path)
+                .output()?;
+            if !output.status.success() {
+                return Err(format!(
+                    "attachment read as workload account failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )
+                .into());
+            }
+            if output.stdout.len() as u64 > FILE_LIMIT {
+                return Err("attachment grew beyond 32 MiB".into());
+            }
+            return self.capture(name, &output.stdout);
+        }
+        #[cfg(not(unix))]
+        let _ = execution;
+        self.capture_local(path)
+    }
+    pub(crate) fn read_local(path: &Path) -> Result<Vec<u8>> {
         let mut options = OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
@@ -111,7 +151,7 @@ impl Store {
         if bytes.len() as u64 > FILE_LIMIT {
             return Err("attachment grew beyond 32 MiB".into());
         }
-        self.capture(name, &bytes)
+        Ok(bytes)
     }
     pub fn require(&self, files: &[Attachment]) -> Result<()> {
         if files.len() > MESSAGE_LIMIT {
