@@ -198,3 +198,27 @@ daemons, exercises a resident across the network, and verifies review,
 stale-revision recovery, delegated no-change, and the separate reader's result.
 The optional `--live-codex EXECUTABLE` runs the curation through an already
 authenticated Codex model and may consume the configured account's usage.
+
+## Local knowledge viewer
+
+`viewer.py` serves a read-only wiki from the local addon database. It lists KBs
+granted to the selected Boxen owner, indexes published topics, and uses the
+existing search and claim-read behavior. Article links lead to sources, related
+claims, and exact revisions where a citation names one. The viewer process opens
+SQLite read-only.
+
+Run it on the storage host with the same Python 3 runtime, pointing it at the
+addon database. The viewer uses a separate random token file, protected by the
+operating account, and binds only to IPv4 loopback.
+
+```sh
+umask 077
+python3 -c 'import secrets; print(secrets.token_hex(32))' > ./knowledge-state/viewer-token
+python3 addons/knowledge/viewer.py --db ./knowledge-state/knowledge.sqlite \
+  --owner "$(boxen identity)" --token-file ./knowledge-state/viewer-token
+```
+
+A local launcher opens `http://127.0.0.1:42872/open/TOKEN`, with the contents
+of the viewer token file substituted for `TOKEN`. The viewer redirects to
+the clean address after setting a browser session cookie. The token URL
+grants read access to the selected owner's viewer.
