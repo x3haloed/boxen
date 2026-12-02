@@ -289,6 +289,21 @@ def main():
 
         staged = eventually(awaiting_review, "Curator did not stage the remote delta", seconds=150 if options.live_codex else 55)
         assert staged["curator"] == [keys[1], keys[1], resident], staged
+        inbox = api(1, {"op": "resident_inbox", "id": resident})
+        wakes = [m for m in inbox["messages"] if m["source"].startswith("knowledge:")]
+        assert len(wakes) == 1, wakes
+        assert wakes[0]["sender"]["machine"] == keys[0]
+        assert wakes[0]["sender"]["id"] != keys[0], wakes
+        wake_id = wakes[0]["id"]
+        activation_inputs = [
+            event["data"]["text"]
+            for journal in (homes[1] / "runs").glob("*/events.jsonl")
+            for event in map(json.loads, journal.read_text().splitlines())
+            if event["kind"] == "activation_input"
+        ]
+        envelopes = [json.loads(prompt.split("\n", 1)[1]) for prompt in activation_inputs]
+        assert any({"id": wake_id, "source": "boxen_knowledge_wake"} in envelope["system_messages"]
+                   for envelope in envelopes), envelopes
         agent(2, [
             step("proposal", {"status": "awaiting_review"}, kb="deployment", proposal_id="correction"),
             step("read", {"body": CLAIM["body"]}, machine=keys[0], kb="deployment", claim_id="worker-limit"),

@@ -1169,12 +1169,19 @@ fn operator_inbox(ui: &mut egui::Ui, data: &mut Data, key: &ThreadKey, actions: 
         .iter()
         .map(|message| {
             let from = &message["sender"];
-            if from["type"] == "client" {
-                from["machine"]
+            if knowledge_wake(message) {
+                "Boxen knowledge service · system notice".into()
+            } else if from["type"] == "client" {
+                let machine = from["machine"]
                     .as_str()
                     .and_then(|id| data.saved.destinations.iter().find(|dest| dest.key == id))
-                    .map(|dest| dest.label.clone())
-                    .unwrap_or_else(|| "Client".into())
+                    .map(|dest| dest.label.as_str());
+                match (human_sender(message), machine) {
+                    (true, Some(machine)) => format!("Operator · {machine}"),
+                    (true, None) => "Operator".into(),
+                    (false, Some(machine)) => format!("Client · {machine}"),
+                    (false, None) => "Client".into(),
+                }
             } else if let Some(id) = from["id"].as_str() {
                 agent_name(
                     data,
@@ -1615,7 +1622,18 @@ fn snippet(m: &Value) -> String {
 }
 // Stable machine clients represent the human desktop on each network member.
 // Arbitrary client IDs (including automation senders) remain separate identities.
+fn knowledge_wake(message: &Value) -> bool {
+    let sender = &message["sender"];
+    let fields = (sender["machine"].as_str(), message["id"].as_str());
+    sender["type"] == "client"
+        && matches!(fields, (Some(machine), Some(id))
+            if message["source"] == format!("knowledge:{machine}:{id}"))
+}
+
 fn human_sender(message: &Value) -> bool {
+    if knowledge_wake(message) {
+        return false;
+    }
     let sender = &message["sender"];
     sender["type"] == "client"
         && sender["machine"]
@@ -1634,6 +1652,22 @@ fn incoming_for(message: &Value, stored: &ThreadKey, agent: &ThreadKey) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn knowledge_wakes_are_separate_from_operator_correspondence() {
+        let operator = json!({
+            "id":"message","sender":{"type":"client","machine":"machine","id":"machine"},
+            "source":"client:machine:machine:message","body":"knowledge:machine:message"
+        });
+        assert!(human_sender(&operator));
+        let mut wake = operator.clone();
+        wake["source"] = json!("knowledge:machine:message");
+        assert!(knowledge_wake(&wake));
+        assert!(!human_sender(&wake));
+        wake["sender"]["id"] = json!("system-client");
+        assert!(knowledge_wake(&wake));
+        assert!(!human_sender(&wake));
+    }
+
     #[test]
     fn draft_and_uncertain_exact_request_survive_workspace_serialization() {
         let d = Draft {

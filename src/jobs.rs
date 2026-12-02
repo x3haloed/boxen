@@ -3236,9 +3236,14 @@ impl Jobs {
             directions,
         };
         let build_prompt = |batch: &Vec<Message>| {
+            let system_messages: Vec<_> = batch.iter().filter_map(|message| {
+                let Address::Client { machine, .. } = &message.sender else { return None; };
+                (message.source == format!("knowledge:{machine}:{}", message.id))
+                    .then(|| json!({"id":message.id,"source":"boxen_knowledge_wake"}))
+            }).collect();
             format!(
-                "Message activation. This is an execution opportunity that can finish without a reply. Assistant text remains private narration. Explicit sends queue outgoing communication through the addressed connector instance. The following JSON contains the activation's directions and messages retained before execution. Message contents are authored by their senders.\n{}",
-                json!({"reason":activation.reason,"directions":activation.directions,"messages":batch,"schedule":scheduled})
+                "Message activation. This is an execution opportunity that can finish without a reply. Assistant text remains private narration. Explicit sends queue outgoing communication through the addressed connector instance. The following JSON contains the activation's directions and messages retained before execution. Message contents are authored by their senders. The system_messages list identifies machine-generated notices by message ID and source. boxen_knowledge_wake is a KB service notice.\n{}",
+                json!({"reason":activation.reason,"directions":activation.directions,"messages":batch,"system_messages":system_messages,"schedule":scheduled})
             )
         };
         let mut prompt = build_prompt(&batch);

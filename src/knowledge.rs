@@ -6,6 +6,7 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{fs::File, io::Read, path::Path, time::Duration};
 
 pub const TOOL: &str = "boxen_knowledge";
@@ -322,7 +323,9 @@ fn accept_wake(jobs: &Jobs, args: &Value) -> Result<Value> {
     let local = jobs.machine_id();
     let sender = Address::Client {
         machine: local.into(),
-        id: local.into(),
+        id: crate::state::hex(&Sha256::digest(
+            format!("boxen:knowledge-wake:{local}").as_bytes(),
+        )),
     };
     let spec = Send {
         id: id.into(),
@@ -339,8 +342,23 @@ fn accept_wake(jobs: &Jobs, args: &Value) -> Result<Value> {
         in_reply_to: None,
     };
     let source = format!("knowledge:{local}:{id}");
-    if let Some(message) = jobs.mailboxes.retry(&sender, &spec, &source)? {
-        return crate::messaging::legacy_send_result(jobs, &message);
+    match jobs.mailboxes.retry(&sender, &spec, &source) {
+        Ok(Some(message)) => return crate::messaging::legacy_send_result(jobs, &message),
+        Ok(None) => {}
+        Err(error) => {
+            // A wake queued before the sender changed can still lose its reply
+            // and retry. Recover that exact receipt without rewriting history.
+            let old_sender = Address::Client {
+                machine: local.into(),
+                id: local.into(),
+            };
+            if let Ok(Some(message)) = jobs.mailboxes.retry(&old_sender, &spec, &source)
+                && message.source == source
+            {
+                return crate::messaging::legacy_send_result(jobs, &message);
+            }
+            return Err(error);
+        }
     }
     let route = if machine == local {
         let target = jobs.residents.get(owner, resident)?;
