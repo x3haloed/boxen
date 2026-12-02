@@ -1662,7 +1662,7 @@ enum ActivationCause {
 }
 impl Jobs {
     pub fn knowledge_config(&self) -> PathBuf {
-        self.directory.with_file_name("knowledge-addon.json")
+        self.directory.with_file_name(crate::knowledge::CONFIG)
     }
 
     pub(crate) fn runtime_home(&self) -> Option<&Path> {

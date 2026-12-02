@@ -2,13 +2,22 @@
 
 import argparse
 from contextlib import contextmanager
+from dataclasses import dataclass
+import hashlib
 import heapq
 import hmac
+import itertools
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import re
+import secrets
 import sqlite3
 import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
 
 
 class Rejected(ValueError):
@@ -47,6 +56,26 @@ CREATE TABLE IF NOT EXISTS links (
 );
 CREATE INDEX IF NOT EXISTS incoming ON links(target_book,target_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(book UNINDEXED, id UNINDEXED, terms);
+CREATE TABLE IF NOT EXISTS curators (
+    book TEXT PRIMARY KEY REFERENCES books(id), binding TEXT NOT NULL,
+    machine TEXT NOT NULL, owner TEXT NOT NULL, resident TEXT NOT NULL, policy TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS decisions (
+    book TEXT REFERENCES books(id), id TEXT, principal TEXT NOT NULL, payload TEXT NOT NULL,
+    submitter TEXT NOT NULL, proposal_id TEXT NOT NULL, status TEXT NOT NULL,
+    disposition TEXT, PRIMARY KEY(book,id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_review ON decisions(book,submitter,proposal_id)
+    WHERE status='awaiting_review';
+CREATE TABLE IF NOT EXISTS wakes (
+    id TEXT PRIMARY KEY, book TEXT REFERENCES books(id), binding TEXT NOT NULL,
+    submitter TEXT NOT NULL, proposal_id TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 0,
+    next_attempt INTEGER NOT NULL DEFAULT 0, accepted INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    FOREIGN KEY(book,submitter,proposal_id) REFERENCES changes(book,owner,id)
+);
+CREATE INDEX IF NOT EXISTS due_wakes ON wakes(accepted,next_attempt);
+
 """
 
 
@@ -102,48 +131,101 @@ def latest(db, book, claim, revision=None):
     return json.loads(row["document"]) if row else None
 
 
-def can_read(db, owner, book):
+@dataclass(frozen=True)
+class Principal:
+    owner: str
+    machine: str
+    actor: str
+    host: str
+    resident: bool
+
+
+def grant(db, owner, book):
     return db.execute("SELECT propose FROM grants WHERE book=? AND owner=?", (book, owner)).fetchone()
 
 
-def visible_claim(db, owner, claim):
+def assigned_curator(db, principal, book):
+    if not principal.resident:
+        return None
+    return db.execute(
+        "SELECT * FROM curators WHERE book=? AND machine=? AND owner=? AND resident=?",
+        (book, principal.machine, principal.owner, principal.actor),
+    ).fetchone()
+
+
+def access(db, principal, book):
+    owner = grant(db, principal.owner, book)
+    machine = owner if principal.machine in (principal.owner, principal.host) else grant(db, principal.machine, book)
+    curator = assigned_curator(db, principal, book)
+    if (owner is not None and machine is not None) or curator is not None:
+        return {"read": True, "propose": bool(owner and machine and owner["propose"] and machine["propose"]),
+                "curator": curator}
+    return None
+
+
+def visible_claim(db, principal, claim):
     if claim is None:
         raise Rejected("Claim unavailable")
     return {
         **claim,
-        "links": [ref for ref in claim["links"] if can_read(db, owner, ref["kb"])],
+        "links": [ref for ref in claim["links"] if access(db, principal, ref["kb"])],
     }
 
 
-def agent_operation(db, owner, actor, args):
+def agent_operation(db, principal, args):
+    owner, actor = principal.owner, principal.actor
     action = args.get("action")
     if action == "list":
         offset = number(args, "offset", 0)
         rows = db.execute(
-            """SELECT b.id AS kb,b.charter,b.revision,g.propose FROM grants g JOIN books b ON b.id=g.book
-               WHERE g.owner=? ORDER BY b.id LIMIT 17 OFFSET ?""", (owner, offset),
-        ).fetchall()
-        return {"knowledge_bases": [dict(row) for row in rows[:16]], "next_offset": offset + 16 if len(rows) > 16 else None}
+            """SELECT b.id AS kb,b.charter,b.revision FROM books b
+               WHERE EXISTS(SELECT 1 FROM grants g WHERE g.book=b.id AND g.owner=?)
+               OR EXISTS(SELECT 1 FROM curators c WHERE c.book=b.id AND c.resident=?)
+               ORDER BY b.id""", (owner, actor),
+        )
+        page = []
+        skipped = 0
+        for row in rows:
+            rights = access(db, principal, row["kb"])
+            if not rights:
+                continue
+            if skipped < offset:
+                skipped += 1
+                continue
+            curator = rights["curator"]
+            page.append({**dict(row), "propose": int(rights["propose"]),
+                         "curation": curator["policy"] if curator else None})
+            if len(page) == 17:
+                break
+        return {"knowledge_bases": page[:16], "next_offset": offset + 16 if len(page) > 16 else None}
 
     if action == "search":
-        return search(db, owner, args)
+        return search(db, principal, args)
 
     book = identifier(args, "kb")
-    grant = can_read(db, owner, book)
-    if grant is None:
+    rights = access(db, principal, book)
+    if rights is None:
         raise Rejected("Knowledge base unavailable")
+    if action in ("queue", "dependents", "decide"):
+        if rights["curator"] is None:
+            raise Rejected("This operation belongs to the assigned curator resident")
+        if action == "queue":
+            return pending(db, book, args, actionable=True)
+        if action == "dependents":
+            return dependents(db, book, args, principal)
+        return record_decision(db, principal, book, rights["curator"], args)
     if action == "read":
         claim = identifier(args, "claim_id")
         revision = number(args, "revision", minimum=1) if "revision" in args else None
         result = latest(db, book, claim, revision)
         if revision is not None and result and result["revision"] != revision:
             raise Rejected("Claim revision unavailable")
-        return visible_claim(db, owner, result)
+        return visible_claim(db, principal, result)
 
     if action in {"propose", "proposal"}:
         key = identifier(args, "proposal_id")
         if action == "propose":
-            if not grant["propose"]:
+            if not rights["propose"]:
                 raise Rejected("This knowledge base grants read access")
             delta = {name: field(args, name, size) for name, size in (
                 ("title", 240), ("scope", 240), ("summary", 4000),
@@ -151,13 +233,21 @@ def agent_operation(db, owner, actor, args):
             )}
             if delta["change_type"] not in CHANGE_TYPES:
                 raise Rejected("Unknown change_type")
+            if "evidence_text" in args:
+                delta["evidence_text"] = field(args, "evidence_text", 5000)
+                if len((delta["summary"] + delta["evidence_text"]).encode()) > 5900:
+                    raise Rejected("Summary and source excerpt together exceed the evidence byte bound")
             if "claim_id" in args:
                 delta["claim_id"] = identifier(args, "claim_id")
                 if latest(db, book, delta["claim_id"]) is None:
                     raise Rejected("Target claim unavailable")
             observed = db.execute("SELECT revision FROM books WHERE id=?", (book,)).fetchone()[0]
-            db.execute("INSERT OR IGNORE INTO changes VALUES(?,?,?,?,?,?,NULL)",
-                       (book, owner, key, actor, encode(delta), observed))
+            inserted = db.execute("INSERT OR IGNORE INTO changes VALUES(?,?,?,?,?,?,NULL)",
+                                  (book, owner, key, actor, encode(delta), observed)).rowcount
+            if inserted:
+                assignment = db.execute("SELECT * FROM curators WHERE book=?", (book,)).fetchone()
+                if assignment:
+                    queue_wake(db, assignment, owner, key)
         record = db.execute(
             "SELECT actor,delta,observed_revision,disposition FROM changes WHERE book=? AND owner=? AND id=?",
             (book, owner, key),
@@ -166,14 +256,18 @@ def agent_operation(db, owner, actor, args):
             raise Rejected("Proposal unavailable")
         if action == "propose" and (record["delta"] != encode(delta) or record["actor"] != actor):
             raise Rejected("Proposal ID already identifies a different submission")
+        review = db.execute(
+            "SELECT 1 FROM decisions WHERE book=? AND submitter=? AND proposal_id=? AND status='awaiting_review'",
+            (book, owner, key),
+        ).fetchone()
         return {"kb": book, "proposal_id": key, "delta": json.loads(record["delta"]),
                 "observed_revision": record["observed_revision"],
-                "status": "resolved" if record["disposition"] else "pending",
+                "status": "resolved" if record["disposition"] else ("awaiting_review" if review else "pending"),
                 "disposition": json.loads(record["disposition"]) if record["disposition"] else None}
     raise Rejected("Unknown knowledge action")
 
 
-def search(db, owner, args):
+def search(db, principal, args):
     query = field(args, "query", 500)
     terms = re.findall(r"[^\W_]+", query.lower())[:20]
     if not terms:
@@ -184,7 +278,7 @@ def search(db, owner, args):
     if not isinstance(books, list) or not 1 <= len(books) <= 16:
         raise Rejected("Search accepts one to sixteen KB IDs")
     books = list(dict.fromkeys(identifier({"kb": book}, "kb") for book in books))
-    if any(not can_read(db, owner, book) for book in books):
+    if any(not access(db, principal, book) for book in books):
         raise Rejected("Knowledge base unavailable")
     scope = field(args, "scope", 240, optional=True)
     limit = number(args, "limit", 6, minimum=1, maximum=10)
@@ -215,7 +309,7 @@ def search(db, owner, args):
     hits = heapq.nsmallest(limit + 1, ranked())
     cards = []
     for _, _, _, _, claim in hits[:limit]:
-        card = visible_claim(db, owner, claim)
+        card = visible_claim(db, principal, claim)
         card["body_excerpt"] = card.pop("body")[:640]
         cards.append(card)
     while len(encode(cards).encode()) > LIMIT:
@@ -223,7 +317,7 @@ def search(db, owner, args):
     return {"hits": cards, "more_matches": len(hits) > len(cards)}
 
 
-def publish(db, args):
+def publish(db, args, *, decision_id=None):
     book = identifier(args, "kb")
     expected = number(args, "expected_revision")
     reason = field(args, "reason", 1000)
@@ -250,9 +344,12 @@ def publish(db, args):
         if outcome != "declined":
             delta = json.loads(change["delta"])
             evidence_id = f"delta-{disposition['revision']}"
+            body = delta["summary"]
+            if "evidence_text" in delta:
+                body += "\n\nSubmitted source excerpt:\n" + delta["evidence_text"]
             inputs.append({"claim_id": evidence_id, "layer": "evidence", "status": "current",
                            "title": delta["title"], "scope": delta["scope"], "source": delta["source"],
-                           "body": delta["summary"]})
+                           "body": body})
             disposition["evidence_id"] = evidence_id
     elif not inputs:
         raise Rejected("Publication requires claims")
@@ -265,8 +362,12 @@ def publish(db, args):
         for doc in documents:
             if doc["layer"] != "evidence":
                 ref = {"kb": book, "claim_id": disposition["evidence_id"], "relation": "evidence"}
-                if ref not in doc["links"]:
-                    doc["links"].append(ref)
+                # Prior versions retain their generated evidence links. The
+                # latest version carries the newest and any explicit references.
+                doc["links"] = [link for link in doc["links"]
+                                if not (link["relation"] == "evidence" and link["kb"] == book
+                                        and link["claim_id"].startswith("delta-") and "revision" not in link)]
+                doc["links"].append(ref)
     for doc in documents:
         cid = doc["claim_id"]
         db.execute("INSERT INTO claims VALUES(?,?,?,?)", (book, cid, doc["revision"], encode(doc)))
@@ -286,8 +387,13 @@ def publish(db, args):
                        (book, doc["claim_id"], ref["kb"], ref["claim_id"], ref["relation"]))
     disposition["claims"] = [doc["claim_id"] for doc in documents]
     if action == "resolve":
+        if decision_id:
+            disposition["decision_id"] = decision_id
         db.execute("UPDATE changes SET disposition=? WHERE book=? AND owner=? AND id=?",
                    (encode(disposition), book, owner, key))
+        db.execute("""UPDATE decisions SET status='superseded'
+                      WHERE book=? AND submitter=? AND proposal_id=? AND status='awaiting_review' AND id!=?""",
+                   (book, owner, key, decision_id or ""))
     db.execute("INSERT INTO revisions VALUES(?,?,?)", (book, disposition["revision"], encode(disposition)))
     db.execute("UPDATE books SET revision=? WHERE id=?", (disposition["revision"], book))
     return disposition
@@ -309,7 +415,7 @@ def prepare_claim(db, book, revision, obj):
     for name, size in (("title", 240), ("scope", 240), ("body", 6000), ("source", 1000)):
         document[name] = field(obj, name, size, optional=name == "source" and layer != "evidence")
     guards = []
-    for guard in objects(obj, "guards", 8):
+    for guard in objects(obj, "guards", 8) if "guards" in obj or not prior else prior["guards"]:
         state = guard.get("state", "active")
         if state not in ("active", "violated", "retired"):
             raise Rejected("Unknown guard state")
@@ -319,7 +425,7 @@ def prepare_claim(db, book, revision, obj):
         guards.append({"kind": kind, "state": state, "condition": field(guard, "condition", 240)})
     document["guards"] = guards
     links = []
-    for link in objects(obj, "links", 8):
+    for link in objects(obj, "links", 8) if "links" in obj or not prior else prior["links"]:
         relation = link.get("relation")
         if relation not in ("citation", "evidence", "depends_on", "conflicts_with"):
             raise Rejected("Unknown link relation")
@@ -330,6 +436,245 @@ def prepare_claim(db, book, revision, obj):
         links.append(ref)
     document["links"] = links
     return document
+
+
+def machine_key(obj, name):
+    key = field(obj, name, 64)
+    if not re.fullmatch(r"[a-f0-9]{64}", key):
+        raise Rejected(f"{name} requires a Boxen identity")
+    return key
+
+
+def queue_wake(db, assignment, owner, proposal_id, retry=""):
+    material = [assignment["book"], assignment["binding"], owner, proposal_id, retry]
+    wake_id = hashlib.sha256(encode(material).encode()).hexdigest()
+    db.execute("INSERT OR IGNORE INTO wakes(id,book,binding,submitter,proposal_id) VALUES(?,?,?,?,?)",
+               (wake_id, *material[:4]))
+
+
+def assign(db, book, args):
+    machine, owner, resident = (machine_key(args, name) for name in ("machine", "owner", "resident"))
+    policy = args.get("policy", "review")
+    if policy not in ("review", "delegate"):
+        raise Rejected("Curator policy is review or delegate")
+    old = db.execute("SELECT * FROM curators WHERE book=?", (book,)).fetchone()
+    if old and (old["machine"], old["owner"], old["resident"], old["policy"]) == (machine, owner, resident, policy):
+        return dict(old)
+    db.execute("INSERT OR REPLACE INTO curators VALUES(?,?,?,?,?,?)",
+               (book, secrets.token_hex(16), machine, owner, resident, policy))
+    assignment = db.execute("SELECT * FROM curators WHERE book=?", (book,)).fetchone()
+    for row in pending_rows(db, book, actionable=True):
+        queue_wake(db, assignment, row["owner"], row["id"])
+    return dict(assignment)
+
+
+def pending_rows(db, book, actionable):
+    return db.execute(
+        """SELECT c.*,d.id AS review_id FROM changes c
+           LEFT JOIN decisions d ON d.book=c.book AND d.submitter=c.owner AND d.proposal_id=c.id
+             AND d.status='awaiting_review'
+           WHERE c.book=? AND c.disposition IS NULL AND (?=0 OR d.id IS NULL)
+           ORDER BY c.rowid""", (book, actionable),
+    )
+
+
+def latest_return(db, book, owner, proposal):
+    returned = db.execute(
+        """SELECT id,disposition FROM decisions WHERE book=? AND submitter=? AND proposal_id=?
+           AND status='returned' ORDER BY rowid DESC LIMIT 1""", (book, owner, proposal),
+    ).fetchone()
+    return {"decision_id": returned["id"], **json.loads(returned["disposition"])} if returned else None
+
+
+def pending(db, book, args, actionable=False):
+    offset = number(args, "offset", 0)
+    revision = db.execute("SELECT revision FROM books WHERE id=?", (book,)).fetchone()
+    if revision is None:
+        raise Rejected("Knowledge base unavailable")
+    page = []
+    for index, row in enumerate(pending_rows(db, book, actionable)):
+        if index < offset:
+            continue
+        wake = db.execute(
+            """SELECT w.id,w.accepted,w.attempt,w.last_error FROM wakes w JOIN curators k ON k.book=w.book AND k.binding=w.binding
+               WHERE w.book=? AND w.submitter=? AND w.proposal_id=? ORDER BY w.rowid DESC LIMIT 1""",
+            (book, row["owner"], row["id"]),
+        ).fetchone()
+        page.append({
+            "owner": row["owner"], "proposal_id": row["id"], "actor": row["actor"],
+            "delta": json.loads(row["delta"]), "observed_revision": row["observed_revision"],
+            "review_id": row["review_id"], "wake": dict(wake) if wake else None,
+            "returned_review": latest_return(db, book, row["owner"], row["id"]),
+        })
+        if len(page) == 17:
+            break
+    size = min(16, len(page))
+    while len(encode(page[:size]).encode()) > LIMIT:
+        size -= 1
+    return {"kb": book, "revision": revision[0], "pending": page[:size],
+            "next_offset": offset + size if len(page) > size else None}
+
+
+def dependents(db, book, args, principal=None):
+    claim = identifier(args, "claim_id")
+    offset = number(args, "offset", 0)
+    rows = db.execute(
+        """SELECT book AS kb,id AS claim_id,relation FROM links
+           WHERE target_book=? AND target_id=? ORDER BY book,id,relation""", (book, claim),
+    )
+    matches = (dict(row) for row in rows if principal is None or access(db, principal, row["kb"]))
+    page = list(itertools.islice(matches, offset, offset + 33))
+    return {"dependents": page[:32], "next_offset": offset + 32 if len(page) > 32 else None}
+
+
+def actionable_change(db, book, owner, proposal):
+    row = db.execute(
+        """SELECT c.* FROM changes c WHERE c.book=? AND c.owner=? AND c.id=? AND c.disposition IS NULL
+           AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.book=c.book AND d.submitter=c.owner
+                          AND d.proposal_id=c.id AND d.status='awaiting_review')""",
+        (book, owner, proposal),
+    ).fetchone()
+    if row is None:
+        raise Rejected("An actionable pending proposal is unavailable")
+    return row
+
+
+def decision_view(row):
+    return {"kb": row["book"], "decision_id": row["id"], "status": row["status"],
+            "disposition": json.loads(row["disposition"]) if row["disposition"] else None}
+
+
+def record_decision(db, principal, book, assignment, args):
+    key = identifier(args, "decision_id")
+    owner, proposal_id = machine_key(args, "submitter"), identifier(args, "proposal_id")
+    principal_id = encode([principal.machine, principal.owner, principal.actor])
+    resolution = {
+        "action": "resolve", "kb": book, "owner": owner, "proposal_id": proposal_id,
+        "expected_revision": number(args, "expected_revision"), "outcome": field(args, "outcome", 40),
+        "reason": field(args, "reason", 1000), "claims": objects(args, "claims", 16),
+    }
+    payload = encode(resolution)
+    old = db.execute("SELECT * FROM decisions WHERE book=? AND id=?", (book, key)).fetchone()
+    if old:
+        if old["principal"] != principal_id or old["payload"] != payload:
+            raise Rejected("Decision ID already identifies another input")
+        return decision_view(old)
+    actionable_change(db, book, owner, proposal_id)
+    for claim in resolution["claims"]:
+        if claim.get("layer") not in ("assertion", "interpretation"):
+            raise Rejected("Curator edits concern assertions and interpretations; evidence comes from the sourced delta")
+        for link in objects(claim, "links", 8):
+            if not access(db, principal, identifier(link, "kb")):
+                raise Rejected("Linked knowledge base unavailable")
+
+    if assignment["policy"] == "review":
+        # Validate the exact proposed publication, including revisions, graph
+        # references and evidence invariants, in the same admission transaction.
+        db.execute("SAVEPOINT validate_publication")
+        try:
+            publish(db, resolution, decision_id=key)
+        finally:
+            db.execute("ROLLBACK TO validate_publication")
+            db.execute("RELEASE validate_publication")
+        status, disposition = "awaiting_review", None
+    else:
+        status, disposition = "published", encode(publish(db, resolution, decision_id=key))
+    db.execute("INSERT INTO decisions VALUES(?,?,?,?,?,?,?,?)",
+               (book, key, principal_id, payload, owner, proposal_id, status, disposition))
+    return decision_view(db.execute("SELECT * FROM decisions WHERE book=? AND id=?", (book, key)).fetchone())
+
+
+def reviews(db, book, args):
+    offset = number(args, "offset", 0)
+    rows = db.execute(
+        "SELECT * FROM decisions WHERE book=? ORDER BY rowid DESC LIMIT 17 OFFSET ?", (book, offset),
+    ).fetchall()
+    return {"reviews": [{**decision_view(row), "curator": json.loads(row["principal"]),
+                          "proposal": json.loads(row["payload"])} for row in rows[:16]],
+            "next_offset": offset + 16 if len(rows) > 16 else None}
+
+
+def review(db, book, args):
+    key = identifier(args, "decision_id")
+    row = db.execute("SELECT * FROM decisions WHERE book=? AND id=?", (book, key)).fetchone()
+    if row is None:
+        raise Rejected("Decision unavailable")
+    if args["action"] == "approve":
+        if row["status"] == "published":
+            return decision_view(row)
+        if row["status"] != "awaiting_review":
+            raise Rejected("Decision is not awaiting operator review")
+        disposition = publish(db, json.loads(row["payload"]), decision_id=key)
+        db.execute("UPDATE decisions SET status='published',disposition=? WHERE book=? AND id=?",
+                   (encode(disposition), book, key))
+    else:
+        reason = field(args, "reason", 1000)
+        if row["status"] == "returned" and json.loads(row["disposition"])["reason"] == reason:
+            return decision_view(row)
+        if row["status"] != "awaiting_review":
+            raise Rejected("Decision is not awaiting operator review")
+        db.execute("UPDATE decisions SET status='returned',disposition=? WHERE book=? AND id=?",
+                   (encode({"reason": reason}), book, key))
+        assignment = db.execute("SELECT * FROM curators WHERE book=?", (book,)).fetchone()
+        if assignment:
+            queue_wake(db, assignment, row["submitter"], row["proposal_id"], "returned:" + key)
+    return decision_view(db.execute("SELECT * FROM decisions WHERE book=? AND id=?", (book, key)).fetchone())
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_args, **_kwargs):
+        return None
+
+
+def dispatch_wakes(path, port, data_dir):
+    transport = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    base = f"http://127.0.0.1:{port}"
+    while True:
+        try:
+            now = int(time.time())
+            wakes = transact(path, lambda db: db.execute(
+                """SELECT w.*,k.owner,k.machine,k.resident FROM wakes w
+                   JOIN curators k ON k.book=w.book AND k.binding=w.binding
+                   JOIN changes c ON c.book=w.book AND c.owner=w.submitter AND c.id=w.proposal_id
+                   WHERE w.accepted=0 AND w.next_attempt<=? AND c.disposition IS NULL
+                   AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.book=w.book AND d.submitter=w.submitter
+                                  AND d.proposal_id=w.proposal_id AND d.status='awaiting_review')
+                   ORDER BY w.next_attempt,w.rowid LIMIT 4""", (now,),
+            ).fetchall())
+            if wakes:
+                try:
+                    with (data_dir / "control-token").open() as secret:
+                        token = secret.read(129).strip()
+                    headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+                    with transport.open(urllib.request.Request(base + "/api/status", headers=headers), timeout=4) as response:
+                        local = machine_key(json.loads(response.read(LIMIT)), "identity")
+                except (ValueError, OSError, KeyError):
+                    time.sleep(2)
+                    continue
+                for row in wakes:
+                    args = {"kb": row["book"], **{name: row[name] for name in ("id", "owner", "machine", "resident")}}
+                    packet = {"peer": local, "request": {"op": "knowledge_wake", "args": args}}
+                    accepted = False
+                    last_error = None
+                    try:
+                        request = urllib.request.Request(base + "/api/operation", data=encode(packet).encode(), headers=headers)
+                        with transport.open(request, timeout=4) as response:
+                            receipt = json.loads(response.read(LIMIT))
+                        accepted = receipt.get("id") == row["id"]
+                        if not accepted:
+                            last_error = "Unexpected mailbox receipt"
+                    except urllib.error.HTTPError as exc:
+                        last_error = f"Local Boxen rejected wake ({exc.code})"
+                    except (ValueError, OSError):
+                        last_error = "Local Boxen wake request unavailable"
+                    delay = min(60, 2 ** min(6, row["attempt"] + 1))
+                    transact(path, lambda db: db.execute(
+                        "UPDATE wakes SET accepted=?,attempt=attempt+1,next_attempt=?,last_error=? WHERE id=? AND accepted=0",
+                        (accepted, int(time.time()) + delay, last_error, row["id"]),
+                    ), write=True)
+        except sqlite3.Error:
+            pass
+        time.sleep(2)
 
 
 def operator_operation(db, args):
@@ -348,16 +693,28 @@ def operator_operation(db, args):
         else:
             raise Rejected("Unknown access")
         return {"kb": book, "access": access}
+    if action == "assign":
+        return assign(db, book, args)
+    if action == "unassign":
+        db.execute("DELETE FROM curators WHERE book=?", (book,))
+        return {"kb": book, "assigned": False}
+    if action == "curator":
+        row = db.execute("SELECT * FROM curators WHERE book=?", (book,)).fetchone()
+        return {"curator": dict(row) if row else None}
     if action == "dependents":
-        claim = identifier(args, "claim_id")
-        offset = number(args, "offset", 0)
-        rows = db.execute(
-            """SELECT book AS kb,id AS claim_id,relation FROM links
-               WHERE target_book=? AND target_id=?
-               ORDER BY book,id,relation LIMIT 33 OFFSET ?""", (book, claim, offset),
-        ).fetchall()
-        return {"dependents": [dict(row) for row in rows[:32]],
-                "next_offset": offset + 32 if len(rows) > 32 else None}
+        return dependents(db, book, args)
+    if action == "reviews":
+        return reviews(db, book, args)
+    if action in ("approve", "return_review"):
+        return review(db, book, args)
+    if action == "rewake":
+        assignment = db.execute("SELECT * FROM curators WHERE book=?", (book,)).fetchone()
+        if assignment is None:
+            raise Rejected("No curator is assigned")
+        row = actionable_change(db, book, identifier(args, "owner"), identifier(args, "proposal_id"))
+        wake_id = identifier(args, "wake_id")
+        queue_wake(db, assignment, row["owner"], row["id"], wake_id)
+        return {"queued": True, "wake_id": wake_id}
     if action == "revision":
         revision = number(args, "revision", minimum=1)
         row = db.execute("SELECT decision FROM revisions WHERE book=? AND revision=?", (book, revision)).fetchone()
@@ -365,13 +722,7 @@ def operator_operation(db, args):
             raise Rejected("Publication revision unavailable")
         return json.loads(row["decision"])
     if action == "pending":
-        offset = number(args, "offset", 0)
-        rows = db.execute(
-            """SELECT owner,id AS proposal_id,actor,delta,observed_revision FROM changes WHERE book=? AND disposition IS NULL
-               ORDER BY rowid LIMIT 17 OFFSET ?""", (book, offset),
-        ).fetchall()
-        return {"pending": [{**dict(row), "delta": json.loads(row["delta"])} for row in rows[:16]],
-                "next_offset": offset + 16 if len(rows) > 16 else None}
+        return pending(db, book, args)
     if action in ("publish", "resolve"):
         return publish(db, args)
     raise Rejected("Unknown operator action")
@@ -392,7 +743,7 @@ def decode(raw):
     return result
 
 
-def serve(path, port, token):
+def serve(path, port, token, control):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
             pass
@@ -411,13 +762,14 @@ def serve(path, port, token):
                 if not 0 <= size <= LIMIT:
                     raise Rejected("Request exceeds its byte bound")
                 request = decode(self.rfile.read(size))
-                owner = identifier(request, "owner")
-                actor = field(request, "actor", 240)
+                principal = Principal(machine_key(request, "owner"), machine_key(request, "machine"),
+                                      machine_key(request, "actor"), machine_key(request, "host"),
+                                      request.get("resident") is True)
                 args = request.get("args")
                 if not isinstance(args, dict):
                     raise Rejected("Tool arguments require an object")
-                result = transact(path, lambda db: agent_operation(db, owner, actor, args),
-                                  write=args.get("action") == "propose")
+                result = transact(path, lambda db: agent_operation(db, principal, args),
+                                  write=args.get("action") in ("propose", "decide"))
                 response = {"result": result}
             except (ValueError, UnicodeError, RecursionError) as exc:
                 response = {"error": str(exc) if isinstance(exc, Rejected) else "Invalid knowledge request"}
@@ -431,6 +783,8 @@ def serve(path, port, token):
             self.wfile.write(body)
 
     with HTTPServer(("127.0.0.1", port), Handler) as server:
+        if control is not None:
+            threading.Thread(target=dispatch_wakes, args=(path, *control), daemon=True).start()
         server.serve_forever()
 
 
@@ -443,21 +797,31 @@ def main():
     server = commands.add_parser("serve")
     server.add_argument("--port", required=True, type=int)
     server.add_argument("--token-file", required=True)
+    server.add_argument("--boxen-ui-port", type=int)
+    server.add_argument("--boxen-data-dir", type=Path)
     args = parser.parse_args()
     try:
-        if args.command == "init":
-            with connection(args.db) as db:
+        # All entry points can open a database created by the preceding slice.
+        with connection(args.db) as db:
+            if args.command == "init":
                 db.execute("PRAGMA journal_mode=WAL")
-                db.executescript(SCHEMA)
-        elif args.command == "operator":
+            db.executescript(SCHEMA)
+        if args.command == "operator":
             request = decode(sys.stdin.buffer.read(LIMIT + 1))
-            print(encode(transact(args.db, lambda db: operator_operation(db, request), write=request.get("action") not in ("pending", "revision", "dependents"))))
-        else:
+            reads = ("pending", "revision", "dependents", "curator", "reviews")
+            print(encode(transact(args.db, lambda db: operator_operation(db, request),
+                                  write=request.get("action") not in reads)))
+        elif args.command == "serve":
             with open(args.token_file, "rb") as secret:
                 token = secret.read(129).strip()
             if not re.fullmatch(rb"[a-fA-F0-9]{64}", token):
                 raise Rejected("Token file requires a 64-digit random hex token")
-            serve(args.db, args.port, token)
+            control = None
+            if args.boxen_data_dir is not None or args.boxen_ui_port is not None:
+                if args.boxen_data_dir is None or not 0 < (args.boxen_ui_port or 0) < 65536:
+                    raise Rejected("Boxen wake delivery requires both the data directory and UI port")
+                control = (args.boxen_ui_port, args.boxen_data_dir)
+            serve(args.db, args.port, token, control)
     except (ValueError, OSError, sqlite3.Error) as exc:
         parser.exit(1, f"{exc}\n")
 

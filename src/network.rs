@@ -172,6 +172,7 @@ pub fn admit(state: &State, key: &str, label: &str) -> Result<()> {
                 .ok_or("membership generation exhausted")?,
             removed: false,
             endpoint_revision: 0,
+            knowledge: false,
         },
     )
 }
@@ -208,6 +209,7 @@ pub fn configure(state: &State, label: Option<&str>, address: &str) -> Result<()
     let label = label
         .or_else(|| old.map(|peer| peer.label.as_str()))
         .unwrap_or(&default_label);
+    let knowledge = state.directory().join(crate::knowledge::CONFIG).is_file();
     let mut p = old.cloned().unwrap_or(Peer {
         key: state.public_key().into(),
         label: label.into(),
@@ -215,8 +217,14 @@ pub fn configure(state: &State, label: Option<&str>, address: &str) -> Result<()
         generation: 0,
         removed: false,
         endpoint_revision: 0,
+        knowledge,
     });
-    if old.is_none() || (!address.is_empty() && p.address != address) || p.label != label {
+    if old.is_none()
+        || (!address.is_empty() && p.address != address)
+        || p.label != label
+        || p.knowledge != knowledge
+    {
+        p.knowledge = knowledge;
         p.label = label.into();
         if !address.is_empty() {
             p.address = address.into();
@@ -336,6 +344,16 @@ pub fn start(state: Arc<State>, jobs: Arc<crate::jobs::Jobs>, port: u16) {
         let mut failures = std::collections::HashMap::<String, (u32, Instant)>::new();
         let mut prior_issues = Value::Null;
         loop {
+            let enabled = jobs.knowledge_config().is_file();
+            if member(&state, state.public_key())
+                .is_ok_and(|own| !own.removed && own.knowledge != enabled)
+                && configure(&state, None, "").is_err()
+            {
+                logging::record(
+                    Level::Warn, Target::Peer, "knowledge.advertisement_failed",
+                    Context::default(), || json!({"enabled":enabled}), || Value::Null,
+                );
+            }
             if logging::enabled(Level::Info, Target::Peer)
                 || logging::enabled(Level::Warn, Target::Peer)
             {

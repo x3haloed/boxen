@@ -308,6 +308,8 @@ fn handle(
         };
         let result = if local && operation["op"] == "network" {
             crate::network::operation(state, &operation["args"])
+        } else if local && operation["op"] == "knowledge_wake" {
+            crate::knowledge::wake(jobs, &operation["args"])
         } else if local {
             crate::operator::operation(jobs, peer, operation)
         } else {

@@ -4,13 +4,11 @@ The optional knowledge service stores independent KBs in a host-local SQLite
 database. It owns published revisions, immutable evidence, typed claims and
 dependencies, and pending changes. A Boxen agent can discover and search the KBs
 granted to its workload owner, read current or exact claim revisions, submit a
-sourced change, and check the outcome. The model sees the same tool on managed
-runtimes and built-in inference.
+sourced change, and check the outcome. The model sees the same tool on managed runtimes and built-in inference. Each KB has one storage host. Paired peers can discover its address and use it through Boxen without local database files, addon processes, or addon credentials.
 
 ## Setup
 
-The service requires Python 3 with SQLite FTS5. Install or run it on each
-execution host that will serve a KB. Boxen itself keeps its normal standalone
+The service requires Python 3 with SQLite FTS5. Run it on each host that owns KB files. Boxen itself keeps its normal standalone
 binary and has no Python dependency when the addon is disabled.
 
 Create a private directory for the database and token. Restrict access to the
@@ -34,10 +32,15 @@ request or newly assembled built-in run. A runtime that caches its MCP tool
 list may need to reconnect before it discovers a newly enabled tool. A request
 already dispatched to the service can finish after disablement.
 
-The loopback token authenticates the daemon. The daemon supplies the owner and
-canonical thread from the run record. Agents supply only tool arguments. Grants
-apply per KB to the Boxen owner identity, which is the submitting machine's
-public identity on a normal workload. The grant governs the tool boundary.
+The loopback token authenticates the KB host daemon. On remote calls, Boxen
+authenticates the execution peer through Noise. The execution daemon supplies
+the owner and canonical thread from the run record. Agents supply only tool
+arguments. A workload running on its owner's machine uses that identity's grant.
+If the KB is accessed from a third machine, both the owner and the execution
+machine need the relevant grant. A workload executing on the KB host retains
+the owner-scoped behavior. As with other Boxen trust relationships, an admitted machine is trusted
+to assert its own execution context. Curator access is bound separately to one
+specific execution machine, owner and resident. The grants govern the tool boundary.
 Boxen Full access permits ordinary filesystem operations on resources available
 to the execution account. For privacy from workloads, the database, operator
 shell, service token and daemon configuration need OS-level isolation from
@@ -57,6 +60,12 @@ exposes only the agent operations.
 | `pending` | Optional `offset` for a page of proposals, each with its original observed KB revision |
 | `resolve` | `expected_revision`, `owner`, `proposal_id`, `reason`, `outcome` and, for `accepted`, `claims` |
 | `revision` | Exact publication `revision`. Returns the reason, claims touched and any linked proposal disposition |
+| `assign` | Execution `machine`, resident `owner`, `resident` ID and optional `policy` of `review` (default) or `delegate` |
+| `curator` / `unassign` | Inspect or remove the current assignment |
+| `reviews` | Optional `offset` for staged and historical curator decisions, including claim drafts and the original revision |
+| `approve` | `decision_id` for a staged decision |
+| `return_review` | `decision_id` and `reason`. Returns the delta to the curator with the review feedback |
+| `rewake` | Pending proposal `owner`, `proposal_id` and a stable `wake_id` for this retry |
 | `dependents` | Target `claim_id` and optional `offset`. Returns current incoming edges across KBs in this database |
 
 For example, a new KB begins at revision zero.
@@ -104,21 +113,76 @@ revision. A submission that changes input under the same ID is rejected.
 
 ## Agent use
 
-`boxen_knowledge` provides `list`, `search`, `read`, `propose`, and
-`proposal`. Search accepts one KB or an explicit set of KBs and an optional
-exact scope. The index searches the latest version of each claim and returns
+`boxen_knowledge` provides `hosts`, `list`, `search`, `read`, `propose`, and
+`proposal`. A peer discovers the storage host through the existing Boxen
+membership exchange. It can select a host by identity or advertised name.
+Without a selection, a tool call uses the local addon or the only advertised
+host. If several remote hosts are advertised, the agent selects one. Search
+accepts one KB or an explicit set of KBs on that host and an optional exact scope. The index searches the latest version of each claim and returns
 bounded cards with identity, scope, status, guards, and visible links.
 The verb `read` can address the current version or a specific historical
 revision. Search never includes a KB outside the owner's grants. Structured
 links into inaccessible KBs are omitted from agent results.
 
-A proposal records a short, sourced delta with a stable ID. The proposal is
-pending until the operator resolves it. This slice uses operator review and
-publication. Curator assignment, wakeups, model-driven impact analysis, and
-cross-host KB replication are future integrations. The search ranking is a
-lexical baseline. The specialized curation and read-verification benchmark
-results do not establish its retrieval quality.
+A proposal records a sourced delta with a stable ID. An optional
+`evidence_text` retains a verbatim excerpt separately from the submitter's
+summary. The proposal stays pending until a decision is recorded. The search
+ranking is a lexical baseline. The specialized curation and read-verification
+benchmark results do not establish its retrieval quality.
 
-The smoke test uses an isolated database, a running Boxen daemon and controlled
-backend peers for Codex, Claude Code, Antigravity and built-in inference. Run
-`python3 scripts/knowledge-smoke.py PATH_TO_BOXEN`.
+## Enable resident curation
+
+1. Create or choose a resident through Boxen's existing resident API or
+   `resident-create` command. The resident's configuration sets its runtime,
+   model, working directory and identity. Its Boxen host is the execution
+   machine. Mailbox auto-activation allows pending changes to wake it. The
+   curator can run on a different peer from the storage host.
+2. On the KB host, send an `assign` operation to the local addon operator
+   interface. Example fields are
+   `{"action":"assign","kb":"deployments","machine":"<execution-public-key>","owner":"<resident-owner-public-key>","resident":"<resident-id>","policy":"review"}`.
+   The assignment grants the resident curated access to this KB. Additional
+   KBs retain their own assignments and read grants. Existing pending changes
+   become eligible to wake the new curator.
+3. Run the KB addon with both `--boxen-data-dir BOXEN_STATE_DIR` and
+   `--boxen-ui-port PORT` in addition to the existing `serve` options. This
+   enables delivery into the local Boxen daemon's mailbox using its loopback
+   control capability. The process needs read access to that daemon's
+   `control-token`. Boxen's ordinary mailbox transport handles cross-peer
+   delivery and busy residents. Wake messages carry the host and KB address.
+   The proposal payload lives in the KB and is available through its grants.
+
+The curated tool actions are `queue`, `dependents`, and `decide`. The queue
+exposes the scoped delta, the revision observed at intake, the current KB
+revision, and any returned review. A curator can use ordinary search and claim
+reads to inspect the affected subject, compare scopes and revisions, and traverse
+downstream links. A decision concerns one delta and supplies a stable decision
+ID, submitter, proposal ID, the inspected expected revision, a reason, and the
+outcome. Accepted decisions specify the edits to assertions and interpretations.
+The authoritative evidence is retained from the sourced delta. A no-change
+decision retains the evidence and leaves the existing claims in place. A
+declined decision records its reason.
+
+With **review** policy, the staged decision is durable and the submission
+reports `awaiting_review`. Publication happens when an operator approves the
+decision. Approval rechecks the revision. If another publication advanced
+the KB meanwhile, the operator can return the decision and the curator can
+reassess against the new revision. With **delegate** policy, the same validated
+decision publishes in one transaction as soon as the curator submits it.
+Exact decision retries return the earlier receipt.
+
+Wake records survive addon restarts. Their acceptance means Boxen retained the
+mailbox message, and its delivery has a separate receipt. A resident activation
+that stops before resolving a delta leaves it in the queue. An operator can
+rewake it with a stable retry ID. This avoids an unbounded model retry loop on a
+delta a curator cannot resolve. Files stay on the storage host. If that host
+is unreachable, remote requests are unavailable until it returns.
+
+## Verification
+
+`python3 scripts/knowledge-smoke.py PATH_TO_BOXEN` covers tool access through
+controlled Codex, Claude Code, Antigravity and built-in runtime peers.
+`python3 scripts/knowledge-curation-smoke.py PATH_TO_BOXEN` uses three paired
+daemons, exercises a resident across the network, and verifies review,
+stale-revision recovery, delegated no-change, and the separate reader's result.
+The optional `--live-codex EXECUTABLE` runs the curation through an already
+authenticated Codex model and may consume the configured account's usage.

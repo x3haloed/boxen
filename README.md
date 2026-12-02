@@ -118,7 +118,8 @@ from credential-free regression checks.
 
 The [knowledge addon](addons/knowledge/README.md) gives agents access to
 independently granted KBs, scoped search, versioned claims, and sourced change
-proposals. A separate service owns storage and operator publication.
+proposals across paired peers. Assigned curator residents can stage revisions
+for review or publish with delegated authority.
 
 ## Live daemon diagnostics
 

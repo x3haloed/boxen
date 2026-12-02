@@ -24,6 +24,8 @@ pub struct Peer {
     pub removed: bool,
     #[serde(default)]
     pub endpoint_revision: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub knowledge: bool,
 }
 
 pub struct State {

@@ -361,6 +361,7 @@ pub fn operation(jobs: &Arc<Jobs>, actor: &str, request: &Value) -> Result<Value
                 return Ok(json!({"instances":instances,"issues":issues}));
             }
             "mailbox_send" => return crate::protocol::operation(jobs, actor, request),
+            "knowledge" => return crate::knowledge::receive(jobs, actor, request),
             _ => {}
         }
         let owner = namespace(jobs, actor, request)?;
