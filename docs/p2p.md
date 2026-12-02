@@ -12,9 +12,15 @@ The transport also carries [remote Codex workloads](workloads.md). There is no N
 
 The build script downloads the pinned compiler from the official Cosmopolitan GitHub release. The build helper verifies the archive's SHA-256. Build-tool caches default to ignored `work/cosmo`. Set `COSMO_HOME` to reuse a cache elsewhere or `COSMO_COSMOCC_URL` to select another source for the same verified archive.
 
+The script also supplies source and dependency path remaps through the nested
+compiler's `COSMO_RUSTFLAGS` setting. The pinned helper splits these flags at
+whitespace; source/cache roots containing whitespace reject before compilation
+instead of silently embedding developer paths. Direct Cargo APE builds need
+equivalent `COSMO_RUSTFLAGS`; host `CARGO_ENCODED_RUSTFLAGS` alone is not forwarded.
+
 On macOS and Linux invoke the APE using `bash boxen.com ...`; do not assume Finder launch or direct kernel execution. Consumers need no Cargo, Rust, Python, or Node installation to run the executable. Python and SSH are used only by development helpers.
 
-APE build support is not a portability certification. The APE has been exercised on two macOS ARM64 hosts and a Debian 13 Linux x86-64 host. See [the platform testing rotation](testing.md). Windows, Linux ARM64, macOS x86-64, signing/notarization, and fresh-machine launch/security prompts remain unverified.
+APE build support is not a portability certification. The APE has been exercised on two macOS ARM64 hosts and a Debian 13 Linux x86-64 host. See [the platform testing rotation](testing.md). Windows APE blocking-timeout and notification checks pass, but daemon startup currently fails with OS error 92, blocking daemon/network and idle-daemon verification there. Linux ARM64, macOS x86-64, signing/notarization, and fresh-machine launch/security prompts remain unverified.
 
 ## Pair manually
 
