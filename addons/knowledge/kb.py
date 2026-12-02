@@ -206,13 +206,15 @@ def agent_operation(db, principal, args):
     rights = access(db, principal, book)
     if rights is None:
         raise Rejected("Knowledge base unavailable")
-    if action in ("queue", "dependents", "decide"):
+    if action in ("queue", "dependents", "frontier", "decide"):
         if rights["curator"] is None:
             raise Rejected("This operation belongs to the assigned curator resident")
         if action == "queue":
             return pending(db, book, args, actionable=True)
         if action == "dependents":
             return dependents(db, book, args, principal)
+        if action == "frontier":
+            return frontier(db, principal, book, args)
         return record_decision(db, principal, book, rights["curator"], args)
     if action == "read":
         claim = identifier(args, "claim_id")
@@ -281,7 +283,7 @@ def search(db, principal, args):
     if any(not access(db, principal, book) for book in books):
         raise Rejected("Knowledge base unavailable")
     scope = field(args, "scope", 240, optional=True)
-    limit = number(args, "limit", 6, minimum=1, maximum=10)
+    limit = min(10, number(args, "limit", 6, minimum=1))
     # One FTS corpus per KB would duplicate schema and migrations. Scores here
     # use only the visible document itself, independent of other KBs' contents.
     terms = set(terms)
@@ -314,7 +316,95 @@ def search(db, principal, args):
         cards.append(card)
     while len(encode(cards).encode()) > LIMIT:
         cards.pop()
-    return {"hits": cards, "more_matches": len(hits) > len(cards)}
+    return {"hits": cards, "more_matches": len(hits) > len(cards), "limit_applied": limit}
+
+
+def frontier(db, principal, book, args):
+    """Explore indexed consequences and separately search for unlinked ones."""
+    seeds, queries = args.get("seeds", []), args.get("queries", [])
+    if not isinstance(seeds, list) or not 1 <= len(seeds) <= 6:
+        raise Rejected("Frontier accepts one to six affected claim IDs")
+    if not isinstance(queries, list) or len(queries) > 4:
+        raise Rejected("Frontier accepts up to four downstream queries")
+    seeds = tuple(dict.fromkeys(identifier({"id": cid}, "id") for cid in seeds))
+    if any(latest(db, book, cid) is None for cid in seeds):
+        raise Rejected("Frontier seed unavailable")
+
+    seen = set(seeds)
+    pending = list(seeds)
+    graph = []
+    clipped = False
+    for _ in range(4):
+        next_layer = []
+        for cid in pending:
+            rows = db.execute(
+                """SELECT id FROM links WHERE target_book=? AND target_id=?
+                   AND book=? AND relation='depends_on' ORDER BY id LIMIT 25""", (book, cid, book),
+            ).fetchall()
+            if len(rows) == 25:
+                clipped = True
+            for row in rows[:24]:
+                target = row["id"]
+                if target in seen:
+                    continue
+                if len(graph) == 12:
+                    clipped = True
+                    break
+                seen.add(target)
+                next_layer.append(target)
+                doc = visible_claim(db, principal, latest(db, book, target))
+                doc["body_excerpt"] = doc.pop("body")[:640]
+                graph.append(doc)
+        if not next_layer or len(graph) == 12:
+            break
+        pending = next_layer
+
+    waves = [search(db, principal, {"kb": book, "query": q, "limit": 6})["hits"] for q in queries]
+    hits = list(graph)
+    for rank in range(6):
+        for wave in waves:
+            if rank >= len(wave) or wave[rank]["claim_id"] in seen:
+                continue
+            doc = wave[rank]
+            seen.add(doc["claim_id"])
+            hits.append(doc)
+            if len(hits) >= 20:
+                break
+        if len(hits) >= 20:
+            break
+    count = len(hits)
+    while len(encode(hits).encode()) > LIMIT:
+        hits.pop()
+    return {"hits": hits, "graph_count": min(len(graph), len(hits)),
+            "graph_clipped": clipped or len(hits) < len(graph),
+            "search_clipped": count >= 20 or len(hits) < count}
+
+
+def stated_impacts(db, book, inputs):
+    """Validate a curator's stated action against the intended state transition."""
+    if not any("impact" in obj for obj in inputs):
+        return None
+    impacts = []
+    for obj in inputs:
+        cid = identifier(obj, "claim_id")
+        prior = latest(db, book, cid)
+        action = obj.get("impact")
+        status = obj.get("status")
+        if action == "reopen":
+            valid = prior is not None and prior["status"] == "rejected" and status == "under_review"
+        elif action == "flag_conflict":
+            valid = prior is not None and status == "contested"
+        elif action == "invalidate":
+            valid = prior is not None and status == "invalidated"
+        elif action == "update":
+            valid = status not in ("invalidated", "contested") and (
+                prior is None or prior["status"] != "rejected" or status != "under_review")
+        else:
+            valid = False
+        if not valid:
+            raise Rejected(f"Claim {cid} needs an impact consistent with its prior and proposed status")
+        impacts.append({"claim_id": cid, "action": action})
+    return impacts
 
 
 def publish(db, args, *, decision_id=None):
@@ -331,6 +421,9 @@ def publish(db, args, *, decision_id=None):
         raise Rejected("The delta- claim ID prefix is reserved for retained proposal evidence")
     disposition = {"revision": expected + 1, "reason": reason}
     if action == "resolve":
+        impacts = stated_impacts(db, book, inputs)
+        if impacts is not None:
+            disposition["affected_claims"] = impacts
         owner = identifier(args, "owner")
         key = identifier(args, "proposal_id")
         change = db.execute("SELECT delta,disposition FROM changes WHERE book=? AND owner=? AND id=?",

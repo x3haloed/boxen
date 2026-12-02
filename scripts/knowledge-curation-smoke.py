@@ -24,6 +24,8 @@ CLAIM = {"claim_id": "worker-limit", "layer": "assertion", "status": "current",
 GUIDE = {"claim_id": "rollout", "layer": "interpretation", "status": "current",
          "scope": "production", "title": "Rollout guidance", "body": "Roll out to seven workers.",
          "links": [{"kb": "deployment", "claim_id": "worker-limit", "relation": "depends_on"}]}
+MONITOR = {"claim_id": "monitoring", "layer": "interpretation", "status": "current",
+           "scope": "production", "title": "Monitoring budget", "body": "Alerts track the worker pool."}
 CORRECTED = "Production has eight workers."
 CORRECTED_GUIDE = "Roll out to eight workers."
 
@@ -77,14 +79,15 @@ class CuratorProvider(BaseHTTPRequestHandler):
                 args.update(action="read", claim_id="worker-limit")
             elif delta and len(results) == 2 and delta["delta"]["change_type"] == "correction":
                 assert results[1]["body"] == CLAIM["body"], results
-                args.update(action="dependents", claim_id="worker-limit")
+                args.update(action="frontier", seeds=["worker-limit"], queries=["monitoring budget"])
             elif delta and len(results) == 3 and delta["delta"]["change_type"] == "correction":
-                assert results[2]["dependents"] == [
-                    {"kb": "deployment", "claim_id": "rollout", "relation": "depends_on"}], results
+                assert results[2]["graph_count"] == 1, results
+                assert [hit["claim_id"] for hit in results[2]["hits"][:2]] == ["rollout", "monitoring"], results
                 args.update(action="decide", submitter=delta["owner"], proposal_id=delta["proposal_id"],
                             decision_id=f"update-{queue['revision']}", expected_revision=queue["revision"],
                             outcome="accepted", reason="Production changed to eight workers. The linked rollout guidance changes with it.",
-                            claims=[{**CLAIM, "body": CORRECTED}, {**GUIDE, "body": CORRECTED_GUIDE}])
+                            claims=[{**CLAIM, "body": CORRECTED, "impact": "update"},
+                                    {**GUIDE, "body": CORRECTED_GUIDE, "impact": "update"}])
             elif delta and len(results) == 2:
                 assert results[1]["body"] == CORRECTED, results
                 args.update(action="decide", submitter=delta["owner"], proposal_id=delta["proposal_id"],
@@ -158,7 +161,7 @@ def main():
 
         operator("create", charter="Production deployment knowledge.")
         operator("grant", owner=keys[2], access="propose")
-        operator("publish", expected_revision=0, reason="Synthetic baseline", claims=[CLAIM, GUIDE])
+        operator("publish", expected_revision=0, reason="Synthetic baseline", claims=[CLAIM, GUIDE, MONITOR])
 
         addon_port, addon_token = port(), uid()
         addon_key_file = root / "addon-key"
@@ -300,6 +303,11 @@ def main():
         approval = operator("approve", decision_id=staged["decision_id"])
         assert approval == operator("approve", decision_id=staged["decision_id"])
         assert approval["disposition"]["revision"] == 3, approval
+        if not options.live_codex:
+            assert approval["disposition"]["affected_claims"] == [
+                {"claim_id": "worker-limit", "action": "update"},
+                {"claim_id": "rollout", "action": "update"},
+            ], approval
         agent(2, [
             step("search", {"hits.0.title": "Worker limit"}, kb="deployment", query="worker limit"),
             step("read", {"body": CORRECTED}, kb="deployment", claim_id="worker-limit"),

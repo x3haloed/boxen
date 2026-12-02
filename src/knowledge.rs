@@ -51,6 +51,7 @@ pub fn tool(jobs: &Jobs) -> Option<Value> {
         "type":"object",
         "properties":{
             "claim_id":{"type":"string"},
+            "impact":{"type":"string","enum":["update","invalidate","reopen","flag_conflict"]},
             "layer":{"type":"string","enum":["evidence","assertion","interpretation"]},
             "status":{"type":"string","enum":["current","contested","under_review","rejected","invalidated"]},
             "scope":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"},"source":{"type":"string"},
@@ -76,6 +77,9 @@ pub fn tool(jobs: &Jobs) -> Option<Value> {
             "read addresses a claim or exact revision. propose records a pending sourced delta. An exact proposal_id retry within the same conversation recovers its receipt. ",
             "proposal reads a receipt and disposition. A pending or review-required disposition leaves published claims unchanged. ",
             "For an assigned curator, queue returns pending deltas and current KB revision. dependents pages reverse links, including cross-KB links the curator can see. ",
+            "frontier takes confirmed affected seeds and up to four queries in downstream vocabulary. It combines bounded reverse-dependency traversal with separate search for guides that lack a link. It is useful when a change breaks a premise other workflows may rely on. ",
+            "Distinct sibling scopes can preserve both valid facts by flagging the affected existing claim contested and stating each scope. A threshold correction that leaves the governing outcome and guidance unchanged can be recorded as no_change. A falsified universal claim is revised or invalidated. ",
+            "Each draft can state its impact explicitly. update revises guidance, including when current guidance needs revalidation. reopen applies to a formerly rejected claim with a tripped guard and changes it to under_review. flag_conflict yields contested. invalidate yields invalidated. " ,
             "decide assesses one delta by its submitter and proposal_id with the inspected expected_revision, stable decision_id, outcome, reason and revised claims where applicable. ",
             "An accepted outcome includes claim edits. A no_change outcome retains the evidence without rewriting existing claims. A declined outcome retains the decision. ",
             "Review-required assignments stage decisions for an operator. Delegated assignments publish directly. Exact retries recover decision receipts. ",
@@ -85,8 +89,10 @@ pub fn tool(jobs: &Jobs) -> Option<Value> {
         "inputSchema":{
             "type":"object",
             "properties":{
-                "action":{"type":"string","enum":["hosts","list","search","read","propose","proposal","queue","dependents","decide"]},
+                "action":{"type":"string","enum":["hosts","list","search","read","propose","proposal","queue","dependents","frontier","decide"]},
                 "machine":{"type":"string"},
+                "seeds":{"type":"array","items":{"type":"string"},"maxItems":6},
+                "queries":{"type":"array","items":{"type":"string"},"maxItems":4},
                 "kb":{"type":"string"},"kbs":{"type":"array","items":{"type":"string"},"maxItems":16},
                 "query":{"type":"string"},"scope":{"type":"string"},
                 "offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":10},
@@ -199,7 +205,15 @@ pub fn receive(jobs: &Jobs, machine: &str, request: &Value) -> Result<Value> {
     valid_id(owner)?;
     if !matches!(
         action,
-        "list" | "search" | "read" | "propose" | "proposal" | "queue" | "dependents" | "decide"
+        "list"
+            | "search"
+            | "read"
+            | "propose"
+            | "proposal"
+            | "queue"
+            | "dependents"
+            | "frontier"
+            | "decide"
     ) {
         return Err("Unknown knowledge action".into());
     }

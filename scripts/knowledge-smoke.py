@@ -170,7 +170,8 @@ with ExitStack() as stack:
                 "change_type": "correction"}
     codex([
         step("list", {"knowledge_bases.0.kb": "project", "knowledge_bases.1.kb": "related"}),
-        step("search", {"hits.0.kb": "project"}, kbs=["project", "related"], query="capacity limit"),
+        step("search", {"hits.0.kb": "project", "limit_applied": 10},
+             kbs=["project", "related"], query="capacity limit", limit=40),
         step("search", error=True, kb="private", query="capacity"),
         step("read", {"body": "The limit is 7.", "links": [
             {"relation": "evidence", "kb": "project", "claim_id": "measurement"}]},
@@ -187,7 +188,12 @@ with ExitStack() as stack:
     operator("resolve", **resolution, claims=[{**revised, "links": [
         {"relation": "citation", "kb": "private", "claim_id": "missing"}]}], reject=True)
     assert len(operator("pending")["pending"]) == 1
-    operator("resolve", **resolution, claims=[revised])
+    operator("resolve", **resolution,
+             claims=[{**revised, "status": "under_review", "impact": "reopen"}], reject=True)
+    assert len(operator("pending")["pending"]) == 1
+    result = operator("resolve", **resolution,
+                      claims=[{**revised, "status": "under_review", "impact": "update"}])
+    assert result["affected_claims"] == [{"claim_id": "limit", "action": "update"}]
     assert operator("revision", revision=2)["evidence_id"] == "delta-2"
     operator("publish", expected_revision=1, reason="Stale write", claims=[limit], reject=True)
 

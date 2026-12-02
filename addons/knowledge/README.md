@@ -118,7 +118,9 @@ revision. A submission that changes input under the same ID is rejected.
 membership exchange. It can select a host by identity or advertised name.
 Without a selection, a tool call uses the local addon or the only advertised
 host. If several remote hosts are advertised, the agent selects one. Search
-accepts one KB or an explicit set of KBs on that host and an optional exact scope. The index searches the latest version of each claim and returns
+accepts one KB or an explicit set of KBs on that host and an optional exact scope.
+It returns at most ten cards. Larger requests return the bounded result with
+`limit_applied`. The index searches the latest version of each claim and returns
 bounded cards with identity, scope, status, guards, and visible links.
 The verb `read` can address the current version or a specific historical
 revision. Search never includes a KB outside the owner's grants. Structured
@@ -151,13 +153,23 @@ benchmark results do not establish its retrieval quality.
    delivery and busy residents. Wake messages carry the host and KB address.
    The proposal payload lives in the KB and is available through its grants.
 
-The curated tool actions are `queue`, `dependents`, and `decide`. The queue
+The curated tool actions are `queue`, `dependents`, `frontier`, and `decide`. The queue
 exposes the scoped delta, the revision observed at intake, the current KB
 revision, and any returned review. A curator can use ordinary search and claim
 reads to inspect the affected subject, compare scopes and revisions, and traverse
-downstream links. A decision concerns one delta and supplies a stable decision
+downstream links. `frontier` accepts up to six confirmed affected claim IDs
+and up to four queries describing downstream consequences. It traverses
+same-KB reverse dependency links up to four hops and interleaves results from
+the downstream searches to surface guidance that has no indexed link.
+
+A decision concerns one delta and supplies a stable decision
 ID, submitter, proposal ID, the inspected expected revision, a reason, and the
 outcome. Accepted decisions specify the edits to assertions and interpretations.
+Each draft can include an explicit `impact` of `update`, `invalidate`,
+`reopen`, or `flag_conflict`. If any draft includes an impact, every draft
+needs one. Publication validates the action against the state transition
+and retains it in the disposition. An update can place current guidance under
+review. Reopening requires a previously rejected claim.
 The authoritative evidence is retained from the sourced delta. A no-change
 decision retains the evidence and leaves the existing claims in place. A
 declined decision records its reason.
