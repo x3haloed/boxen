@@ -105,6 +105,52 @@ boxen request HOST:PORT PEER_KEY '{"op":"infrastructure_history","after":0}'
 
 The response contains up to 128 records in sequence order. Pass `next_after` as the next request's `after` when more pages are available. `oldest_seq`, `newest_seq`, and `history_before_cursor_unavailable` describe the retained range. Sequence gaps, invalid rows, write failures, and recovered partial rows indicate missing evidence. Two 4 MiB segments bound retention per daemon. Records are synced to disk at the recording boundary, and a history write failure allows the operation to continue. This history stays enabled across restarts independently of diagnostic logging.
 
+## One-shot peer availability watcher
+
+`python3 scripts/peer-availability-watch.py --config /private/watch.json`
+repeatedly fetches every summary page and the resident catalog through the real
+Boxen CLI/Noise transport. The default interval is two seconds and each request
+has the desktop client's eight-second deadline. It stops on the first failure,
+retains the failed request and up to 120 recent request timings, and sends one
+follow-up to the exact configured chat through a local notification adapter.
+`--preflight` verifies that destination without sending a message. The adapter
+and its destination service must remain available for notification delivery.
+
+Configuration is private local state, never a tracked deployment file:
+
+```json
+{
+  "boxen_command": ["/opt/boxen/boxen"],
+  "home": "/private/boxen-state",
+  "address": "example-host:42424",
+  "peer": "TARGET_PUBLIC_KEY",
+  "origin": "http://127.0.0.1:42425",
+  "thread_id": "EXACT_CODEX_CHAT_ID",
+  "notification_command": ["python3", "/private/notify-chat.py"],
+  "output": "/private/peer-watch-evidence",
+  "observer": {"peer": "OBSERVER_PUBLIC_KEY", "address": "observer-host:42424"}
+}
+```
+
+The notification command receives JSON on stdin. A preflight payload contains
+`action: "preflight"` and `thread_id`; its JSON response names
+`verified_thread_id`. A notification payload contains `action: "notify"`,
+`thread_id`, `host_id` and `prompt`. A zero exit with a JSON object without
+`isError: true` reports acceptance. Commands run directly without shell
+interpolation. Desktop-specific integration and deployment details stay in the
+private adapter, outside the repository.
+
+The optional observer subscribes to another daemon's outbound connection
+failures for this target. It captures the actual remote path without copying
+that machine's credentials or creating a workload. Observer disconnection or
+diagnostic loss produces a separately labeled watcher failure rather than
+claiming the target daemon stopped. The subscription ends with the watcher;
+no diagnostic file sink is left enabled. Local active probes use the LAN
+endpoint and authenticate normally, but do not establish cross-host network
+reachability by themselves. No successful response bodies or message contents
+are retained. A notification response lost after dispatch is recorded as
+uncertain and is not retried automatically.
+
 ## Maintaining instrumentation
 
 Use `logging::record` with lazy field/payload closures and the applicable target and context. Runtime code can use `Run::diagnostic` to obtain correlation without cloning run state when logging is off. Never prepare formatted strings or clone payloads before calling the logger.
