@@ -101,6 +101,17 @@ its retained run/call source, while a new call can create new correspondence.
 Operator/client sends require explicit IDs and client IDs; external sends originate
 from bound residents. Subject-free Discord sends do not invent email conventions.
 
+The resident's `boxen_send_message` tool gives an implicit reply a stable send ID
+when the call supplies `in_reply_to` and omits `id`. The ID is scoped to the
+resident and original message. The mailbox retains the exact draft on acceptance.
+The JSON receipt contains `id`, `status` and `delivery`. Codex dynamic tool
+responses carry this JSON in a text item. An unreadable or missing receipt leaves
+the outcome unknown. `boxen_messages` with `action: "status"` and the original
+`in_reply_to` reads the default reply's current receipt without sending. An
+exact retry recovers the existing send, and a rewritten draft conflicts. An
+explicit fresh ID permits a deliberate follow-up, and its receipt is available
+by outgoing `id`.
+
 `inbox` reads this resident's shared intake, or an operator-supplied Boxen
 `conversation`, after an optional global `after` cursor. Messages retain native
 account, conversation, message ID, author, timestamp, prepared native metadata,

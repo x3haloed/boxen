@@ -55,7 +55,7 @@ def bridge_rejection_checks():
         probe('GET' if auth else 'POST','/wrong' if auth else '/mcp',auth,b'x'*64,delayed=True)
     probe('POST','/mcp',False,b'x'*64,delayed=True,stalled=True)
 
-def invoke(tool, arguments, number, dynamic=False):
+def invoke(tool, arguments, number, dynamic=False, discard_receipt=False):
     if not dynamic and (promoted_bridge or (work_bridge and tool in ('boxen_machines','boxen_work','boxen_thread_files','boxen_threads','boxen_knowledge'))):
         response=mcp_call('tools/call',{'name':tool,'arguments':arguments},ident=number)
         assert 'result' in response,response
@@ -74,6 +74,8 @@ def invoke(tool, arguments, number, dynamic=False):
         assert response_ready.wait_for(lambda:request_id in responses,timeout=10), "resident tool was not answered by daemon"
         response = responses.pop(request_id)
     notification("item/completed", {"item":{"id":item_id,"type":"dynamicToolCall","tool":tool,"status":"completed","contentItems":response["contentItems"],"success":response["success"]}})
+    if discard_receipt:
+        return None
     return response, json.loads(response["contentItems"][0]["text"])
 
 
@@ -298,6 +300,26 @@ def work(prompt):
             assert response["success"]
             response, retried=invoke("boxen_send_message",send,12)
             assert response["success"] and retried["id"]==sent["id"]
+        for incoming in activation["messages"]:
+            if incoming["body"] != "RECOVER_REPLY":
+                continue
+            lookup = {"action": "status", "in_reply_to": incoming["id"]}
+            reply = {"to": incoming["reply_to"], "subject": "Original reply",
+                     "body": "Original draft", "in_reply_to": incoming["id"]}
+            response, _ = invoke("boxen_messages", lookup, 260, dynamic=True)
+            assert not response["success"]
+            invoke("boxen_send_message", reply, 261, dynamic=True, discard_receipt=True)
+            response, recovered = invoke("boxen_messages", lookup, 262, dynamic=True)
+            assert response["success"] and recovered["body"] == reply["body"]
+            response, retry = invoke("boxen_send_message", reply, 263, dynamic=True)
+            assert response["success"] and retry["id"] == recovered["id"]
+            assert retry["status"] == retry["delivery"]["status"]
+            assert retry["status"] in ("queued", "accepted")
+            response, conflict = invoke("boxen_send_message", {**reply, "body": "Rewritten draft"}, 264, dynamic=True)
+            assert not response["success"] and "different input" in conflict["error"]
+            follow_up = {**reply, "id": secrets.token_hex(32), "body": "Intentional follow-up"}
+            response, sent = invoke("boxen_send_message", follow_up, 265, dynamic=True)
+            assert response["success"] and sent["id"] == follow_up["id"]
         relays=[m for m in activation["messages"] if m["body"].startswith("RELAY:")]
         if relays:
             response,result=invoke("boxen_send_message",{"to":{"type":"resident","id":relays[0]["body"].split(":",1)[1]},"subject":"Resident relay","body":"SILENT resident relay"},14)

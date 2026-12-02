@@ -144,6 +144,15 @@ with tempfile.TemporaryDirectory(prefix="boxen-workloads-") as temporary:
         assert len(inbox(clients[1]))==1 and inbox(clients[0])==[]
         print("PASS independent activation, optional reply, explicit send rejection and distinct anonymous thread request/response tools")
 
+        recovery_client = secrets.token_hex(32)
+        incoming, _ = send(ident, "RECOVER_REPLY", recovery_client)
+        attempt = activate(ident)
+        assert collect(attempt["record"]["spec"]["id"])[1]["status"] == "completed"
+        recovered = inbox(recovery_client)
+        assert [m["body"] for m in recovered] == ["Original draft", "Intentional follow-up"]
+        assert all(m["in_reply_to"] == incoming["id"] for m in recovered)
+        print("PASS Codex reply receipt recovery, exact retry, changed-draft rejection and deliberate follow-up")
+
         recipient=resident("Recipient resident")
         send(ident,"RELAY:"+recipient["id"],clients[0])
         relay_run=activate(ident)
