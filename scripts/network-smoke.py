@@ -25,8 +25,8 @@ with tempfile.TemporaryDirectory(prefix='boxen-network-') as temp:
   ps[i]=subprocess.Popen(command+['--data-dir',str(homes[i]),'serve','--listen',f'127.0.0.1:{ports[i]}','--advertise',f'127.0.0.1:{ports[i]}','--ui',f'127.0.0.1:{uis[i]}','--codex',str(fake_codex())],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
   lines=[ps[i].stdout.readline() for _ in range(3)];assert 'Local controls:' in lines[-1],(lines,ps[i].stderr.read(2048))
   tokens[i]=(homes[i]/'control-token').read_text().strip()
- def api(i,j,request):
-  data={'peer':keys[j],'address':f'127.0.0.1:{ports[j]}','request':request}
+ def api(i,j,request,address=None):
+  data={'peer':keys[j],'address':address or f'127.0.0.1:{ports[j]}','request':request}
   r=urllib.request.Request(f'http://127.0.0.1:{uis[i]}/api/operation',headers={'Authorization':'Bearer '+tokens[i],'Content-Type':'application/json'},data=json.dumps(data).encode())
   return json.load(urllib.request.urlopen(r,timeout=20))
  def peers(i):return json.loads(cli(i,'peers'))
@@ -39,6 +39,16 @@ with tempfile.TemporaryDirectory(prefix='boxen-network-') as temp:
   cli(0,'ping',f'127.0.0.1:{ports[1]}',keys[1],'fixture')
   cli(1,'ping',f'127.0.0.1:{ports[2]}',keys[2],'fixture')
   wait(lambda:all(len(peers(i))==2 for i in range(3)))
+  # The same daemon State serves successive GUI/HTTP requests. A real hostname
+  # connection populates its authenticated address cache without a file store.
+  cache_log=pathlib.Path(temp)/'address-cache.jsonl'
+  api(0,0,{'op':'log_file','path':str(cache_log),'filter':{'level':'info','targets':['peer'],'events':['connect.authenticated']}})
+  hostname=f'localhost:{ports[1]}'
+  def hostname_cached():
+   api(0,1,{'op':'list','summary_page':{'after':None}},hostname)
+   return any(row['fields'].get('address')==hostname and row['fields'].get('address_cache_stored') is True and row['fields'].get('resolution_source')=='resolver' for row in (json.loads(line) for line in cache_log.read_bytes().split(b'\n')[:-1]))
+  wait(hostname_cached)
+  api(0,0,{'op':'log_off'})
   assert len(api(0,0,{'op':'network','args':{'action':'status'}})['members'])==3
   assert len(api(0,2,{'op':'network','args':{'action':'status'}})['members'])==3
   assert json.loads(cli(0,'ping',f'127.0.0.1:{ports[2]}',keys[2],'introduced fixture'))['message']=='introduced fixture'
@@ -160,7 +170,7 @@ with tempfile.TemporaryDirectory(prefix='boxen-network-') as temp:
   assert len(peers(0))==1 and len(peers(1))==1
   assert len(api(2,2,{'op':'resident_inbox','id':other})['messages'])==1
   assert api(0,0,{'op':'mailbox_status'})['network_pending']==256
-  print(json.dumps({'membership_converged':True,'introduced_connection':True,'removal_converged':True,'restart_retained_removal':True,'stale_member_rejected':True,'pending_bound_and_revocation':True,'cross_owner_discovery_update_replay':True,'offline_mail_restart':True,'destination_storage_failure_retained_queue':True,'conflicting_mail_retry_rejected':True,'source_outgoing_hidden':True,'lost_destination_ack_deduplicated':True,'cross_machine_explicit_reply':True,'resident_relay_and_no_reply':True}))
+  print(json.dumps({'membership_converged':True,'authenticated_hostname_cached':True,'introduced_connection':True,'removal_converged':True,'restart_retained_removal':True,'stale_member_rejected':True,'pending_bound_and_revocation':True,'cross_owner_discovery_update_replay':True,'offline_mail_restart':True,'destination_storage_failure_retained_queue':True,'conflicting_mail_retry_rejected':True,'source_outgoing_hidden':True,'lost_destination_ack_deduplicated':True,'cross_machine_explicit_reply':True,'resident_relay_and_no_reply':True}))
  finally:
   for p in ps:
    if p and p.poll() is None:p.terminate()

@@ -36,6 +36,7 @@ mod message_service;
 mod messaging;
 mod network;
 mod operator;
+mod peer_addresses;
 mod platform;
 mod protocol;
 mod repo_probe;

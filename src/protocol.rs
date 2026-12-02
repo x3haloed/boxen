@@ -10,12 +10,12 @@ use serde_json::{Value, json};
 use snow::{HandshakeState, TransportState, params::NoiseParams};
 use std::{
     io::{Read, Write},
-    net::{TcpListener, TcpStream, ToSocketAddrs},
+    net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -244,57 +244,221 @@ fn connect_inner(
     expected: &str,
     connection_id: u64,
 ) -> Result<Session> {
+    connect_resolving(state, address, expected, connection_id, || {
+        address.to_socket_addrs().map(Iterator::collect)
+    })
+}
+
+fn connect_resolving(
+    state: &State,
+    address: &str,
+    expected: &str,
+    connection_id: u64,
+    resolve: impl FnOnce() -> std::io::Result<Vec<SocketAddr>>,
+) -> Result<Session> {
     state.require_trust(expected)?;
+    let member = crate::network::member(state, expected)?;
+    let context = Context {
+        peer_id: Some(expected),
+        connection_id: Some(connection_id),
+        ..Context::default()
+    };
+    let resolution = resolve().and_then(|addresses| {
+        if addresses.is_empty() {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "hostname resolved to no addresses",
+            ))
+        } else {
+            Ok(addresses)
+        }
+    });
+    let (addresses, cached, lookup_error) = match resolution {
+        Ok(addresses) => (addresses, None, None),
+        Err(error) => {
+            logging::record(
+                Level::Warn,
+                Target::Peer,
+                "connect.resolve_failed",
+                context,
+                || json!({"address":address,"error":error.to_string()}),
+                || Value::Null,
+            );
+            state.require_trust(expected)?;
+            let latest = crate::network::member(state, expected)?;
+            let candidate = if latest.generation == member.generation
+                && latest.endpoint_revision == member.endpoint_revision
+            {
+                state.peer_addresses.lock().unwrap().get(
+                    expected,
+                    address,
+                    member.generation,
+                    member.endpoint_revision,
+                    Instant::now(),
+                )
+            } else {
+                Err("binding_changed_during_resolution")
+            };
+            match candidate {
+                Ok(candidate) => {
+                    logging::record(
+                        Level::Info,
+                        Target::Peer,
+                        "connect.cached_address_selected",
+                        context,
+                        || {
+                            json!({"address":address,"resolved_address":candidate.socket.to_string(),
+                                  "age_ms":candidate.authenticated_at.elapsed().as_millis()})
+                        },
+                        || Value::Null,
+                    );
+                    (
+                        vec![candidate.socket],
+                        Some(candidate),
+                        Some(error.to_string()),
+                    )
+                }
+                Err(reason) => {
+                    logging::record(
+                        Level::Debug,
+                        Target::Peer,
+                        "connect.address_cache_miss",
+                        context,
+                        || json!({"address":address,"reason":reason}),
+                        || Value::Null,
+                    );
+                    return Err(error.into());
+                }
+            }
+        }
+    };
     let mut connected = None;
-    for address in address.to_socket_addrs()? {
-        match TcpStream::connect_timeout(&address, Duration::from_secs(3)) {
+    for socket in addresses {
+        match TcpStream::connect_timeout(&socket, Duration::from_secs(3)) {
             Ok(stream) => {
-                connected = Some(stream);
+                connected = Some((stream, socket));
                 break;
             }
             Err(error) => logging::record(
                 Level::Debug,
                 Target::Peer,
                 "connect.address_failed",
-                Context::connection(connection_id),
-                || json!({"address":address.to_string(),"error":error.to_string()}),
+                context,
+                || json!({"address":socket.to_string(),"error":error.to_string(),"cached":cached.is_some()}),
                 || Value::Null,
             ),
         }
     }
-    let mut stream = connected.ok_or("peer unreachable; delivery is not confirmed")?;
+    let (mut stream, socket) = connected.ok_or_else(|| {
+        lookup_error.as_ref().map_or_else(
+            || "peer unreachable; delivery is not confirmed".to_owned(),
+            |error| format!("hostname lookup failed ({error}); cached peer address is unreachable; delivery is not confirmed"),
+        )
+    })?;
     configure(&stream)?;
+    let transport = match authenticate_outbound(&mut stream, state, expected) {
+        Ok(transport) => transport,
+        Err(error) => {
+            if let Some(candidate) = &cached {
+                let discarded = state
+                    .peer_addresses
+                    .lock()
+                    .unwrap()
+                    .discard(expected, candidate);
+                logging::record(
+                    Level::Warn,
+                    Target::Peer,
+                    "connect.cached_authentication_failed",
+                    context,
+                    || {
+                        json!({"address":address,"resolved_address":socket.to_string(),
+                              "cache_discarded":discarded,"error":error.to_string()})
+                    },
+                    || Value::Null,
+                );
+            }
+            return Err(error);
+        }
+    };
+    // Remembering an endpoint never substitutes the cached IP for the selected
+    // hostname. Concurrent membership changes cannot bless an old connection
+    // as an address for a newer endpoint or a re-admitted identity.
+    crate::network::remember(state, expected, address)?;
+    let current = crate::network::member(state, expected)?;
+    let same_binding = !current.removed
+        && current.generation == member.generation
+        && current.endpoint_revision == member.endpoint_revision;
+    if let Some(candidate) = &cached
+        && !same_binding
+    {
+        let discarded = state
+            .peer_addresses
+            .lock()
+            .unwrap()
+            .discard(expected, candidate);
+        logging::record(
+            Level::Warn,
+            Target::Peer,
+            "connect.cached_binding_changed",
+            context,
+            || json!({"address":address,"resolved_address":socket.to_string(),"cache_discarded":discarded}),
+            || Value::Null,
+        );
+        return Err(
+            "network membership changed during cached authentication; no request sent".into(),
+        );
+    }
+    let stored = if cached.is_none() && same_binding {
+        state.peer_addresses.lock().unwrap().remember(
+            expected,
+            address,
+            member.generation,
+            member.endpoint_revision,
+            socket,
+            Instant::now(),
+        )
+    } else {
+        false
+    };
+    logging::record(
+        Level::Info,
+        Target::Peer,
+        "connect.authenticated",
+        context,
+        || {
+            json!({"address":address,"resolved_address":socket.to_string(),
+                  "resolution_source":if cached.is_some() {"authenticated_cache"} else {"resolver"},
+                  "address_cache_stored":stored,"membership_unchanged":same_binding})
+        },
+        || Value::Null,
+    );
+    Ok(Session {
+        stream,
+        transport,
+        connection_id,
+        peer: expected.into(),
+        diagnostics: true,
+    })
+}
+
+fn authenticate_outbound(
+    stream: &mut TcpStream,
+    state: &State,
+    expected: &str,
+) -> Result<TransportState> {
     let private = state.private_key()?;
     let mut noise = snow::Builder::new(params())
         .prologue(PROLOGUE)?
         .local_private_key(&private)?
         .build_initiator()?;
-    handshake_send(&mut stream, &mut noise)?;
-    handshake_receive(&mut stream, &mut noise)?;
+    handshake_send(stream, &mut noise)?;
+    handshake_receive(stream, &mut noise)?;
     if noise.get_remote_static() != Some(state::key(expected)?.as_slice()) {
         return Err("remote identity differs from the selected peer; no message sent".into());
     }
-    handshake_send(&mut stream, &mut noise)?;
-    logging::record(
-        Level::Info,
-        Target::Peer,
-        "connect.authenticated",
-        Context {
-            peer_id: Some(expected),
-            connection_id: Some(connection_id),
-            ..Context::default()
-        },
-        || json!({"address":address}),
-        || Value::Null,
-    );
-    crate::network::remember(state, expected, address)?;
-    Ok(Session {
-        stream,
-        transport: noise.into_transport_mode()?,
-        connection_id,
-        peer: expected.into(),
-        diagnostics: true,
-    })
+    handshake_send(stream, &mut noise)?;
+    state.require_trust(expected)?;
+    Ok(noise.into_transport_mode()?)
 }
 pub fn request(state: &State, address: &str, expected: &str, mut request: Value) -> Result<Value> {
     let attempt = Attempt::request("peer_out", expected, &request, None);
@@ -921,6 +1085,73 @@ fn next_connection() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    struct EchoPeer {
+        directory: std::path::PathBuf,
+        state: Arc<State>,
+        address: SocketAddr,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        completed: Arc<AtomicUsize>,
+        worker: Option<std::thread::JoinHandle<()>>,
+    }
+    impl EchoPeer {
+        fn new(client: &State) -> Self {
+            let (directory, state) = temporary();
+            state.trust(client.public_key(), "Fixture client").unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let completed = Arc::new(AtomicUsize::new(0));
+            let (worker_stop, worker_completed, worker_state) =
+                (stop.clone(), completed.clone(), state.clone());
+            let worker = std::thread::spawn(move || {
+                while !worker_stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            stream.set_nonblocking(false).unwrap();
+                            if handle(stream, &worker_state, None).is_ok() {
+                                worker_completed.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(1))
+                        }
+                        Err(error) => panic!("fixture listener failed: {error}"),
+                    }
+                }
+            });
+            Self {
+                directory,
+                state,
+                address,
+                stop,
+                completed,
+                worker: Some(worker),
+            }
+        }
+        fn endpoint(&self) -> String {
+            format!("localhost:{}", self.address.port())
+        }
+    }
+    impl Drop for EchoPeer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            self.worker.take().unwrap().join().unwrap();
+            std::fs::remove_dir_all(&self.directory).unwrap();
+        }
+    }
+    fn dns_failure() -> std::io::Result<Vec<SocketAddr>> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "controlled DNS lookup failure",
+        ))
+    }
+    fn exchange(mut session: Session, message: &str) -> Reply {
+        session
+            .send(&json!({"op":"ping","message":message}))
+            .unwrap();
+        serde_json::from_value(session.receive().unwrap()).unwrap()
+    }
     fn temporary() -> (std::path::PathBuf, Arc<State>) {
         let directory =
             std::env::temp_dir().join(format!("boxen-test-{}", state::random_hex().unwrap()));
@@ -976,5 +1207,359 @@ mod tests {
                 .contains("4096")
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn authenticated_address_survives_dns_failure_without_refreshing_its_age() {
+        let (directory, client) = temporary();
+        let peer = EchoPeer::new(&client);
+        let expected = peer.state.public_key();
+        client.trust(expected, "Fixture peer").unwrap();
+        let endpoint = peer.endpoint();
+        assert_eq!(
+            exchange(
+                connect_inner(&client, &endpoint, expected, next_connection()).unwrap(),
+                "fresh"
+            )
+            .message,
+            "fresh"
+        );
+        let member = crate::network::member(&client, expected).unwrap();
+        let original = client
+            .peer_addresses
+            .lock()
+            .unwrap()
+            .get(
+                expected,
+                &endpoint,
+                member.generation,
+                member.endpoint_revision,
+                Instant::now(),
+            )
+            .unwrap();
+        assert_eq!(
+            exchange(
+                connect_resolving(&client, &endpoint, expected, next_connection(), dns_failure)
+                    .unwrap(),
+                "fallback"
+            )
+            .message,
+            "fallback"
+        );
+        let after = client
+            .peer_addresses
+            .lock()
+            .unwrap()
+            .get(
+                expected,
+                &endpoint,
+                member.generation,
+                member.endpoint_revision,
+                Instant::now(),
+            )
+            .unwrap();
+        assert_eq!(original, after);
+        assert_eq!(
+            exchange(
+                connect_resolving(&client, &endpoint, expected, next_connection(), || Ok(
+                    vec![]
+                ))
+                .unwrap(),
+                "empty resolver result",
+            )
+            .message,
+            "empty resolver result"
+        );
+        // The cache belongs to this live State, not a second durable authority.
+        let reopened = State::open(directory.clone()).unwrap();
+        assert!(
+            connect_resolving(
+                &reopened,
+                &endpoint,
+                expected,
+                next_connection(),
+                dns_failure
+            )
+            .is_err()
+        );
+        drop(peer);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn fresh_resolution_wins_and_only_authenticated_results_enter_the_cache() {
+        let (directory, client) = temporary();
+        let peer = EchoPeer::new(&client);
+        let alternate = TcpListener::bind("127.0.0.1:0").unwrap();
+        let alternate_address = alternate.local_addr().unwrap();
+        let alternate_peer = peer.state.clone();
+        let worker = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (stream, _) = alternate.accept().unwrap();
+                handle(stream, &alternate_peer, None).unwrap();
+            }
+        });
+        let expected = peer.state.public_key();
+        client.trust(expected, "Fixture peer").unwrap();
+        let endpoint = peer.endpoint();
+        exchange(
+            connect_inner(&client, &endpoint, expected, next_connection()).unwrap(),
+            "initial",
+        );
+        // A controlled resolver supplies a different listener for the same
+        // pinned identity. The real Noise handshake and encrypted echo remain.
+        exchange(
+            connect_resolving(&client, &endpoint, expected, next_connection(), || {
+                Ok(vec![alternate_address])
+            })
+            .unwrap(),
+            "new resolution",
+        );
+        exchange(
+            connect_resolving(&client, &endpoint, expected, next_connection(), dns_failure)
+                .unwrap(),
+            "new cached address",
+        );
+        worker.join().unwrap();
+        let member = crate::network::member(&client, expected).unwrap();
+        assert_eq!(
+            client
+                .peer_addresses
+                .lock()
+                .unwrap()
+                .get(
+                    expected,
+                    &endpoint,
+                    member.generation,
+                    member.endpoint_revision,
+                    Instant::now()
+                )
+                .unwrap()
+                .socket,
+            alternate_address
+        );
+        drop(peer);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn cached_ip_reassignment_rejects_identity_and_sends_no_application_message() {
+        let (directory, client) = temporary();
+        let expected_peer = EchoPeer::new(&client);
+        let wrong_peer = EchoPeer::new(&client);
+        let expected = expected_peer.state.public_key();
+        let endpoint = expected_peer.endpoint();
+        client.trust(expected, "Expected fixture").unwrap();
+        // Fresh DNS pointing at another identity cannot seed the cache.
+        let error = connect_resolving(&client, &endpoint, expected, next_connection(), || {
+            Ok(vec![wrong_peer.address])
+        })
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("remote identity differs"));
+        let member = crate::network::member(&client, expected).unwrap();
+        assert!(
+            client
+                .peer_addresses
+                .lock()
+                .unwrap()
+                .get(
+                    expected,
+                    &endpoint,
+                    member.generation,
+                    member.endpoint_revision,
+                    Instant::now()
+                )
+                .is_err()
+        );
+        // Simulate a previously authenticated IP now assigned to another peer.
+        client.peer_addresses.lock().unwrap().remember(
+            expected,
+            &endpoint,
+            member.generation,
+            member.endpoint_revision,
+            wrong_peer.address,
+            Instant::now(),
+        );
+        let error = connect_resolving(&client, &endpoint, expected, next_connection(), dns_failure)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("remote identity differs"));
+        assert!(
+            client
+                .peer_addresses
+                .lock()
+                .unwrap()
+                .get(
+                    expected,
+                    &endpoint,
+                    member.generation,
+                    member.endpoint_revision,
+                    Instant::now()
+                )
+                .is_err()
+        );
+        assert_eq!(wrong_peer.completed.load(Ordering::Relaxed), 0);
+        drop(wrong_peer);
+        drop(expected_peer);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn successful_dns_with_unreachable_address_does_not_fall_back_to_old_address() {
+        let (directory, client) = temporary();
+        let peer = EchoPeer::new(&client);
+        let expected = peer.state.public_key();
+        let endpoint = peer.endpoint();
+        client.trust(expected, "Fixture peer").unwrap();
+        exchange(
+            connect_inner(&client, &endpoint, expected, next_connection()).unwrap(),
+            "warm",
+        );
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let unreachable = closed.local_addr().unwrap();
+        drop(closed);
+        assert!(
+            connect_resolving(&client, &endpoint, expected, next_connection(), || Ok(
+                vec![unreachable]
+            ))
+            .is_err()
+        );
+        // A later resolver failure can still use the authenticated address.
+        assert_eq!(
+            exchange(
+                connect_resolving(&client, &endpoint, expected, next_connection(), dns_failure)
+                    .unwrap(),
+                "still cached"
+            )
+            .message,
+            "still cached"
+        );
+        drop(peer);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn expiry_endpoint_updates_and_revocation_prevent_cached_connections() {
+        let (directory, client) = temporary();
+        let peer = EchoPeer::new(&client);
+        let expected = peer.state.public_key();
+        let endpoint = peer.endpoint();
+        client.trust(expected, "Fixture peer").unwrap();
+        exchange(
+            connect_inner(&client, &endpoint, expected, next_connection()).unwrap(),
+            "warm",
+        );
+        let member = crate::network::member(&client, expected).unwrap();
+        client.peer_addresses.lock().unwrap().remember(
+            expected,
+            &endpoint,
+            member.generation,
+            member.endpoint_revision,
+            peer.address,
+            Instant::now() - crate::peer_addresses::LIFETIME,
+        );
+        assert!(
+            connect_resolving(&client, &endpoint, expected, next_connection(), dns_failure)
+                .is_err()
+        );
+        exchange(
+            connect_inner(&client, &endpoint, expected, next_connection()).unwrap(),
+            "refresh",
+        );
+        crate::network::set_endpoint(&client, expected, "changed.invalid:42424").unwrap();
+        assert!(
+            connect_resolving(&client, &endpoint, expected, next_connection(), dns_failure)
+                .is_err()
+        );
+        exchange(
+            connect_inner(&client, &endpoint, expected, next_connection()).unwrap(),
+            "before revocation",
+        );
+        assert!(
+            connect_resolving(&client, &endpoint, expected, next_connection(), || {
+                crate::network::set_endpoint(&client, expected, "changed-again.invalid:42424")
+                    .unwrap();
+                dns_failure()
+            })
+            .is_err()
+        );
+        client.untrust(expected).unwrap();
+        assert!(
+            connect_resolving(&client, &endpoint, expected, next_connection(), || panic!(
+                "revoked peers cannot reach resolution"
+            ))
+            .is_err()
+        );
+        drop(peer);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn endpoint_change_during_cached_authentication_prevents_application_dispatch() {
+        let (directory, client) = temporary();
+        let peer = EchoPeer::new(&client);
+        let expected = peer.state.public_key().to_owned();
+        client.trust(&expected, "Fixture peer").unwrap();
+        let endpoint = peer.endpoint();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = listener.local_addr().unwrap();
+        let member = crate::network::member(&client, &expected).unwrap();
+        client.peer_addresses.lock().unwrap().remember(
+            &expected,
+            &endpoint,
+            member.generation,
+            member.endpoint_revision,
+            socket,
+            Instant::now(),
+        );
+        let (worker_client, worker_peer, worker_expected) =
+            (client.clone(), peer.state.clone(), expected.clone());
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            configure(&stream).unwrap();
+            let private = worker_peer.private_key().unwrap();
+            let mut noise = snow::Builder::new(params())
+                .prologue(PROLOGUE)
+                .unwrap()
+                .local_private_key(&private)
+                .unwrap()
+                .build_responder()
+                .unwrap();
+            handshake_receive(&mut stream, &mut noise).unwrap();
+            crate::network::set_endpoint(
+                &worker_client,
+                &worker_expected,
+                "new-endpoint.invalid:42424",
+            )
+            .unwrap();
+            handshake_send(&mut stream, &mut noise).unwrap();
+            handshake_receive(&mut stream, &mut noise).unwrap();
+            // The next byte would start an encrypted application frame.
+            match stream.read(&mut [0u8; 1]) {
+                Ok(0) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                    ) => {}
+                other => {
+                    panic!("changed binding received application data or stayed open: {other:?}")
+                }
+            }
+        });
+        let error = connect_resolving(
+            &client,
+            &endpoint,
+            &expected,
+            next_connection(),
+            dns_failure,
+        )
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("membership changed"));
+        worker.join().unwrap();
+        drop(peer);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

@@ -4,6 +4,7 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 #[derive(Serialize, Deserialize)]
@@ -31,6 +32,7 @@ pub struct Peer {
 pub struct State {
     directory: PathBuf,
     identity: Identity,
+    pub(crate) peer_addresses: Mutex<crate::peer_addresses::Cache>,
 }
 
 pub fn hex(bytes: &[u8]) -> String {
@@ -129,6 +131,7 @@ impl State {
         Ok(Self {
             directory,
             identity,
+            peer_addresses: Mutex::default(),
         })
     }
     /// A local client's authorization survives a daemon restart. Delete this file

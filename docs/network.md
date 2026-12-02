@@ -15,6 +15,34 @@ Noise still proves possession of the corresponding private key; an endpoint or
 label alone never authorizes a connection. Public keys and small address records
 propagate; private keys and inference/connector credentials do not.
 
+A running daemon remembers one numeric address per peer from a successful
+outbound Noise authentication after fresh hostname resolution. This in-memory
+cache holds at most 128 peers and expires five minutes after that authentication.
+It is consulted only when hostname resolution fails or returns no addresses.
+Successful resolution always takes precedence, including when its returned
+addresses are unreachable. A cached connection still verifies the selected
+peer's key before sending an application request; an authentication failure
+discards that candidate. Exact endpoint text, membership generation and endpoint
+revision bind each entry, so changed endpoints, removal and re-admission cannot
+reuse an earlier binding. A successful fallback does not extend expiry.
+
+The cache neither changes the advertised hostname nor persists a second address
+store. Restarting the daemon clears it; separate one-shot CLI processes do not
+share it. DNS recovery can replace the cached numeric address after a new
+authenticated connection. No request is resent after an uncertain send or reply.
+Opt-in diagnostics report `connect.resolve_failed`,
+`connect.cached_address_selected`, `connect.address_cache_miss` and
+`connect.cached_authentication_failed` (or `connect.cached_binding_changed` for
+a concurrent membership update); `connect.authenticated` identifies the
+resolution source and numeric address. Cache behavior is independent of logging.
+
+Rust transport tests combine controlled resolver failures with real TCP and
+Noise exchanges. They cover expiry, fresh-resolution precedence, peer identity
+pinning, cold state, changed/revoked membership, and endpoint changes during
+resolution or authentication without application dispatch. The three-daemon
+network smoke test also checks cache population through an authenticated HTTP
+hostname request and its structured diagnostic outcome.
+
 Initial admission still uses reciprocal `trust` through an already authenticated
 bootstrap channel. The optional address makes the peer available to background
 synchronization without opening a GUI first:
