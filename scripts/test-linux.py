@@ -22,7 +22,7 @@ import tempfile
 import time
 
 SUITES = ["platform", "smoke", "execution", "tool-approvals", "network", "workload", "antigravity", "claude", "agent-work", "thread-history", "transcript-import", "thread-import", "resident-promotion", "recovery", "resident", "resident-class", "mailbox",
-          "logging", "infrastructure", "scheduler", "events", "messaging", "guest-chat", "inference-runtime", "chat-completions", "inference-health", "compaction", "media", "attachments", "thread-move", "inference-probe"]
+          "logging", "infrastructure", "scheduler", "events", "messaging", "guest-chat", "inference-runtime", "chat-completions", "inference-health", "compaction", "media", "attachments", "thread-move", "inference-probe", "knowledge"]
 
 
 def worker(binary):
@@ -256,6 +256,7 @@ def main():
                 for suite in SUITES:
                     name = 'smoke.py' if suite == 'smoke' else suite + '-smoke.py'
                     archive.add(root / 'scripts' / name, arcname='scripts/' + name)
+                archive.add(root / 'addons/knowledge/kb.py', arcname='addons/knowledge/kb.py')
                 archive.add(root / 'tests/fake-codex.py', arcname='tests/fake-codex.py')
                 archive.add(root / 'tests/fake-antigravity.py', arcname='tests/fake-antigravity.py')
                 archive.add(root / 'tests/fake-claude.py', arcname='tests/fake-claude.py')

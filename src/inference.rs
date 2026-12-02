@@ -1223,7 +1223,7 @@ pub fn execute(
     ];
     tools.push(media::tool());
     tools.push(context::tool());
-    for tool in crate::work_tools::tools_for(resident.is_some()) {
+    for tool in crate::work_tools::tools_for(&jobs, resident.is_some()) {
         tools.push(json!({"type":"function","function":{"name":tool["name"],"description":tool["description"],"parameters":tool["inputSchema"]}}));
     }
     for tool in agent_tools::observation_tools() {

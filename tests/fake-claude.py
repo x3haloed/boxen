@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import time
 import uuid
+import urllib.request
 
 
 def emit(kind, **fields):
@@ -139,6 +140,21 @@ for line in sys.stdin:
         answer('Native wake completed.')
         result('Native wake completed.')
         break
+    if prompt == 'KNOWLEDGE_FIXTURE':
+        def call(method, params=None):
+            request = urllib.request.Request(info['url'], headers=info['headers'], data=json.dumps({
+                'jsonrpc': '2.0', 'id': method, 'method': method, 'params': params or {},
+            }).encode())
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return json.load(response)['result']
+        assert any(tool['name'] == 'boxen_knowledge' for tool in call('tools/list')['tools'])
+        response = call('tools/call', {'name': 'boxen_knowledge', 'arguments': {
+            'action': 'read', 'kb': 'project', 'claim_id': 'limit',
+        }})
+        answer_text = json.loads(response['content'][0]['text'])['body']
+        answer(answer_text)
+        result(answer_text)
+        continue
     if prompt == 'RECONSTRUCT':
         assert 'Hidden state and omitted payloads remain unavailable' in context
         assert 'Native wake completed.' in context

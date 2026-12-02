@@ -97,6 +97,12 @@ for line in sys.stdin:
             send(id=prompt_id, result={'stopReason': 'end_turn'})
             prompt_id = None
         chunk('Fixture reasoning.', thought=True)
+        if prompt == 'KNOWLEDGE_FIXTURE':
+            assert any(entry['name'] == 'boxen_knowledge' for entry in bridge('tools/list')['tools'])
+            claim = tool('boxen_knowledge', {'action': 'read', 'kb': 'project', 'claim_id': 'limit'}, 902)
+            chunk(claim['body'])
+            send(id=ident, result={'stopReason': 'end_turn'})
+            continue
         if prompt == 'BACKGROUND_COMMAND':
             update('tool_call', toolCallId='background-command', name='run_command',
                    kind='execute', title='Synthetic background daemon', status='in_progress',

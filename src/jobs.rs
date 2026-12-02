@@ -1661,6 +1661,10 @@ enum ActivationCause {
     Observations,
 }
 impl Jobs {
+    pub fn knowledge_config(&self) -> PathBuf {
+        self.directory.with_file_name("knowledge-addon.json")
+    }
+
     pub(crate) fn runtime_home(&self) -> Option<&Path> {
         self.directory.parent()
     }

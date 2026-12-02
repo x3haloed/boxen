@@ -27,6 +27,7 @@ mod inference;
 mod inference_probe;
 mod infrastructure;
 mod jobs;
+mod knowledge;
 mod logging;
 mod mailbox;
 mod media;

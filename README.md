@@ -114,6 +114,12 @@ retained file uploads, and optional Gateway intake with resumable progress.
 Discord configuration and opt-in live testing are documented separately
 from credential-free regression checks.
 
+## Optional knowledge bases
+
+The [knowledge addon](addons/knowledge/README.md) gives agents access to
+independently granted KBs, scoped search, versioned claims, and sourced change
+proposals. A separate service owns storage and operator publication.
+
 ## Live daemon diagnostics
 
 Diagnostics are off by default and can be enabled, filtered, streamed remotely, redirected to a file, and disabled without restarting the daemon:
