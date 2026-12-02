@@ -1,6 +1,7 @@
-"""Read-only, locally authenticated wiki for a Boxen knowledge database."""
+"""Read-only local wiki for knowledge bases on this machine and Boxen peers."""
 import argparse
-from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
 from html import escape
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -9,9 +10,11 @@ import hmac
 import json
 import re
 import sqlite3
+from urllib.error import HTTPError
+from urllib.request import ProxyHandler, Request, build_opener
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from kb import Principal, Rejected, agent_operation, latest, machine_key
+from kb import NoRedirect, Principal, Rejected, agent_operation, machine_key
 
 
 STYLE = """
@@ -59,18 +62,110 @@ def label(doc):
     return escape(f'{state} · {doc["scope"]}' if state else doc["scope"])
 
 
-def index(db, book, offset):
-    rows = db.execute(
-        """SELECT c.document FROM claims c WHERE c.book=?
-           AND c.revision=(SELECT max(revision) FROM claims WHERE book=c.book AND id=c.id)
-           AND json_extract(c.document,'$.layer')!='evidence'
-           ORDER BY json_extract(c.document,'$.title') COLLATE NOCASE,c.id LIMIT 21 OFFSET ?""",
-        (book, offset),
-    )
-    return [json.loads(row["document"]) for row in rows]
+class PeerUnavailable(Exception):
+    pass
 
 
-def article(db, doc):
+class PeerControl:
+    def __init__(self, port, data_dir, owner):
+        self.url = f"http://127.0.0.1:{port}/api/"
+        self.data_dir = data_dir
+        self.owner = owner
+
+    def request(self, endpoint, packet=None):
+        try:
+            with (self.data_dir / "control-token").open() as secret:
+                token = secret.read(129).strip()
+            request = Request(self.url + endpoint, headers={
+                "Authorization": "Bearer " + token, "Content-Type": "application/json",
+            }, data=json.dumps(packet).encode() if packet is not None else None)
+            transport = build_opener(ProxyHandler({}), NoRedirect())
+            with transport.open(request, timeout=3) as response:
+                limit = 256 * 1024
+                body = response.read(limit + 1)
+                if len(body) > limit:
+                    raise PeerUnavailable
+                return json.loads(body)
+        except HTTPError as error:
+            error.close()
+            if error.code == 422:
+                raise Rejected("The peer rejected the knowledge request.") from error
+            raise PeerUnavailable from error
+        except (OSError, ValueError) as error:
+            raise PeerUnavailable from error
+
+    def peers(self):
+        status = self.request("status")
+        if not isinstance(status, dict) or status.get("identity") != self.owner:
+            raise PeerUnavailable
+        return {p["key"]: p for p in status["peers"] if p.get("knowledge")}
+
+    def read(self, peer, args):
+        if args["action"] not in ("list", "search", "read"):
+            raise Rejected("The viewer supports published information only.")
+        if not peer["address"]:
+            raise PeerUnavailable
+        return self.request("operation", {
+            "peer": peer["key"], "address": peer["address"],
+            "request": {"op": "knowledge", "owner": self.owner, "thread_id": self.owner,
+                        "resident": False, "args": args},
+        })
+
+
+def catalog(read):
+    args = {"action": "list"}
+    books = []
+    while True:
+        page = read(args)
+        if not isinstance(page, dict) or not isinstance(page.get("knowledge_bases"), list):
+            raise PeerUnavailable
+        books.extend(page["knowledge_bases"])
+        offset = page.get("next_offset")
+        if offset is None:
+            return books
+        if type(offset) is not int or offset <= args.get("offset", 0):
+            raise PeerUnavailable
+        args["offset"] = offset
+
+
+def discover(local, control):
+    books = []
+    notices = []
+    unavailable = set()
+    readers = {"": local} if local else {}
+    hosts = {}
+    if local:
+        try:
+            books.extend(("", book) for book in catalog(local))
+        except (sqlite3.Error, PeerUnavailable):
+            unavailable.add("")
+            notices.append("The local knowledge database is unavailable.")
+    if control:
+        try:
+            hosts = control.peers()
+        except PeerUnavailable:
+            unavailable.add(None)
+            notices.append("Boxen peer discovery is unavailable.")
+        else:
+            def discover_peer(peer):
+                def read(args):
+                    return control.read(peer, args)
+                try:
+                    return read, catalog(read)
+                except (PeerUnavailable, Rejected):
+                    return read, None
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                for (host, peer), (reader, found) in zip(hosts.items(), pool.map(discover_peer, hosts.values())):
+                    readers[host] = reader
+                    if found is None:
+                        unavailable.add(host)
+                        notices.append(f'{peer["label"] or "Boxen peer"} is unavailable.')
+                    else:
+                        books.extend((host, book) for book in found)
+    return books, readers, hosts, notices, unavailable
+
+
+def article(read, book_url, doc, pinned):
     book = doc["kb"]
     content = (f'<h1>{escape(doc["title"])}</h1><p class="scope">{label(doc)}</p>'
                '<section class="body" aria-labelledby="guidance"><h2 id="guidance">'
@@ -81,10 +176,13 @@ def article(db, doc):
     if doc["source"]:
         sources.append(anchor(doc["source"], doc["source"]) if external(doc["source"]) else escape(doc["source"]))
     for ref in doc["links"]:
-        target = latest(db, ref["kb"], ref["claim_id"], ref.get("revision"))
-        if target is None:
+        revision = {"revision": ref["revision"]} if "revision" in ref else {}
+        try:
+            target = read({"action": "read", "kb": ref["kb"], "claim_id": ref["claim_id"], **revision})
+        except Rejected:
             continue
-        target_url = href(ref["kb"], claim=ref["claim_id"], **({"rev": ref["revision"]} if "revision" in ref else {}))
+        target_url = book_url(ref["kb"], claim=ref["claim_id"],
+                              **({"rev": ref["revision"]} if revision else {}))
         internal = anchor(target_url, target["title"])
         if ref["relation"] in ("citation", "evidence"):
             sources.append((anchor(target["source"], target["title"]) + " · " + anchor(target_url, "Evidence note"))
@@ -94,33 +192,44 @@ def article(db, doc):
     for title, items in (("Sources", sources), ("Related claims", related)):
         if items:
             content += f'<h2>{title}</h2><ul class="sources">' + "".join(f"<li>{item}</li>" for item in items) + "</ul>"
-    current = latest(db, book, doc["claim_id"])
     revision = f'Claim revision {doc["revision"]}'
-    if current["revision"] != doc["revision"]:
-        revision += " · " + anchor(href(book, claim=doc["claim_id"]), "Open current revision")
+    if pinned:
+        revision += " · " + anchor(book_url(book, claim=doc["claim_id"]), "Open latest revision")
     return content + f'<p class="meta">{revision}</p>'
 
 
-def render(db, principal, params):
-    books = list(db.execute(
-        "SELECT b.* FROM books b JOIN grants g ON g.book=b.id WHERE g.owner=? ORDER BY b.id",
-        (principal.owner,),
-    ))
-    if not books:
-        return "", '<h1>Knowledge</h1><p>No published knowledge bases are available to this owner.</p>'
-    book = params.get("kb", [books[0]["id"]])[0]
-    selected = next((b for b in books if b["id"] == book), None)
+def title_for(key):
+    return " ".join(word.upper() if word.lower() in {"ux", "kb", "ui", "hci"} else word.title()
+                    for word in re.split(r"[-_]", key))
+
+
+def render(local, control, params):
+    books, readers, hosts, notices, unavailable = discover(local, control)
+    requested = params.get("kb", [""])[0]
+    host = params.get("host", [""])[0]
+    nav = "".join(anchor(href(b["kb"], **({"host": h} if h else {})),
+                         title_for(b["kb"]) + (f' · {hosts[h]["label"] or "Boxen peer"}' if h else ""))
+                  for h, b in books)
+    notice = "".join(f'<p class="meta">{escape(message)}</p>' for message in notices)
+    if not requested and books:
+        host, first = books[0]
+        requested = first["kb"]
+    if not requested:
+        return (503 if unavailable else 200), nav, (
+            '<h1>Knowledge</h1><p>No knowledge bases are available to this owner.</p>' + notice)
+    selected = next((b for h, b in books if h == host and b["kb"] == requested), None)
     if selected is None:
-        raise Rejected("This knowledge base is unavailable.")
-    def title_for(key):
-        return " ".join(word.upper() if word.lower() in {"ux", "kb", "ui", "hci"} else word.title()
-                        for word in re.split(r"[-_]", key))
+        code = 503 if host in unavailable or (host and None in unavailable) else 404
+        return code, nav, "<h1>Knowledge base unavailable</h1>" + notice
+    book = selected["kb"]
+    read = readers[host]
+    def book_url(key, **fields):
+        return href(key, **({"host": host} if host else {}), **fields)
     name = title_for(book)
-    nav = ("".join(anchor(href(b["id"]), title_for(b["id"])) for b in books)
-           if len(books) > 1 else anchor(href(book), "Topic index"))
     query = params.get("q", [""])[0].strip()
     search = (f'<form method="get" action="/" role="search"><input type="hidden" name="kb" value="{escape(book)}">'
-              f'<label class="sr" for="q">Search {escape(name)}</label>'
+              + (f'<input type="hidden" name="host" value="{escape(host)}">' if host else "")
+              + f'<label class="sr" for="q">Search {escape(name)}</label>'
               f'<input id="q" name="q" type="search" value="{escape(query)}" placeholder="Search {escape(name)}" maxlength="250">'
               '<button type="submit">Search</button></form>')
     claim = params.get("claim", [""])[0]
@@ -129,11 +238,11 @@ def render(db, principal, params):
         args = {"action": "read", "kb": book, "claim_id": claim}
         if rev:
             args["revision"] = int(rev)
-        doc = agent_operation(db, principal, args)
-        return nav, f'<p>{anchor(href(book), name)} / Claim</p>' + search + article(db, doc)
+        doc = read(args)
+        return 200, nav, notice + f'<p>{anchor(book_url(book), name)} / Claim</p>' + search + article(read, book_url, doc, bool(rev))
 
     if query:
-        results = agent_operation(db, principal, {"action":"search","kb":book,"query":query,"limit":10})
+        results = read({"action":"search","kb":book,"query":query,"limit":10})
         docs = results["hits"]
         note = ('<p class="meta">Showing the top matches. A more specific search can narrow the results.</p>'
                 if results["more_matches"] else "")
@@ -142,23 +251,28 @@ def render(db, principal, params):
         offset = int(params.get("offset", ["0"])[0])
         if not 0 <= offset <= 1_000_000:
             raise Rejected("This index page is unavailable.")
-        page = index(db, book, offset)
-        docs = page[:20]
+        page = read({"action": "list", "collection": "topics", "kb": book, "offset": offset})
+        if "topics" not in page:
+            return 200, nav, notice + (
+                f'<h1>{escape(name)}</h1><p class="intro">{escape(selected["charter"])}</p>' + search
+                + "<p>This peer supports search. Its knowledge addon needs an update to show the topic index.</p>"
+            )
+        docs = page["topics"]
         note = '<nav aria-label="Topic index pages">'
         if offset:
-            note += anchor(href(book, offset=max(0, offset - 20)), "Previous topics") + "　"
-        if len(page) > 20:
-            note += anchor(href(book, offset=offset + 20), "More topics")
+            note += anchor(book_url(book, offset=max(0, offset - 20)), "Previous topics") + "　"
+        if page["next_offset"] is not None:
+            note += anchor(book_url(book, offset=page["next_offset"]), "More topics")
         note += "</nav>"
         title = f'<h1>{escape(name)}</h1><p class="intro">{escape(selected["charter"])}</p>'
-    rows = "".join(f'<li>{anchor(href(book, claim=d["claim_id"]), d["title"])}'
+    rows = "".join(f'<li>{anchor(book_url(book, claim=d["claim_id"]), d["title"])}'
                    f'<div class="meta">{label(d)}{" · Evidence" if d["layer"] == "evidence" else ""}</div></li>'
                    for d in docs)
-    return nav, title + search + ('<h2>Topics</h2>' if not query else "") + (
+    return 200, nav, notice + title + search + ('<h2>Topics</h2>' if not query else "") + (
         f'<ul class="topics">{rows}</ul>' if rows else "<p>No matching claims.</p>") + note
 
 
-def serve(db_path, owner, token, port):
+def serve(db_path, owner, token, port, control):
     cookie = "boxen_wiki"
 
     class Handler(BaseHTTPRequestHandler):
@@ -204,16 +318,27 @@ def serve(db_path, owner, token, port):
                 return self.respond(404, body="<h1>Page unavailable</h1>")
             try:
                 params = parse_qs(path.query, max_num_fields=8)
-                with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-                    db.row_factory = sqlite3.Row
-                    db.execute("BEGIN")
-                    nav, body = render(db, Principal(owner, owner, owner, owner, False), params)
+                principal = Principal(owner, owner, owner, owner, False)
+
+                with ExitStack() as resources:
+                    db = None
+
+                    def local(args):
+                        nonlocal db
+                        if db is None:
+                            db = resources.enter_context(closing(sqlite3.connect(
+                                db_path.resolve().as_uri() + "?mode=ro", uri=True)))
+                            db.row_factory = sqlite3.Row
+                            db.execute("BEGIN")
+                        return agent_operation(db, principal, args)
+
+                    code, nav, body = render(local if db_path else None, control, params)
             except (Rejected, ValueError):
                 self.respond(404, body='<h1>Page unavailable</h1><p>Check the KB, claim, revision, or search terms.</p>')
-            except sqlite3.Error:
-                self.respond(503, body="<h1>Knowledge is unavailable</h1><p>Retry after the local KB is available.</p>")
+            except (sqlite3.Error, PeerUnavailable):
+                self.respond(503, body="<h1>Knowledge is unavailable</h1><p>Retry when the knowledge host is reachable.</p>")
             else:
-                self.respond(200, nav, body)
+                self.respond(code, nav, body)
 
     with HTTPServer(("127.0.0.1", port), Handler) as server:
         server.serve_forever()
@@ -221,7 +346,9 @@ def serve(db_path, owner, token, port):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--db", required=True, type=Path)
+    parser.add_argument("--db", type=Path)
+    parser.add_argument("--boxen-ui-port", type=int)
+    parser.add_argument("--boxen-data-dir", type=Path)
     parser.add_argument("--owner", required=True)
     parser.add_argument("--token-file", required=True, type=Path)
     parser.add_argument("--port", type=int, default=42872)
@@ -235,4 +362,13 @@ if __name__ == "__main__":
         parser.error(str(error))
     if not 1 <= arguments.port <= 65535:
         parser.error("Port must be between 1 and 65535")
-    serve(arguments.db, owner, token, arguments.port)
+    if (arguments.boxen_ui_port is None) != (arguments.boxen_data_dir is None):
+        parser.error("Peer browsing requires both --boxen-ui-port and --boxen-data-dir")
+    control = None
+    if arguments.boxen_ui_port is not None:
+        if not 1 <= arguments.boxen_ui_port <= 65535:
+            parser.error("Boxen control port must be between 1 and 65535")
+        control = PeerControl(arguments.boxen_ui_port, arguments.boxen_data_dir, owner)
+    if not arguments.db and not control:
+        parser.error("Specify a local database, Boxen peer browsing, or both")
+    serve(arguments.db, owner, token, arguments.port, control)

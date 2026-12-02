@@ -201,24 +201,38 @@ authenticated Codex model and may consume the configured account's usage.
 
 ## Local knowledge viewer
 
-`viewer.py` serves a read-only wiki from the local addon database. It lists KBs
-granted to the selected Boxen owner, indexes published topics, and uses the
-existing search and claim-read behavior. Article links lead to sources, related
-claims, and exact revisions where a citation names one. The viewer process opens
-SQLite read-only.
+`viewer.py` serves a read-only wiki for KBs granted to the selected Boxen
+owner. It indexes published topics, searches claims, and links articles to
+sources, related claims, and exact cited revisions.
 
-Run it on the storage host with the same Python 3 runtime, pointing it at the
-addon database. The viewer uses a separate random token file, protected by the
-operating account, and binds only to IPv4 loopback.
+Use `--db` to include a local SQLite database opened read-only. Use
+`--boxen-ui-port` and `--boxen-data-dir` to also discover KBs on paired Boxen
+peers that advertise the addon. These flags can be used without `--db` on a
+machine with no KB files. In peer mode `--owner` is the local daemon's identity.
+Grant that identity read access on the storage host for each KB it should see.
+The viewer uses the local daemon's control token on loopback and Boxen's
+authenticated peer transport for catalog and article requests. The browser
+receives only the viewer's separate session cookie. A KB stays on its storage
+host, and a host-qualified link keeps identically named KBs distinct.
+
+The viewer binds only to IPv4 loopback. Its own random token file is protected
+by the operating account.
 
 ```sh
 umask 077
 python3 -c 'import secrets; print(secrets.token_hex(32))' > ./knowledge-state/viewer-token
 python3 addons/knowledge/viewer.py --db ./knowledge-state/knowledge.sqlite \
-  --owner "$(boxen identity)" --token-file ./knowledge-state/viewer-token
+  --owner "$(boxen identity)" --token-file ./knowledge-state/viewer-token \
+  --boxen-ui-port 42425 --boxen-data-dir ~/.boxen
 ```
 
 A local launcher opens `http://127.0.0.1:42872/open/TOKEN`, with the contents
 of the viewer token file substituted for `TOKEN`. The viewer redirects to
 the clean address after setting a browser session cookie. The token URL
 grants read access to the selected owner's viewer.
+
+Older peer addon services support search, sources and article reads. The
+alphabetical index requires the updated `kb.py` on the storage host. The
+viewer uses the existing daemon protocol for both versions. Run
+`python3 scripts/knowledge-viewer-smoke.py PATH_TO_BOXEN` to exercise the
+viewer with two paired daemons and a temporary KB.

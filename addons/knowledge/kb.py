@@ -176,6 +176,23 @@ def agent_operation(db, principal, args):
     owner, actor = principal.owner, principal.actor
     action = args.get("action")
     if action == "list":
+        if args.get("collection") == "topics":
+            book = identifier(args, "kb")
+            if not access(db, principal, book):
+                raise Rejected("Knowledge base unavailable")
+            offset = number(args, "offset", 0, maximum=1_000_000)
+            rows = db.execute(
+                """SELECT c.document FROM claims c WHERE c.book=?
+                   AND c.revision=(SELECT max(revision) FROM claims WHERE book=c.book AND id=c.id)
+                   AND json_extract(c.document,'$.layer')!='evidence'
+                   ORDER BY json_extract(c.document,'$.title') COLLATE NOCASE,c.id LIMIT 21 OFFSET ?""",
+                (book, offset),
+            )
+            topics = []
+            for row in rows:
+                doc = json.loads(row["document"])
+                topics.append({key: doc[key] for key in ("claim_id", "title", "scope", "layer", "status")})
+            return {"topics": topics[:20], "next_offset": offset + 20 if len(topics) > 20 else None}
         offset = number(args, "offset", 0)
         rows = db.execute(
             """SELECT b.id AS kb,b.charter,b.revision FROM books b
