@@ -21,19 +21,9 @@ impl Jobs {
             if self.schedules.list(owner).iter().any(|j|j.enabled && !j.deleted && matches!(&j.definition.target,crate::scheduler::Handler::Thread{id} if id==&request.thread_id)) {
                 return Err("existing anonymous-thread schedules require an explicit pause or replacement with resident schedules before promotion".into());
             }
-            if self.observations.list(owner)["subscriptions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|s| {
-                    s["spec"]["target"]["type"] == "thread"
-                        && s["spec"]["target"]["id"] == request.thread_id
-                        && s["enabled"] == true
-                        && s["ended"] != true
-                        && s["spec"]["expires_at_ms"]
-                            .as_u64()
-                            .is_none_or(|t| t > now())
-                })
+            if self
+                .observations
+                .has_active_thread_subscription(owner, &request.thread_id)
             {
                 return Err("existing anonymous-thread observation subscriptions require an explicit pause or replacement with resident subscriptions before promotion".into());
             }

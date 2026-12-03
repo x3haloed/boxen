@@ -149,11 +149,11 @@ impl Jobs {
             let Some(owner) = thread_owners.get(&id).map(String::as_str) else {
                 continue;
             };
-            use crate::scheduler::Handler;
+            use crate::scheduler::WorkloadTarget;
             let target = if row["resident_id"].is_string() {
-                Handler::Resident { id }
+                WorkloadTarget::Resident { id }
             } else {
-                Handler::Thread { id }
+                WorkloadTarget::Thread { id }
             };
             if let Some(until) = self.automatic_payment_cooldown(owner, &target, time) {
                 row["automatic_cooldown_until_ms"] = json!(until);

@@ -3,7 +3,7 @@ use crate::{
     Result,
     jobs::{self, Run},
     logging::{self, Context, Level, Target},
-    scheduler::Handler,
+    scheduler::WorkloadTarget,
     state,
 };
 use serde::{Deserialize, Serialize};
@@ -121,7 +121,7 @@ pub struct Source {
 pub struct SubscriptionSpec {
     pub id: String,
     pub source: String,
-    pub target: Handler,
+    pub target: WorkloadTarget,
     #[serde(default = "batch_default")]
     pub interval_ms: u64,
     #[serde(default)]
@@ -372,12 +372,6 @@ impl Events {
                     .into(),
             );
         }
-        if !matches!(
-            spec.target,
-            Handler::Resident { .. } | Handler::Thread { .. }
-        ) {
-            return Err("observations target residents or ordinary threads".into());
-        }
         let s = Subscription {
             created_at_ms: jobs::now(),
             creation,
@@ -520,7 +514,23 @@ impl Events {
     fn active(s: &Subscription) -> bool {
         s.enabled && !s.ended && s.spec.expires_at_ms.is_none_or(|t| t > jobs::now())
     }
-    pub fn expire(&self) -> Result<()> {
+    pub fn has_active_thread_subscription(&self, owner: &str, thread_id: &str) -> bool {
+        let g = self.inner.lock().unwrap();
+        g.data.subscriptions.values().any(|s| {
+            s.owner == owner
+                && matches!(&s.spec.target, WorkloadTarget::Thread { id } if id == thread_id)
+                && Self::active(s)
+        })
+    }
+    pub fn subscription_ended(&self, owner: &str, id: &str) -> bool {
+        let g = self.inner.lock().unwrap();
+        g.data
+            .subscriptions
+            .get(id)
+            .filter(|s| s.owner == owner)
+            .is_some_and(|s| s.ended || s.spec.expires_at_ms.is_some_and(|t| t <= jobs::now()))
+    }
+    pub fn expire(&self) -> Result<Vec<(String, String)>> {
         let mut g = self.inner.lock().unwrap();
         if !g
             .data
@@ -528,9 +538,10 @@ impl Events {
             .values()
             .any(|s| s.enabled && s.spec.expires_at_ms.is_some_and(|t| t <= jobs::now()))
         {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let mut next = Self::copy(&g)?;
+        let mut expired = Vec::new();
         for s in next.subscriptions.values_mut() {
             if s.enabled && s.spec.expires_at_ms.is_some_and(|t| t <= jobs::now()) {
                 s.enabled = false;
@@ -539,9 +550,11 @@ impl Events {
                 s.generation += 1;
                 s.revision += 1;
                 s.condition = "expired".into();
+                expired.push((s.owner.clone(), s.spec.id.clone()));
             }
         }
-        self.save(&mut g, next)
+        self.save(&mut g, next)?;
+        Ok(expired)
     }
     pub fn ready(&self, owner: &str, id: &str) -> Result<()> {
         let mut g = self.inner.lock().unwrap();
@@ -578,7 +591,7 @@ impl Events {
         s.health_cutoff = source.health.notice_seq;
         self.save(&mut g, next)
     }
-    pub fn pending_targets(&self) -> Vec<(String, Handler)> {
+    pub fn pending_targets(&self) -> Vec<(String, WorkloadTarget)> {
         let g = self.inner.lock().unwrap();
         if g.unavailable.is_some() {
             return Vec::new();
@@ -1334,7 +1347,7 @@ mod tests {
                 SubscriptionSpec {
                     id: state::random_hex().unwrap(),
                     source: source.spec.id.clone(),
-                    target: Handler::Resident {
+                    target: WorkloadTarget::Resident {
                         id: state::random_hex().unwrap(),
                     },
                     interval_ms: 1000,
@@ -1391,7 +1404,7 @@ mod tests {
         assert_eq!(batches[0]["observations"].as_array().unwrap().len(), 1);
         let mut other = sub.spec.clone();
         other.id = state::random_hex().unwrap();
-        other.target = Handler::Resident {
+        other.target = WorkloadTarget::Resident {
             id: state::random_hex().unwrap(),
         };
         let other = e.subscribe(&owner, other).unwrap();

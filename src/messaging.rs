@@ -1832,10 +1832,22 @@ fn publish_reaction(
             instance.definition.id,
             resident
         ]))?));
-        let source=jobs.event_operation(owner,json!({"action":"create_source","spec":{"id":id,"name":"Discord reactions","cwd":r.cwd,"audience":resident}}))?;
-        jobs.event_operation(owner,json!({"action":"subscribe","spec":{"id":state::hex(&Sha256::digest(format!("reaction-sub:{id}").as_bytes())),"source":id,"target":{"type":"resident","id":resident},"interval_ms":1000,"waking":false,"health_waking":false,"lifetime":"persistent"}}))?;
-        if source["cursor"]["session"] == session
-            && source["cursor"]["sequence"]
+        let sub_id = state::hex(&Sha256::digest(format!("reaction-sub:{id}").as_bytes()));
+        let source = match jobs.observations.source(owner, &id) {
+            Ok(existing) => existing,
+            Err(_) => serde_json::from_value(jobs.event_operation(
+                owner,
+                json!({"action":"create_source","spec":{"id":id,"name":"Discord reactions","cwd":r.cwd,"audience":resident}}),
+            )?)?,
+        };
+        if jobs.observations.subscription(owner, &sub_id).is_err() {
+            jobs.event_operation(
+                owner,
+                json!({"action":"subscribe","spec":{"id":sub_id,"source":id,"target":{"type":"resident","id":resident},"interval_ms":1000,"waking":false,"health_waking":false,"lifetime":"persistent"}}),
+            )?;
+        }
+        if source.cursor["session"] == session
+            && source.cursor["sequence"]
                 .as_u64()
                 .is_some_and(|n| n >= seq)
         {
@@ -1844,7 +1856,7 @@ fn publish_reaction(
         let observation = state::hex(&Sha256::digest(serde_json::to_vec(&json!([
             session, seq, &id
         ]))?));
-        jobs.observations.publish(owner,&id,source["generation"].as_u64().ok_or("reaction source generation unavailable")?,None,
+        jobs.observations.publish(owner,&id,source.generation,None,
             json!({"protocol":"boxen-adapter-v1","cursor":{"session":session,"sequence":seq},"observations":[{"id":observation,"observed_at_ms":jobs::now(),"payload":{"source":"discord","instance":instance.definition.id,"account":instance.definition.account,"kind":"reaction","action":"add","conversation":conversation,"native_message_id":data["message_id"],"user_id":data["user_id"],"emoji":data["emoji"],"burst":data["burst"]}}]}))?;
     }
     Ok(())

@@ -2069,15 +2069,14 @@ impl Jobs {
                 "create" => {
                     let definition: crate::scheduler::Definition =
                         serde_json::from_value(args["spec"].clone())?;
-                    match &definition.target {
-                        crate::scheduler::Handler::Resident { id } => {
-                            self.residents.get(owner, id)?;
+                    match definition.target.workload_target() {
+                        Some(crate::scheduler::WorkloadTarget::Resident { id }) => {
+                            self.residents.get(owner, &id)?;
                         }
-                        crate::scheduler::Handler::Thread { id } => {
-                            self.anonymous_thread_spec(owner, id)?;
+                        Some(crate::scheduler::WorkloadTarget::Thread { id }) => {
+                            self.anonymous_thread_spec(owner, &id)?;
                         }
-                        crate::scheduler::Handler::Source { .. }
-                        | crate::scheduler::Handler::Delivery { .. } => return Err(
+                        None => return Err(
                             "observation timers are managed by source/subscription registration"
                                 .into(),
                         ),
@@ -2092,11 +2091,7 @@ impl Jobs {
                     let patch: crate::scheduler::Patch =
                         serde_json::from_value(args["patch"].clone())?;
                     let job = self.schedules.get(owner, id)?;
-                    if matches!(
-                        job.definition.target,
-                        crate::scheduler::Handler::Source { .. }
-                            | crate::scheduler::Handler::Delivery { .. }
-                    ) {
+                    if job.definition.target.is_observation_timer() {
                         return Err("observation timer definitions are managed by the events API; source/subscription controls preserve their delivery contract".into());
                     }
                     if patch.expected_revision != job.revision {
@@ -2180,20 +2175,19 @@ impl Jobs {
     fn automatic_payment_cooldown(
         &self,
         owner: &str,
-        target: &crate::scheduler::Handler,
+        target: &crate::scheduler::WorkloadTarget,
         time: u64,
     ) -> Option<u64> {
-        use crate::scheduler::Handler;
+        use crate::scheduler::WorkloadTarget;
         match target {
-            Handler::Resident { id } => {
+            WorkloadTarget::Resident { id } => {
                 let resident = self.residents.get(owner, id).ok()?;
                 self.payment_cooldown(owner, id, &resident.backend, &resident.model, time)
             }
-            Handler::Thread { id } => {
+            WorkloadTarget::Thread { id } => {
                 let spec = self.anonymous_thread_spec(owner, id).ok()?;
                 self.payment_cooldown(owner, id, &spec.backend, &spec.model, time)
             }
-            _ => None,
         }
     }
 
@@ -2221,6 +2215,20 @@ impl Jobs {
         })
     }
 
+    fn retire_delivery_timer(&self, owner: &str, subscription_id: &str, reason: &str) {
+        let timer_id = crate::events::timer_id("delivery", subscription_id);
+        if let Err(error) = self.schedules.retire_internal_timer(owner, &timer_id, reason) {
+            logging::record(
+                Level::Warn,
+                Target::State,
+                "observation.timer_retire_failed",
+                Context::peer(owner),
+                || json!({"subscription_id":subscription_id,"schedule_id":timer_id,"reason":reason,"error":error.to_string()}),
+                || Value::Null,
+            );
+        }
+    }
+
     fn dispatch_schedules(self: &Arc<Self>) {
         let mut jobs = self.schedules.all();
         jobs.sort_by_key(|j| (j.next_at_ms, j.definition.id.clone()));
@@ -2228,58 +2236,68 @@ impl Jobs {
             let _transition = self.transitions.lock().unwrap();
             let result = (|| -> Result<()> {
                 let job = self.schedules.get(&initial.owner, &initial.definition.id)?;
-                if matches!(
-                    job.definition.target,
-                    crate::scheduler::Handler::Source { .. }
-                        | crate::scheduler::Handler::Delivery { .. }
-                ) {
-                    if job.retry_at_ms > now() {
-                        return Ok(());
-                    }
-                    if !self.observations.available() {
-                        self.schedules.defer(&job,false,"Observation storage unavailable; only observation timers are deferred.")?;
-                        return Ok(());
-                    }
-                    if job.enabled && !job.deleted && job.next_at_ms.is_some_and(|t| t <= now()) {
-                        let claimed = self.schedules.claim(&job, now())?;
-                        match &job.definition.target {
-                            crate::scheduler::Handler::Source { id } => {
-                                let observations = self.observations.clone();
-                                let owner = job.owner.clone();
-                                let id = id.clone();
-                                let weak = Arc::downgrade(self);
-                                std::thread::spawn(move || {
-                                    if let Err(error) = observations.collect(&owner, &id) {
-                                        logging::record(
-                                            Level::Warn,
-                                            Target::Workload,
-                                            "observation.collect_failed",
-                                            Context::peer(&owner),
-                                            || json!({"source_id":id,"error":error.to_string()}),
-                                            || Value::Null,
-                                        );
-                                    }
-                                    if let Some(j) = weak.upgrade() {
-                                        j.notify();
-                                    }
-                                });
-                            }
-                            crate::scheduler::Handler::Delivery { id } => {
-                                if let Err(error) = self.observations.ready(&job.owner, id) {
-                                    self.schedules.defer(
-                                        &claimed,
-                                        false,
-                                        "Observation batch preparation failed; retry is bounded.",
-                                    )?;
-                                    return Err(error);
-                                }
-                            }
-                            _ => unreachable!(),
+                let target = match job.definition.target.classify() {
+                    crate::scheduler::TargetKind::Source(source_id) => {
+                        if job.retry_at_ms > now() {
+                            return Ok(());
                         }
-                        self.schedules.finish(&claimed,"timed",json!({"detail":"Observation timer handled; source collection and ready batches are distinct from inference acceptance."}))?;
+                        if !self.observations.available() {
+                            self.schedules.defer(&job,false,"Observation storage unavailable; only observation timers are deferred.")?;
+                            return Ok(());
+                        }
+                        if job.enabled && !job.deleted && job.next_at_ms.is_some_and(|t| t <= now()) {
+                            let claimed = self.schedules.claim(&job, now())?;
+                            let observations = self.observations.clone();
+                            let owner = job.owner.clone();
+                            let id = source_id.to_owned();
+                            let weak = Arc::downgrade(self);
+                            std::thread::spawn(move || {
+                                if let Err(error) = observations.collect(&owner, &id) {
+                                    logging::record(
+                                        Level::Warn,
+                                        Target::Workload,
+                                        "observation.collect_failed",
+                                        Context::peer(&owner),
+                                        || json!({"source_id":id,"error":error.to_string()}),
+                                        || Value::Null,
+                                    );
+                                }
+                                if let Some(j) = weak.upgrade() {
+                                    j.notify();
+                                }
+                            });
+                            self.schedules.finish(&claimed,"timed",json!({"detail":"Observation timer handled; source collection and ready batches are distinct from inference acceptance."}))?;
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
-                }
+                    crate::scheduler::TargetKind::Delivery(subscription_id) => {
+                        if job.retry_at_ms > now() {
+                            return Ok(());
+                        }
+                        if !self.observations.available() {
+                            self.schedules.defer(&job,false,"Observation storage unavailable; only observation timers are deferred.")?;
+                            return Ok(());
+                        }
+                        if self.observations.subscription_ended(&job.owner, subscription_id) {
+                            self.retire_delivery_timer(&job.owner, subscription_id, "subscription_ended");
+                            return Ok(());
+                        }
+                        if job.enabled && !job.deleted && job.next_at_ms.is_some_and(|t| t <= now()) {
+                            let claimed = self.schedules.claim(&job, now())?;
+                            if let Err(error) = self.observations.ready(&job.owner, subscription_id) {
+                                self.schedules.defer(
+                                    &claimed,
+                                    false,
+                                    "Observation batch preparation failed; retry is bounded.",
+                                )?;
+                                return Err(error);
+                            }
+                            self.schedules.finish(&claimed,"timed",json!({"detail":"Observation timer handled; source collection and ready batches are distinct from inference acceptance."}))?;
+                        }
+                        return Ok(());
+                    }
+                    crate::scheduler::TargetKind::Workload(target) => target,
+                };
                 if self.reconcile_schedule(&job, false)? {
                     return Ok(());
                 }
@@ -2292,7 +2310,7 @@ impl Jobs {
                 {
                     return Ok(());
                 }
-                if self.thread_is_active(None, job.definition.target.id())
+                if self.thread_is_active(None, target.id())
                     || self
                         .runs
                         .lock()
@@ -2310,15 +2328,13 @@ impl Jobs {
                             Target::Workload,
                             "schedule.waiting",
                             Context::peer(&job.owner),
-                            || json!({"schedule_id":job.definition.id,"thread_id":job.definition.target.id()}),
+                            || json!({"schedule_id":job.definition.id,"thread_id":target.id()}),
                             || Value::Null,
                         );
                     }
                     return Ok(());
                 }
-                if let Some(until) =
-                    self.automatic_payment_cooldown(&job.owner, &job.definition.target, time)
-                {
+                if let Some(until) = self.automatic_payment_cooldown(&job.owner, &target, time) {
                     if !job.blocked || job.retry_at_ms != until {
                         self.schedules.defer_until(
                             &job,
@@ -2326,12 +2342,7 @@ impl Jobs {
                             until,
                             "Repeated HTTP 402 responses delayed this occurrence; it remains pending until the inference cooldown ends.",
                         )?;
-                        Self::report_payment_deferral(
-                            &job.owner,
-                            job.definition.target.id(),
-                            "schedule",
-                            until,
-                        );
+                        Self::report_payment_deferral(&job.owner, target.id(), "schedule", until);
                     }
                     return Ok(());
                 }
@@ -2345,12 +2356,12 @@ impl Jobs {
                     Level::Info,
                     Target::Workload,
                     "schedule.dispatching",
-                    Context::run(&run_id, job.definition.target.id(), &job.owner),
+                    Context::run(&run_id, target.id(), &job.owner),
                     || json!({"schedule_id":job.definition.id,"due_at_ms":origin.due_at_ms,"coalesced_occurrences":origin.coalesced_occurrences}),
                     || Value::Null,
                 );
-                let dispatched = match &job.definition.target {
-                    crate::scheduler::Handler::Resident { id } => self
+                let dispatched = match &target {
+                    crate::scheduler::WorkloadTarget::Resident { id } => self
                         .activate_locked(
                             &job.owner,
                             id,
@@ -2362,9 +2373,7 @@ impl Jobs {
                         .and_then(|s| {
                             s.ok_or_else(|| "scheduled activation was not accepted".into())
                         }),
-                    crate::scheduler::Handler::Source { .. }
-                    | crate::scheduler::Handler::Delivery { .. } => unreachable!(),
-                    crate::scheduler::Handler::Thread { id } => self
+                    crate::scheduler::WorkloadTarget::Thread { id } => self
                         .anonymous_thread_spec(&job.owner, id)
                         .and_then(|mut spec| {
                             spec.id = run_id.clone();
@@ -2391,7 +2400,7 @@ impl Jobs {
                             Level::Warn,
                             Target::Workload,
                             "schedule.dispatch_failed",
-                            Context::run(&run_id, job.definition.target.id(), &job.owner),
+                            Context::run(&run_id, target.id(), &job.owner),
                             || json!({"schedule_id":job.definition.id,"error":error.to_string()}),
                             || Value::Null,
                         );
@@ -2425,12 +2434,27 @@ impl Jobs {
             },
             "subscribe"=>{
                 let spec:crate::events::SubscriptionSpec=serde_json::from_value(args["spec"].clone())?;
-                match &spec.target {crate::scheduler::Handler::Resident{id}=>{self.residents.get(owner,id)?;},crate::scheduler::Handler::Thread{id}=>{self.anonymous_thread_spec(owner,id)?;},_=>return Err("subscriptions target residents or threads".into())}
+                match &spec.target {
+                    crate::scheduler::WorkloadTarget::Resident { id } => {
+                        self.residents.get(owner, id)?;
+                    }
+                    crate::scheduler::WorkloadTarget::Thread { id } => {
+                        self.anonymous_thread_spec(owner, id)?;
+                    }
+                }
                 let sub=self.observations.subscribe(owner,spec)?;
                 self.schedules.create(owner,crate::scheduler::Definition{id:crate::events::timer_id("delivery",&sub.spec.id),name:format!("Batch {}",sub.spec.id),target:crate::scheduler::Handler::Delivery{id:sub.spec.id.clone()},directions:String::new(),at_ms:args["at_ms"].as_u64().unwrap_or(sub.created_at_ms+sub.spec.interval_ms),interval_ms:Some(sub.spec.interval_ms)})?;
                 Ok(json!(sub))
             },
-            "update_source"|"update_subscription"=>{let _t=self.transitions.lock().unwrap();self.observations.update(owner,if action=="update_source"{"source"}else{"subscription"},args["id"].as_str().ok_or("id required")?,&args["patch"])},
+            "update_source"|"update_subscription"=>{
+                let _t=self.transitions.lock().unwrap();
+                let id=args["id"].as_str().ok_or("id required")?;
+                let updated=self.observations.update(owner,if action=="update_source"{"source"}else{"subscription"},id,&args["patch"])?;
+                if action=="update_subscription" && updated["ended"]==true {
+                    self.retire_delivery_timer(owner, id, "subscription_ended");
+                }
+                Ok(updated)
+            },
             "publish"=>self.observations.publish(owner,args["id"].as_str().ok_or("source id required")?,args["generation"].as_u64().ok_or("source generation required")?,Some(args["sequence"].as_u64().ok_or("producer sequence required")?),args["response"].clone()),
             "read"=>Ok(json!({"batches":self.observations.subscription_batch(owner,args["id"].as_str().ok_or("subscription id required")?)?,"presentation":"Read-only preview; positions advance only after input is retained in a workload journal."})),
             _=>Err("observation actions are list, source, subscription, create_source, subscribe, update_source, update_subscription, publish, and read".into())
@@ -2485,13 +2509,13 @@ impl Jobs {
             }
             let result = (|| -> Result<()> {
                 let id = state::random_hex()?;
-                let directions = if matches!(target, crate::scheduler::Handler::Resident { .. }) {
+                let directions = if matches!(target, crate::scheduler::WorkloadTarget::Resident { .. }) {
                     "Ready source observations accompany this resident execution opportunity. Their provenance, freshness and retention gaps are included separately. Assistant output remains private narration; outgoing mailbox communication is explicit."
                 } else {
                     "The attached source observations are input to this ordinary workload request. Assistant output is its conventional thread response, retained for authorized clients and distinct from mailbox sending. Provenance, freshness and any retention gaps are included separately."
                 };
                 let run = match target {
-                    crate::scheduler::Handler::Resident { id: ref target } => self
+                    crate::scheduler::WorkloadTarget::Resident { id: ref target } => self
                         .activate_locked(
                             &owner,
                             target,
@@ -2501,13 +2525,12 @@ impl Jobs {
                             Requirements::new(),
                         )?
                         .ok_or("observation activation was not accepted")?,
-                    crate::scheduler::Handler::Thread { id: ref target } => {
+                    crate::scheduler::WorkloadTarget::Thread { id: ref target } => {
                         let mut spec = self.anonymous_thread_spec(&owner, target)?;
                         spec.id = id;
                         spec.prompt = directions.into();
                         self.start_locked(&owner, spec, None, None, None, None)?
                     }
-                    _ => return Err("observation target is unavailable".into()),
                 };
                 logging::record(
                     Level::Info,
@@ -3157,15 +3180,26 @@ impl Jobs {
                 let Some(jobs) = weak.upgrade() else {
                     return;
                 };
-                if let Err(error) = jobs.observations.expire() {
-                    logging::record(
-                        Level::Error,
-                        Target::State,
-                        "observation.expiry_failed",
-                        Context::default(),
-                        || json!({"error":error.to_string()}),
-                        || Value::Null,
-                    );
+                match jobs.observations.expire() {
+                    Ok(expired) => {
+                        for (owner, subscription_id) in expired {
+                            jobs.retire_delivery_timer(
+                                &owner,
+                                &subscription_id,
+                                "subscription_expired",
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        logging::record(
+                            Level::Error,
+                            Target::State,
+                            "observation.expiry_failed",
+                            Context::default(),
+                            || json!({"error":error.to_string()}),
+                            || Value::Null,
+                        );
+                    }
                 }
                 jobs.dispatch_holds();
                 jobs.dispatch_schedules();
@@ -3212,6 +3246,34 @@ impl Jobs {
         self.validate_address(owner, address)?;
         Ok((owner.to_owned(), None))
     }
+    pub(crate) fn route_network_address(
+        &self,
+        address: &Address,
+    ) -> Result<(String, Option<String>)> {
+        let state = self
+            .network
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or("Machine network unavailable")?;
+        crate::network::route(&state, self, address)
+    }
+
+    pub(crate) fn accept_routed_mail(
+        &self,
+        recipient_owner: &str,
+        sender: Address,
+        spec: Send,
+        source: String,
+        route: crate::mailbox::Route<'_>,
+    ) -> Result<Message> {
+        let message = self
+            .mailboxes
+            .accept_routed(recipient_owner, sender, spec, source, None, route)?;
+        self.notify();
+        Ok(message)
+    }
+
     pub fn send_mail(
         &self,
         owner: &str,
@@ -3246,11 +3308,7 @@ impl Jobs {
             .as_deref()
             .map(crate::mailbox::Route::Network)
             .unwrap_or(crate::mailbox::Route::Local);
-        let message =
-            self.mailboxes
-                .accept_routed(&recipient_owner, sender, spec, source, None, route)?;
-        self.notify();
-        Ok(message)
+        self.accept_routed_mail(&recipient_owner, sender, spec, source, route)
     }
     fn assigned_mail(&self, owner: &str, resident: &str) -> HashMap<String, (String, Option<u64>)> {
         self.thread_runs(resident)
@@ -4607,6 +4665,104 @@ mod catalog_tests {
             Err(error) => error.to_string(),
         };
         assert!(err.contains("mailbox"), "unexpected error: {err}");
+
+        drop(jobs);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ended_and_expired_subscriptions_retire_delivery_timers() {
+        let root =
+            std::env::temp_dir().join(format!("boxen-events-retire-{}", state::random_hex().unwrap()));
+        let owner = state::random_hex().unwrap();
+        let jobs = Jobs::open(root.join("runs"), "missing-codex".into(), owner.clone()).unwrap();
+        let resident = jobs
+            .create_resident(
+                &owner,
+                crate::residents::Create {
+                    id: state::random_hex().unwrap(),
+                    name: "Watcher".into(),
+                    backend: "codex".into(),
+                    model: "gpt-5".into(),
+                    cwd: root.to_string_lossy().into(),
+                    identity: "Identity".into(),
+                    memory: "Memory".into(),
+                    quota_bytes: 65536,
+                    auto_activate: false,
+                    context: Default::default(),
+                    reasoning_effort: None,
+                },
+            )
+            .unwrap();
+        let source_id = state::random_hex().unwrap();
+        jobs.event_operation(
+            &owner,
+            json!({
+                "action": "create_source",
+                "spec": {
+                    "id": source_id,
+                    "name": "Test Source",
+                    "cwd": root.to_string_lossy()
+                }
+            }),
+        )
+        .unwrap();
+
+        // 1. Explicitly ended subscription retires its delivery schedule immediately.
+        let sub_end = state::random_hex().unwrap();
+        jobs.event_operation(
+            &owner,
+            json!({
+                "action": "subscribe",
+                "spec": {
+                    "id": sub_end,
+                    "source": source_id,
+                    "target": {"type": "resident", "id": resident.id},
+                    "interval_ms": 1000,
+                    "lifetime": "persistent"
+                }
+            }),
+        )
+        .unwrap();
+        let end_timer = crate::events::timer_id("delivery", &sub_end);
+        assert_eq!(jobs.schedules.all().len(), 1);
+        jobs.event_operation(
+            &owner,
+            json!({
+                "action": "update_subscription",
+                "id": sub_end,
+                "patch": {"expected_revision": 1, "end": true}
+            }),
+        )
+        .unwrap();
+        assert!(jobs.schedules.all().is_empty());
+        assert!(jobs.schedules.get(&owner, &end_timer).unwrap().deleted);
+
+        // 2. Expired activity subscription retires its delivery schedule via dispatch/expiry.
+        let sub_exp = state::random_hex().unwrap();
+        jobs.event_operation(
+            &owner,
+            json!({
+                "action": "subscribe",
+                "spec": {
+                    "id": sub_exp,
+                    "source": source_id,
+                    "target": {"type": "resident", "id": resident.id},
+                    "interval_ms": 1000,
+                    "lifetime": "until",
+                    "expires_at_ms": now() + 50
+                }
+            }),
+        )
+        .unwrap();
+        let exp_timer = crate::events::timer_id("delivery", &sub_exp);
+        assert_eq!(jobs.schedules.all().len(), 1);
+        std::thread::sleep(Duration::from_millis(80));
+        let expired = jobs.observations.expire().unwrap();
+        assert_eq!(expired, vec![(owner.clone(), sub_exp.clone())]);
+        jobs.dispatch_schedules();
+        assert!(jobs.schedules.all().is_empty());
+        assert!(jobs.schedules.get(&owner, &exp_timer).unwrap().deleted);
 
         drop(jobs);
         let _ = fs::remove_dir_all(root);

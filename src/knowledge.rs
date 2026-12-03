@@ -367,21 +367,12 @@ fn accept_wake(jobs: &Jobs, args: &Value) -> Result<Value> {
         }
         Route::Local
     } else {
-        let state = jobs
-            .network
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or("Machine network unavailable")?;
-        let (actual_owner, destination) = crate::network::route(&state, jobs, &spec.to)?;
+        let (actual_owner, destination) = jobs.route_network_address(&spec.to)?;
         if actual_owner != owner || destination.as_deref() != Some(machine) {
             return Err("Curator location disagrees with the configured machine or owner".into());
         }
         Route::Network(machine)
     };
-    let message = jobs
-        .mailboxes
-        .accept_routed(owner, sender, spec, source, None, route)?;
-    jobs.notify();
+    let message = jobs.accept_routed_mail(owner, sender, spec, source, route)?;
     crate::messaging::legacy_send_result(jobs, &message)
 }

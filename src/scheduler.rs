@@ -14,6 +14,27 @@ use std::{
     sync::Mutex,
 };
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorkloadTarget {
+    Resident { id: String },
+    Thread { id: String },
+}
+
+impl WorkloadTarget {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Resident { id } | Self::Thread { id } => id,
+        }
+    }
+}
+
+pub enum TargetKind<'a> {
+    Workload(WorkloadTarget),
+    Source(&'a str),
+    Delivery(&'a str),
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Handler {
@@ -29,6 +50,29 @@ impl Handler {
             | Self::Thread { id }
             | Self::Source { id }
             | Self::Delivery { id } => id,
+        }
+    }
+
+    pub fn is_observation_timer(&self) -> bool {
+        matches!(self, Self::Source { .. } | Self::Delivery { .. })
+    }
+
+    pub fn workload_target(&self) -> Option<WorkloadTarget> {
+        match self {
+            Self::Resident { id } => Some(WorkloadTarget::Resident { id: id.clone() }),
+            Self::Thread { id } => Some(WorkloadTarget::Thread { id: id.clone() }),
+            Self::Source { .. } | Self::Delivery { .. } => None,
+        }
+    }
+
+    pub fn classify(&self) -> TargetKind<'_> {
+        match self {
+            Self::Resident { id } => TargetKind::Workload(WorkloadTarget::Resident {
+                id: id.clone(),
+            }),
+            Self::Thread { id } => TargetKind::Workload(WorkloadTarget::Thread { id: id.clone() }),
+            Self::Source { id } => TargetKind::Source(id),
+            Self::Delivery { id } => TargetKind::Delivery(id),
         }
     }
 }
@@ -216,10 +260,7 @@ impl Schedules {
                     let next: Stored = serde_json::from_value(e["state"].clone())?;
                     next.job.definition.validate()?;
                     if e["kind"] == "timer_checkpoint"
-                        && !matches!(
-                            next.job.definition.target,
-                            Handler::Source { .. } | Handler::Delivery { .. }
-                        )
+                        && !next.job.definition.target.is_observation_timer()
                     {
                         return Err("checkpoint belongs only to internal observation timers".into());
                     }
@@ -292,11 +333,7 @@ impl Schedules {
         }
         let saved = (|| -> Result<()> {
             let path = self.directory.join(format!("{}.jsonl", job.definition.id));
-            if matches!(
-                job.definition.target,
-                Handler::Source { .. } | Handler::Delivery { .. }
-            ) && seq.is_multiple_of(32)
-            {
+            if job.definition.target.is_observation_timer() && seq.is_multiple_of(32) {
                 let mut checkpoint = event.clone();
                 checkpoint["kind"] = json!("timer_checkpoint");
                 checkpoint["detail"] =
@@ -529,6 +566,34 @@ impl Schedules {
             |job| patch.apply(job),
         )
     }
+    pub fn retire_internal_timer(&self, owner: &str, id: &str, reason: &str) -> Result<bool> {
+        {
+            let entries = self.entries.lock().unwrap();
+            let Some(entry) = entries.get(id).filter(|s| s.job.owner == owner) else {
+                return Ok(false);
+            };
+            if !entry.job.definition.target.is_observation_timer() || entry.job.deleted {
+                return Ok(false);
+            }
+        }
+        self.change(
+            owner,
+            id,
+            "retired",
+            json!({"reason": reason}),
+            |j| {
+                j.deleted = true;
+                j.enabled = false;
+                j.next_at_ms = None;
+                j.claimed = None;
+                j.retry_at_ms = 0;
+                j.blocked = false;
+                j.last = Some(json!({"outcome": "retired", "reason": reason, "at": jobs::now()}));
+                Ok(())
+            },
+        )?;
+        Ok(true)
+    }
     pub fn claim(&self, job: &Job, now: u64) -> Result<Job> {
         self.change(&job.owner, &job.definition.id, "claimed", json!({}), |j| {
             let due = j.next_at_ms.ok_or("schedule has no pending occurrence")?;
@@ -708,6 +773,47 @@ mod tests {
         assert_eq!(store.issues()[0]["id"], bad.id);
         assert!(store.get(&state::random_hex().unwrap(), &good.id).is_err());
         drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retiring_internal_delivery_timer_stops_scheduling_and_survives_reopen() {
+        let root =
+            std::env::temp_dir().join(format!("boxen-scheduler-{}", state::random_hex().unwrap()));
+        let owner = state::random_hex().unwrap();
+        let timer = Definition {
+            id: state::random_hex().unwrap(),
+            name: "Batch sub".into(),
+            target: Handler::Delivery {
+                id: state::random_hex().unwrap(),
+            },
+            directions: String::new(),
+            at_ms: 1000,
+            interval_ms: Some(1000),
+        };
+        let store = Schedules::open(root.clone()).unwrap();
+        store.create(&owner, timer.clone()).unwrap();
+        assert_eq!(store.all().len(), 1);
+        assert!(
+            store
+                .retire_internal_timer(&owner, &timer.id, "subscription_ended")
+                .unwrap()
+        );
+        assert!(
+            !store
+                .retire_internal_timer(&owner, &timer.id, "subscription_ended")
+                .unwrap()
+        );
+        assert!(store.all().is_empty());
+        assert_eq!(store.delay(1500).as_millis(), 60_000);
+        drop(store);
+        let reopened = Schedules::open(root.clone()).unwrap();
+        let job = reopened.get(&owner, &timer.id).unwrap();
+        assert!(job.deleted);
+        assert!(!job.enabled);
+        assert!(job.next_at_ms.is_none());
+        assert!(reopened.all().is_empty());
+        drop(reopened);
         fs::remove_dir_all(root).unwrap();
     }
 }
