@@ -73,15 +73,7 @@ impl Store {
                 if let Some(enabled) = update.browser_use {
                     settings.browser_use = enabled;
                 }
-                let temporary = self
-                    .path
-                    .with_extension(format!("pending-{}", crate::state::random_hex()?));
-                crate::state::write_new(&temporary, &serde_json::to_vec(&settings)?)?;
-                let result = fs::rename(&temporary, &self.path);
-                if result.is_err() {
-                    let _ = fs::remove_file(&temporary);
-                }
-                result?;
+                crate::state::replace_file(&self.path, &serde_json::to_vec(&settings)?)?;
                 logging::record(
                     Level::Info,
                     Target::Runtime,
