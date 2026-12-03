@@ -1717,12 +1717,94 @@ struct AntigravityCatalog {
     models: Value,
 }
 
+pub(super) struct RunCatalog {
+    by_id: HashMap<String, Arc<Run>>,
+    by_thread: HashMap<String, Vec<((u64, String), Arc<Run>)>>,
+    max_created_at: u64,
+}
+
+impl RunCatalog {
+    fn new() -> Self {
+        Self {
+            by_id: HashMap::new(),
+            by_thread: HashMap::new(),
+            max_created_at: 0,
+        }
+    }
+
+    pub(super) fn insert(&mut self, id: String, run: Arc<Run>) {
+        let (thread_id, created_at) = {
+            let inner = run.inner.lock().unwrap();
+            let record = &inner.snapshot.record;
+            (record.spec.thread_id.clone(), record.created_at)
+        };
+        self.max_created_at = self.max_created_at.max(created_at);
+        self.by_id.insert(id.clone(), Arc::clone(&run));
+        let entry = self.by_thread.entry(thread_id).or_default();
+        let key = (created_at, id);
+        if let Some(pos) = entry.iter().position(|((_, existing), _)| existing == &key.1) {
+            entry.remove(pos);
+        }
+        if entry.last().is_none_or(|(last, _)| *last < key) {
+            entry.push((key, run));
+        } else {
+            let pos = entry.partition_point(|(existing, _)| *existing < key);
+            entry.insert(pos, (key, run));
+        }
+    }
+
+    pub(super) fn extend(&mut self, items: impl IntoIterator<Item = (String, Arc<Run>)>) {
+        for (id, run) in items {
+            self.insert(id, run);
+        }
+    }
+
+    pub(super) fn get(&self, id: &str) -> Option<&Arc<Run>> {
+        self.by_id.get(id)
+    }
+
+    pub(super) fn contains_key(&self, id: &str) -> bool {
+        self.by_id.contains_key(id)
+    }
+
+    pub(super) fn values(&self) -> impl Iterator<Item = &Arc<Run>> {
+        self.by_id.values()
+    }
+
+    pub(super) fn thread_runs(&self, thread_id: &str) -> Vec<Arc<Run>> {
+        self.by_thread
+            .get(thread_id)
+            .map(|runs| runs.iter().map(|(_, run)| Arc::clone(run)).collect())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn has_thread(&self, thread_id: &str) -> bool {
+        self.by_thread
+            .get(thread_id)
+            .is_some_and(|runs| !runs.is_empty())
+    }
+
+    fn thread_has_resident_run(&self, thread_id: &str) -> bool {
+        self.by_thread.get(thread_id).is_some_and(|runs| {
+            runs.iter().any(|(_, run)| {
+                let inner = run.inner.lock().unwrap();
+                let record = &inner.snapshot.record;
+                record.resident.is_some() || record.spec.resident_id.is_some()
+            })
+        })
+    }
+
+    pub(super) fn next_timestamp(&self) -> u64 {
+        now().max(self.max_created_at.saturating_add(1))
+    }
+}
+
 pub struct Jobs {
     pub tool_approvals: crate::tool_approvals::Store,
     pub attachments: crate::attachments::Store,
     pub network: Mutex<Option<Arc<crate::state::State>>>,
     directory: PathBuf,
-    runs: Mutex<HashMap<String, Arc<Run>>>,
+    runs: Mutex<RunCatalog>,
     codex_path: String,
     codex_catalog: Mutex<()>,
     antigravity_path: String,
@@ -1759,12 +1841,21 @@ impl Jobs {
         self.directory.parent()
     }
 
+    pub(crate) fn is_resident_thread(&self, thread_id: &str) -> bool {
+        self.residents.contains(thread_id)
+            || self.runs.lock().unwrap().thread_has_resident_run(thread_id)
+    }
+
+    pub(crate) fn thread_runs(&self, thread_id: &str) -> Vec<Arc<Run>> {
+        self.runs.lock().unwrap().thread_runs(thread_id)
+    }
+
     pub fn continuity_context(&self, record: &Record) -> String {
         const SESSION_START_ORIENTATION_LIMIT: usize = 8;
         if !crate::thread_history::agent_continuity_enabled()
             || record.resident.is_some()
             || record.spec.resident_id.is_some()
-            || crate::thread_history::is_resident_thread(self, &record.spec.thread_id)
+            || self.is_resident_thread(&record.spec.thread_id)
         {
             return String::new();
         }
@@ -1781,27 +1872,20 @@ impl Jobs {
 
     fn anonymous_thread_spec(&self, owner: &str, id: &str) -> Result<Spec> {
         valid_id(id)?;
-        if self.residents.get(owner, id).is_ok() {
+        if self.is_resident_thread(id) {
             return Err("identity-bearing conversations use resident operations".into());
         }
-        let mut records: Vec<_> = self
-            .runs
-            .lock()
-            .unwrap()
-            .values()
+        let records: Vec<_> = self
+            .thread_runs(id)
+            .into_iter()
             .map(|r| r.snapshot())
-            .filter(|s| s.record.spec.thread_id == id)
             .collect();
-        records.sort_by_key(|s| s.record.created_at);
         if records.iter().any(|s| s.record.owner != owner) {
             return Err("thread belongs to a different peer".into());
         }
         let last = records
             .last()
             .ok_or("operation addresses an existing anonymous thread")?;
-        if last.record.resident.is_some() {
-            return Err("identity-bearing conversations use resident operations".into());
-        }
         let mut spec = last.record.spec.clone();
         spec.completion_handoff = None;
         spec.reasoning_effort = None;
@@ -1984,11 +2068,10 @@ impl Jobs {
         let mut previous = 0;
         let mut completed = 0;
         let cutoff = time.saturating_sub(WINDOW_MS + COOLDOWN_MS);
-        for (id, run) in self.runs.lock().unwrap().iter() {
+        for run in self.thread_runs(thread) {
             let inner = run.inner.lock().unwrap();
             let record = &inner.snapshot.record;
-            if record.spec.thread_id != thread
-                || record.owner != owner
+            if record.owner != owner
                 || record.spec.backend != backend
                 || record.spec.model != model
                 || inner.journal.last_at < cutoff
@@ -2000,7 +2083,7 @@ impl Jobs {
             } else if let Some(at) = inner.journal.workload_payment_at
                 && at >= cutoff
                 && self
-                    .run_machine(id)
+                    .run_machine(&record.spec.id)
                     .is_ok_and(|machine| machine == self.machine_id())
             {
                 if at >= latest {
@@ -2052,11 +2135,10 @@ impl Jobs {
     }
 
     fn thread_is_active(&self, owner: Option<&str>, thread: &str) -> bool {
-        self.runs.lock().unwrap().values().any(|run| {
+        self.thread_runs(thread).into_iter().any(|run| {
             let inner = run.inner.lock().unwrap();
             let snapshot = &inner.snapshot;
             !terminal(&snapshot.status)
-                && snapshot.record.spec.thread_id == thread
                 && owner.is_none_or(|owner| snapshot.record.owner == owner)
         })
     }
@@ -2435,15 +2517,7 @@ impl Jobs {
     pub fn context_operation(&self, owner: &str, thread: &str, args: Value) -> Result<Value> {
         let _transition = self.transitions.lock().unwrap();
         valid_id(thread)?;
-        let mut runs: Vec<_> = self
-            .runs
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|r| r.snapshot().record.spec.thread_id == thread)
-            .cloned()
-            .collect();
-        runs.sort_by_key(|r| r.snapshot().record.created_at);
+        let runs = self.thread_runs(thread);
         let last = runs.last().ok_or("thread has no accepted run")?;
         for run in &runs {
             if run.snapshot().record.owner != owner {
@@ -2837,7 +2911,7 @@ impl Jobs {
             transitions: Mutex::new(()),
             held_pending: Mutex::new(std::collections::HashSet::new()),
             directory,
-            runs: Mutex::new(HashMap::new()),
+            runs: Mutex::new(RunCatalog::new()),
             codex_path,
             codex_catalog: Mutex::new(()),
             antigravity_path,
@@ -3407,7 +3481,7 @@ impl Jobs {
         &self,
         record: Record,
         events: Vec<Event>,
-        runs: &mut HashMap<String, Arc<Run>>,
+        runs: &mut RunCatalog,
     ) -> Result<Snapshot> {
         let id = record.spec.id.clone();
         let staging = self
@@ -3469,36 +3543,27 @@ impl Jobs {
     }
 
     pub(crate) fn guest_chat_status(&self, resident: &crate::residents::Resident) -> &'static str {
-        let runs = self.runs.lock().unwrap();
-        let mut latest = None;
         let mut status = if resident.auto_activate {
             "ready"
         } else {
             "offline"
         };
-        for run in runs.values() {
+        for run in self.thread_runs(&resident.id) {
             let inner = run.inner.lock().unwrap();
             let snapshot = &inner.snapshot;
-            if snapshot.record.owner != resident.owner
-                || snapshot.record.spec.thread_id != resident.id
-            {
+            if snapshot.record.owner != resident.owner {
                 continue;
             }
             if !terminal(&snapshot.status) {
                 status = "working";
                 break;
             }
-            let order = (snapshot.record.created_at, snapshot.record.spec.id.clone());
-            if latest.as_ref().is_none_or(|previous| &order > previous) {
-                latest = Some(order);
-                status = if resident.auto_activate && snapshot.status != "failed" {
-                    "ready"
-                } else {
-                    "offline"
-                };
-            }
+            status = if resident.auto_activate && snapshot.status != "failed" {
+                "ready"
+            } else {
+                "offline"
+            };
         }
-        drop(runs);
         logging::record(
             Level::Debug,
             Target::Workload,
@@ -3513,22 +3578,17 @@ impl Jobs {
     /// Instantaneous metadata, not a lease against future messages/activations.
     pub fn thread_activity(&self, owner: &str, id: &str) -> Result<Value> {
         valid_id(id)?;
-        let (count, active) = {
-            let runs = self.runs.lock().unwrap();
-            let mut count = 0_u64;
-            let mut active = 0_u64;
-            for run in runs.values() {
-                let inner = run.inner.lock().unwrap();
-                let snapshot = &inner.snapshot;
-                if snapshot.record.owner == owner && snapshot.record.spec.thread_id == id {
-                    count += 1;
-                    if !terminal(&snapshot.status) {
-                        active += 1;
-                    }
+        let (mut count, mut active) = (0_u64, 0_u64);
+        for run in self.thread_runs(id) {
+            let inner = run.inner.lock().unwrap();
+            let snapshot = &inner.snapshot;
+            if snapshot.record.owner == owner {
+                count += 1;
+                if !terminal(&snapshot.status) {
+                    active += 1;
                 }
             }
-            (count, active)
-        };
+        }
         logging::record(
             Level::Debug,
             Target::Workload,
@@ -3663,26 +3723,12 @@ impl Jobs {
         {
             return Err("Conversation execution has moved to another machine".into());
         }
-        let runs = self.runs.lock().unwrap();
-        let mut newest: Option<((u64, String), Arc<Run>)> = None;
-        for run in runs.values() {
-            let inner = run.inner.lock().unwrap();
-            let record = &inner.snapshot.record;
-            if record.spec.thread_id != id {
-                continue;
-            }
-            if record.resident.is_some() || record.spec.resident_id.is_some() {
-                return Err("Identity-bearing conversations receive mailbox messages".into());
-            }
-            let order = (record.created_at, &record.spec.id);
-            if newest.as_ref().is_none_or(|(known, _)| {
-                (order.0, order.1.as_str()) > (known.0, known.1.as_str())
-            }) {
-                newest = Some(((order.0, order.1.clone()), Arc::clone(run)));
-            }
+        if self.is_resident_thread(id) {
+            return Err("Identity-bearing conversations receive mailbox messages".into());
         }
-        newest
-            .map(|(_, run)| run.snapshot())
+        self.thread_runs(id)
+            .pop()
+            .map(|run| run.snapshot())
             .ok_or_else(|| "Conversation is unavailable".into())
     }
 
@@ -3705,30 +3751,15 @@ impl Jobs {
     }
     pub fn thread_owner(&self, id: &str) -> Result<Option<String>> {
         valid_id(id)?;
-        let runs = self.runs.lock().unwrap();
         let mut owners = std::collections::BTreeSet::new();
-        for r in runs.values() {
+        for r in self.thread_runs(id) {
             let inner = r.inner.lock().unwrap();
-            if inner.snapshot.record.spec.thread_id == id {
-                owners.insert(inner.snapshot.record.owner.clone());
-            }
+            owners.insert(inner.snapshot.record.owner.clone());
         }
         if owners.len() > 1 {
             return Err("thread identity has conflicting historical namespaces".into());
         }
         Ok(owners.into_iter().next())
-    }
-    pub fn list(&self, owner: &str) -> Vec<Snapshot> {
-        let mut records: Vec<_> = self
-            .runs
-            .lock()
-            .unwrap()
-            .values()
-            .map(|run| run.snapshot())
-            .filter(|snapshot| snapshot.record.owner == owner)
-            .collect();
-        records.sort_by_key(|s| (s.record.created_at, s.record.spec.id.clone()));
-        records
     }
 
     pub fn definition_operation(&self, owner: &str, args: Value) -> Result<Value> {
@@ -3774,13 +3805,7 @@ impl Jobs {
                         self.mailboxes.register(owner, &existing.id)?;
                         return Ok(existing.value());
                     }
-                    if self
-                        .runs
-                        .lock()
-                        .unwrap()
-                        .values()
-                        .any(|r| r.snapshot().record.spec.thread_id == request.id)
-                    {
+                    if self.runs.lock().unwrap().has_thread(&request.id) {
                         return Err("thread id is already in use".into());
                     }
                     let source = self.definitions.get(
@@ -3847,12 +3872,7 @@ impl Jobs {
                         .ok_or("definition_revision required")?;
                     let definition = self.definitions.get(owner, &source.id, Some(revision))?;
                     let fields: Vec<String> = serde_json::from_value(args["fields"].clone())?;
-                    let has_history = self
-                        .runs
-                        .lock()
-                        .unwrap()
-                        .values()
-                        .any(|r| r.snapshot().record.spec.thread_id == resident_id);
+                    let has_history = self.runs.lock().unwrap().has_thread(resident_id);
                     let resident = self.residents.apply_definition(
                         owner,
                         resident_id,
@@ -3896,13 +3916,7 @@ impl Jobs {
     }
     pub fn create_resident(&self, owner: &str, spec: Create) -> Result<Resident> {
         let _transition = self.transitions.lock().unwrap();
-        if self
-            .runs
-            .lock()
-            .unwrap()
-            .values()
-            .any(|r| r.snapshot().record.spec.thread_id == spec.id)
-        {
+        if self.runs.lock().unwrap().has_thread(&spec.id) {
             // Retrying creation after the first conversation is still idempotent.
             if self.residents.get(owner, &spec.id).is_err() {
                 return Err("thread id is already in use".into());
@@ -4104,28 +4118,30 @@ impl Jobs {
             return Err("this prototype allows eight active runs per machine".into());
         }
         submission_phase(owner, &spec, "history_start", None);
-        struct PriorRun<'a> {
-            id: &'a str,
-            run: &'a Arc<Run>,
-            created_at: u64,
+        struct PriorRun {
+            id: String,
+            run: Arc<Run>,
             owned: bool,
             active: bool,
         }
-        let mut previous: Vec<_> = runs
-            .iter()
-            .filter_map(|(id, run)| {
+        let previous: Vec<_> = runs
+            .thread_runs(&spec.thread_id)
+            .into_iter()
+            .map(|run| {
                 let inner = run.inner.lock().unwrap();
                 let snapshot = &inner.snapshot;
-                (snapshot.record.spec.thread_id == spec.thread_id).then(|| PriorRun {
+                let id = snapshot.record.spec.id.clone();
+                let owned = snapshot.record.owner == owner;
+                let active = !terminal(&snapshot.status);
+                drop(inner);
+                PriorRun {
                     id,
                     run,
-                    created_at: snapshot.record.created_at,
-                    owned: snapshot.record.owner == owner,
-                    active: !terminal(&snapshot.status),
-                })
+                    owned,
+                    active,
+                }
             })
             .collect();
-        previous.sort_unstable_by_key(|prior| (prior.created_at, prior.id));
         submission_phase(owner, &spec, "history_selected", Some(previous.len()));
         let head_snapshot = previous.last().map(|prior| prior.run.snapshot());
         let head = head_snapshot.as_ref();
@@ -4198,7 +4214,7 @@ impl Jobs {
                         .into(),
                 );
             }
-            runs[&head.record.spec.id].reasoning_setting()?.0
+            runs.get(&head.record.spec.id).unwrap().reasoning_setting()?.0
         } else {
             if let Some(effort) = &spec.reasoning_effort {
                 crate::reasoning::validate(&spec.backend, effort)?;
@@ -4243,7 +4259,7 @@ impl Jobs {
         let history = History {
             native_import: previous.iter().find_map(|prior| {
                 let imported = prior.run.inner.lock().unwrap().snapshot.record.imported.clone()?;
-                (backend == Backend::Claude || self.run_machine(prior.id)
+                (backend == Backend::Claude || self.run_machine(&prior.id)
                     .is_ok_and(|machine| machine == self.machine_id()))
                     .then_some(imported)
             }),
@@ -4259,7 +4275,7 @@ impl Jobs {
             } else {
                 None
             },
-            runs: previous.iter().map(|prior| Arc::clone(prior.run)).collect(),
+            runs: previous.iter().map(|prior| Arc::clone(&prior.run)).collect(),
         };
         let resume = latest_session.map(|(thread, _)| thread);
         let runtime_policy = crate::runtime_policy::Policy::load(
@@ -4328,13 +4344,7 @@ impl Jobs {
             owner: owner.into(),
             // Preserve acceptance order even for submissions in the same millisecond
             // or after a wall-clock correction. Follow-ups must resume the latest run.
-            created_at: now().max(
-                runs.values()
-                    .map(|run| run.inner.lock().unwrap().snapshot.record.created_at)
-                    .max()
-                    .unwrap_or(0)
-                    .saturating_add(1),
-            ),
+            created_at: runs.next_timestamp(),
         };
         submission_phase(owner, &spec, "journal_start", None);
         state::publish_new(&path.join("record.json"), &serde_json::to_vec(&record)?)?;
@@ -4511,5 +4521,114 @@ impl Drop for Jobs {
         let mut wake = self.wake.0.lock().unwrap();
         wake.stopped = true;
         self.wake.1.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+
+    #[test]
+    fn thread_head_rejects_promoted_resident_before_first_activation_and_orders_tie_breaks() {
+        let root = std::env::temp_dir().join(format!(
+            "boxen-catalog-c4-{}",
+            state::random_hex().unwrap()
+        ));
+        let owner = format!("{:064x}", 1);
+        let thread_id = format!("{:064x}", 2);
+        let run_a = format!("{:064x}", 2);
+        let run_b = format!("{:064x}", 3);
+        let jobs = Jobs::open(root.join("runs"), "codex".into(), owner.clone()).unwrap();
+
+        let make_record = |id: &str, created_at: u64| Record {
+            spec: Spec {
+                id: id.into(),
+                thread_id: thread_id.clone(),
+                backend: "codex".into(),
+                cwd: root.to_string_lossy().into(),
+                model: "gpt-5".into(),
+                prompt: "hello".into(),
+                attachments: vec![],
+                resident_id: None,
+                context: None,
+                reasoning_effort: None,
+                required_capabilities: Default::default(),
+                completion_handoff: None,
+            },
+            owner: owner.clone(),
+            created_at,
+            reasoning_effort: None,
+            resident: None,
+            mailbox: None,
+            recovery: None,
+            scheduled: None,
+            observations: vec![],
+            imported: None,
+            transcript_import: None,
+            runtime_policy: Default::default(),
+            resolved_inference_model: None,
+            execution: None,
+            automatic_cwd: false,
+            after: None,
+            execution_change: None,
+            delegated_from: None,
+        };
+        let events = |at: u64| {
+            vec![
+                Event {
+                    seq: 1,
+                    at,
+                    kind: "backend_thread".into(),
+                    data: json!({"id": "native-thread-1"}),
+                },
+                Event {
+                    seq: 2,
+                    at: at + 1,
+                    kind: "status".into(),
+                    data: json!({"status": "completed", "detail": "done"}),
+                },
+            ]
+        };
+
+        // Publish two runs with identical created_at in reverse ID order; RunCatalog must tie-break by (created_at, id).
+        {
+            let mut catalog = jobs.runs.lock().unwrap();
+            jobs.publish_history(make_record(&run_b, 1_000), events(1_000), &mut catalog)
+                .unwrap();
+            jobs.publish_history(make_record(&run_a, 1_000), events(1_000), &mut catalog)
+                .unwrap();
+            assert!(catalog.next_timestamp() > 1_000);
+        }
+        let ordered: Vec<_> = jobs
+            .thread_runs(&thread_id)
+            .into_iter()
+            .map(|r| r.snapshot().record.spec.id)
+            .collect();
+        assert_eq!(ordered, vec![run_a.clone(), run_b.clone()]);
+        assert_eq!(jobs.thread_head(&thread_id).unwrap().record.spec.id, run_b);
+        assert!(!jobs.is_resident_thread(&thread_id));
+
+        // Promote the thread (creates a resident without adding a new run); thread_head must now reject it.
+        jobs.promote(
+            &owner,
+            crate::residents::Promote {
+                thread_id: thread_id.clone(),
+                name: "Promoted".into(),
+                identity: "Identity".into(),
+                memory: "Memory".into(),
+                quota_bytes: 65536,
+                auto_activate: false,
+            },
+        )
+        .unwrap();
+        assert!(jobs.is_resident_thread(&thread_id));
+        let err = match jobs.thread_head(&thread_id) {
+            Ok(_) => panic!("promoted resident thread must be rejected by thread_head"),
+            Err(error) => error.to_string(),
+        };
+        assert!(err.contains("mailbox"), "unexpected error: {err}");
+
+        drop(jobs);
+        let _ = fs::remove_dir_all(root);
     }
 }

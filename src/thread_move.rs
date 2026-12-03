@@ -247,7 +247,7 @@ impl Jobs {
         let send = |request| crate::protocol::request(&network, address, target, request);
         let candidate = {
             let _transition = self.transitions.lock().unwrap();
-            if self.residents.all().iter().any(|r| r.id == thread) {
+            if self.residents.contains(thread) {
                 return Err(
                     "identity-bearing conversations use resident execution authority".into(),
                 );
@@ -271,17 +271,11 @@ impl Jobs {
                 }
                 m.clone()
             } else {
-                let mut runs: Vec<_> = self
-                    .runs
-                    .lock()
-                    .unwrap()
-                    .values()
-                    .filter_map(|run| {
-                        let s = run.snapshot();
-                        (s.record.spec.thread_id == thread).then_some(s)
-                    })
+                let runs: Vec<_> = self
+                    .thread_runs(thread)
+                    .into_iter()
+                    .map(|run| run.snapshot())
                     .collect();
-                runs.sort_by_key(|s| (s.record.created_at, s.record.spec.id.clone()));
                 let last = runs.last().ok_or("conversation not found")?;
                 if last.record.spec.id != head
                     || runs.iter().any(|s| {
@@ -382,18 +376,14 @@ impl Jobs {
             let _transition = self.transitions.lock().unwrap();
             if self.placement(thread)?.as_ref() != Some(&candidate) {
                 let last = self
-                    .runs
-                    .lock()
-                    .unwrap()
-                    .values()
+                    .thread_runs(thread)
+                    .pop()
                     .map(|r| r.snapshot())
-                    .filter(|s| s.record.spec.thread_id == thread)
-                    .max_by_key(|s| (s.record.created_at, s.record.spec.id.clone()))
                     .ok_or("conversation not found")?;
                 let generation = self
                     .placement(thread)?
                     .map_or(1, |m| m.generation.saturating_add(1));
-                if self.residents.all().iter().any(|r| r.id == thread) {
+                if self.residents.contains(thread) {
                     return Err(
                         "identity-bearing conversations use resident execution authority".into(),
                     );
@@ -501,7 +491,7 @@ impl Jobs {
         let saved = stage.join("move.json");
         match action {
             "prepare" => {
-                if self.residents.all().iter().any(|r| r.id == m.thread) {
+                if self.residents.contains(&m.thread) {
                     return Err(
                         "destination already has a resident with this conversation ID".into(),
                     );
@@ -578,7 +568,7 @@ impl Jobs {
                 Ok(json!({"next":offset+bytes.len() as u64}))
             }
             "finish" => {
-                if self.residents.all().iter().any(|r| r.id == m.thread) {
+                if self.residents.contains(&m.thread) {
                     return Err(
                         "destination already has a resident with this conversation ID".into(),
                     );

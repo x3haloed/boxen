@@ -83,17 +83,11 @@ fn format_age(now_ms: u64, ts_ms: u64) -> String {
 /// Returns true if `thread_id` is registered as a resident OR if any retained run
 /// in that thread carries a resident attachment or resident_id.
 pub fn is_resident_thread(jobs: &Jobs, thread_id: &str) -> bool {
-    if jobs.residents.all().iter().any(|r| r.id == thread_id) {
-        return true;
-    }
-    jobs.operator_list().into_iter().any(|s| {
-        s.record.spec.thread_id == thread_id
-            && (s.record.resident.is_some() || s.record.spec.resident_id.is_some())
-    })
+    jobs.is_resident_thread(thread_id)
 }
 
 fn excluded_resident_threads(jobs: &Jobs, snapshots: &[Snapshot]) -> HashSet<String> {
-    let mut excluded: HashSet<String> = jobs.residents.all().into_iter().map(|r| r.id).collect();
+    let mut excluded = jobs.residents.ids();
     for s in snapshots {
         if s.record.resident.is_some() || s.record.spec.resident_id.is_some() {
             excluded.insert(s.record.spec.thread_id.clone());
@@ -1136,10 +1130,10 @@ fn read_action(jobs: &Jobs, args: &Value) -> Result<Value> {
         .map(|v| (v as usize).clamp(4096, READ_BUDGET_BYTES))
         .unwrap_or(READ_BUDGET_BYTES);
 
-    let mut runs: Vec<Snapshot> = jobs
-        .operator_list()
+    let runs: Vec<Snapshot> = jobs
+        .thread_runs(thread_id)
         .into_iter()
-        .filter(|s| s.record.spec.thread_id == thread_id)
+        .map(|r| r.snapshot())
         .collect();
     // The runs in this exact snapshot must be eligible. A promotion and activation
     // between separate lookups could otherwise admit a newly attached run.
@@ -1152,7 +1146,6 @@ fn read_action(jobs: &Jobs, args: &Value) -> Result<Value> {
     if runs.is_empty() {
         return Err("This non-resident thread was not found on the selected machine".into());
     }
-    runs.sort_by_key(|s| (s.record.created_at, s.record.spec.id.clone()));
     let started_at = runs.first().map_or(0, |s| s.record.created_at);
     let updated_at = runs.last().map_or(0, |s| s.record.created_at);
     let cwd = runs

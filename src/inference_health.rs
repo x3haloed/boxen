@@ -208,10 +208,11 @@ impl Jobs {
                 );
             }
             let latest = self
-                .list(owner)
+                .thread_runs(&prior.record.spec.thread_id)
                 .into_iter()
-                .filter(|r| r.record.spec.thread_id == prior.record.spec.thread_id)
-                .max_by_key(|r| (r.record.created_at, r.record.spec.id.clone()));
+                .map(|r| r.snapshot())
+                .filter(|r| r.record.owner == owner)
+                .last();
             if latest.is_none_or(|r| r.record.spec.id != failed) {
                 return Err("a later run already exists; the current conversation can continue without replaying this incident".into());
             }

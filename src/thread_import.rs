@@ -94,7 +94,7 @@ impl Jobs {
         }) {
             return Err("native thread is already registered on this daemon; its existing Boxen conversation retains ownership".into());
         }
-        if self.residents.all().iter().any(|r| r.id == spec.id) {
+        if self.residents.contains(&spec.id) {
             return Err("import ID already belongs to a resident".into());
         }
         Ok(None)
@@ -189,13 +189,7 @@ impl Jobs {
             return Ok(old);
         }
         let mut runs = self.runs.lock().unwrap();
-        let at = now().max(
-            runs.values()
-                .map(|r| r.snapshot().record.created_at)
-                .max()
-                .unwrap_or(0)
-                .saturating_add(1),
-        );
+        let at = runs.next_timestamp();
         let record = Record {
             delegated_from: None,
             reasoning_effort: None,

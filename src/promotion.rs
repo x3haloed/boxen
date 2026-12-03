@@ -37,13 +37,10 @@ impl Jobs {
             {
                 return Err("existing anonymous-thread observation subscriptions require an explicit pause or replacement with resident subscriptions before promotion".into());
             }
-            let mut history = self
-                .runs
-                .lock()
-                .unwrap()
-                .values()
+            let history = self
+                .thread_runs(&request.thread_id)
+                .into_iter()
                 .map(|r| r.snapshot())
-                .filter(|s| s.record.spec.thread_id == request.thread_id)
                 .collect::<Vec<_>>();
             if history.is_empty() {
                 return Err("promotion addresses an existing Boxen thread".into());
@@ -56,7 +53,6 @@ impl Jobs {
                     "promotion becomes available after the thread's active run ends".into(),
                 );
             }
-            history.sort_by_key(|s| s.record.created_at);
             let last = history.last().unwrap();
             if last.record.spec.backend != "codex" {
                 return Err("this promotion slice supports native Codex threads".into());

@@ -99,19 +99,10 @@ impl Jobs {
                     "text import requires an OpenRouter resident at the expected revision".into(),
                 );
             }
-            if runs
-                .values()
-                .any(|r| r.snapshot().record.spec.thread_id == resident.id)
-            {
+            if runs.has_thread(&resident.id) {
                 return Err("text import seeds an empty canonical conversation; existing history is not overwritten or appended".into());
             }
-            let at = now().max(
-                runs.values()
-                    .map(|r| r.snapshot().record.created_at)
-                    .max()
-                    .unwrap_or(0)
-                    .saturating_add(1),
-            );
+            let at = runs.next_timestamp();
             let provenance = Provenance {
                 request_sha256: digest,
                 source: request.source.clone(),

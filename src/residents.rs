@@ -321,6 +321,9 @@ impl Residents {
             .get(id)
             .map(|s| s.resident.owner.clone())
     }
+    pub fn ids(&self) -> std::collections::HashSet<String> {
+        self.entries.lock().unwrap().keys().cloned().collect()
+    }
     pub fn all(&self) -> Vec<Resident> {
         self.entries
             .lock()

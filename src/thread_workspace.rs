@@ -50,16 +50,15 @@ impl Jobs {
 
     fn workspace_page(&self, thread: &str, request: &Value) -> Result<Value> {
         let selection = json!({"thread_id":thread,"machine":self.machine_id()});
-        let mut snapshots = self.operator_list();
-        snapshots.retain(|s| s.record.spec.thread_id == thread);
-        if self.residents.contains(thread)
-            || snapshots
-                .iter()
-                .any(|s| s.record.spec.resident_id.is_some() || s.record.resident.is_some())
-        {
+        if self.is_resident_thread(thread) {
             return Ok(json!({"status":"out_of_scope","selection":selection,
                 "detail":"Resident conversations are outside workspace listing scope."}));
         }
+        let mut snapshots: Vec<_> = self
+            .thread_runs(thread)
+            .into_iter()
+            .map(|r| r.snapshot())
+            .collect();
         if snapshots.is_empty() && self.placement(thread)?.is_none() {
             return Ok(json!({"status":"unknown_thread","selection":selection,
                 "detail":"The selected machine has no record of this conversation."}));
