@@ -4,12 +4,11 @@ use crate::attachments::Attachment;
 use std::io::Read;
 use std::path::{Component, Path};
 
-pub(crate) fn tool() -> Value {
-    json!({
-        "type":"function",
-        "name":"boxen_thread_files",
-        "description":"This tool lists recorded workspaces and retrieves evidence files. machine accepts a discovered name/id; thread_id selects an anonymous work conversation. A run_id alone selects its conversation and follows its retained destination when known. With no selection, list reads this conversation. pull takes run_id and a relative path, retains and verifies the bytes on this executing machine, and returns a locally readable path. The original is read at pull time. An unavailable host, directory or file returns an error. attachment opens a retained original request attachment by run_id and digest on this machine.",
-        "inputSchema":{"type":"object","properties":{
+pub(crate) fn tool() -> crate::agent_tools::ToolSpec {
+    crate::agent_tools::ToolSpec::new(
+        "boxen_thread_files",
+        "This tool lists recorded workspaces and retrieves evidence files. machine accepts a discovered name/id; thread_id selects an anonymous work conversation. A run_id alone selects its conversation and follows its retained destination when known. With no selection, list reads this conversation. pull takes run_id and a relative path, retains and verifies the bytes on this executing machine, and returns a locally readable path. The original is read at pull time. An unavailable host, directory or file returns an error. attachment opens a retained original request attachment by run_id and digest on this machine.",
+        json!({"type":"object","properties":{
             "action":{"type":"string","enum":["list","pull","attachment"]},
             "machine":{"type":"string"},
             "thread_id":{"type":"string"},
@@ -18,8 +17,8 @@ pub(crate) fn tool() -> Value {
             "digest":{"type":"string"},
             "offset":{"type":"integer","minimum":0},
             "through_run_id":{"type":"string"}
-        },"required":["action"],"additionalProperties":false}
-    })
+        },"required":["action"],"additionalProperties":false}),
+    )
 }
 
 impl Jobs {

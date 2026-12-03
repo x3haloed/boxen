@@ -2,7 +2,7 @@
 use crate::logging::Level;
 use crate::{
     Result,
-    agent_tools::{resident_tool, resident_tools},
+    agent_tools::{self, ToolSpec},
     jobs::{Control, History, Jobs, Run, RunOutcome, Spec},
     residents::Resident,
     runtime::OutstandingWork,
@@ -583,55 +583,18 @@ impl Rpc {
         }
         if method == "item/tool/call"
             && message.get("id").is_some()
-            && matches!(
-                message["params"]["tool"].as_str(),
-                Some(
-                    "boxen_continuity"
-                        | "boxen_schedule"
-                        | "boxen_messages"
-                        | "boxen_mailbox"
-                        | "boxen_send_message"
-                        | "boxen_thread_request"
-                        | "boxen_thread_result"
-                        | "boxen_observations"
-                        | "boxen_adapter"
-                        | "boxen_thread_files"
-                )
-            )
-            && (self.resident.is_some()
-                || matches!(
-                    message["params"]["tool"].as_str(),
-                    Some("boxen_observations" | "boxen_adapter" | "boxen_thread_files")
-                ))
+            && let Some(tool) = message["params"]["tool"].as_str()
+            && agent_tools::is_codex_dynamic_tool(tool, self.resident.is_some())
         {
             let result = if message["params"]["threadId"].as_str() != self.thread.as_deref() {
                 Err("continuity request came from a different backend thread".into())
-            } else if message["params"]["tool"] == "boxen_thread_files" {
-                crate::work_tools::call(
-                    &self.jobs,
-                    &self.run,
-                    message["params"]["callId"].as_str().unwrap_or("missing"),
-                    "boxen_thread_files",
-                    message["params"]["arguments"].clone(),
-                )
-            } else if matches!(
-                message["params"]["tool"].as_str(),
-                Some("boxen_observations" | "boxen_adapter")
-            ) {
-                crate::agent_tools::observation_tool(
-                    &self.jobs,
-                    &self.run,
-                    message["params"]["callId"].as_str().unwrap_or("missing"),
-                    message["params"]["tool"].as_str().unwrap_or(""),
-                    message["params"]["arguments"].clone(),
-                )
             } else {
-                resident_tool(
+                agent_tools::dispatch(
                     &self.jobs,
-                    self.resident.as_ref().expect("checked"),
-                    &self.run.snapshot().record.spec.id,
+                    &self.run,
+                    self.resident.as_ref(),
                     message["params"]["callId"].as_str().unwrap_or("missing"),
-                    message["params"]["tool"].as_str().unwrap_or(""),
+                    tool,
                     message["params"]["arguments"].clone(),
                 )
             };
@@ -745,7 +708,7 @@ pub fn execute(
             resident.as_ref().unwrap().clone(),
         )?)
     } else {
-        Some(crate::resident_bridge::Bridge::start_work(
+        Some(crate::resident_bridge::Bridge::start_codex_work(
             jobs.clone(),
             run.clone(),
         )?)
@@ -927,15 +890,10 @@ pub fn execute(
     if !instructions.is_empty() {
         params["developerInstructions"] = json!(instructions);
     }
-    let mut dynamic = if resident.is_some() {
-        resident_tools()
-    } else {
-        Vec::new()
-    };
-    dynamic.extend(crate::agent_tools::observation_tools());
-    if resident.is_none() {
-        dynamic.push(crate::jobs::thread_workspace::tool());
-    }
+    let dynamic: Vec<Value> = agent_tools::codex_dynamic_tools(resident.is_some())
+        .iter()
+        .map(ToolSpec::to_codex_dynamic)
+        .collect();
     let result = if let Some(id) = resume {
         params["threadId"] = json!(id);
         // Resuming needs session metadata, not an inline copy of every old turn.

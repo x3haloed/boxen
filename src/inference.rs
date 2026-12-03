@@ -1218,22 +1218,20 @@ pub fn execute(
     let input = json!({"role":"user","content":format!("{}{}{}",spec.prompt,observation_context,jobs.attachments.context(&spec.attachments))});
     run.append("inference_message", input.clone())?;
 
-    let mut tools = vec![
-        json!({"type":"function","function":{"name":"boxen_shell","description":"This tool executes a shell command with Full access in the workload's working directory. It returns combined text output and an exit code. Output is limited to 256 KiB, and timeout_ms is 1–120000 (default 30000). Cancellation, timeout, or failure can leave file or external effects uncertain. The command is not automatically retried.","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer","minimum":1,"maximum":120000}},"required":["command"],"additionalProperties":false}}}),
+    let mut tool_specs = vec![
+        agent_tools::ToolSpec::new(
+            "boxen_shell",
+            "This tool executes a shell command with Full access in the workload's working directory. It returns combined text output and an exit code. Output is limited to 256 KiB, and timeout_ms is 1–120000 (default 30000). Cancellation, timeout, or failure can leave file or external effects uncertain. The command is not automatically retried.",
+            json!({"type":"object","properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer","minimum":1,"maximum":120000}},"required":["command"],"additionalProperties":false}),
+        ),
+        media::tool(),
+        context::tool(),
     ];
-    tools.push(media::tool());
-    tools.push(context::tool());
-    for tool in crate::work_tools::tools_for(&jobs, resident.is_some()) {
-        tools.push(json!({"type":"function","function":{"name":tool["name"],"description":tool["description"],"parameters":tool["inputSchema"]}}));
-    }
-    for tool in agent_tools::observation_tools() {
-        tools.push(json!({"type":"function","function":{"name":tool["name"],"description":tool["description"],"parameters":tool["inputSchema"]}}));
-    }
-    if resident.is_some() {
-        for tool in agent_tools::resident_tools() {
-            tools.push(json!({"type":"function","function":{"name":tool["name"],"description":tool["description"],"parameters":tool["inputSchema"]}}));
-        }
-    }
+    tool_specs.extend(agent_tools::daemon_tools(&jobs, resident.is_some()));
+    let tools: Vec<Value> = tool_specs
+        .iter()
+        .map(agent_tools::ToolSpec::to_openai)
+        .collect();
     let local = if spec.backend == "openrouter" {
         None
     } else {
@@ -1667,14 +1665,8 @@ pub fn execute(
                             (view.settings.budget_bytes / 16).clamp(2048, 4096),
                         )
                         .map(Some)
-                } else if crate::work_tools::is_tool(name) {
-                    crate::work_tools::call(&jobs, &run, &id, name, args).map(Some)
-                } else if matches!(name, "boxen_observations" | "boxen_adapter") {
-                    agent_tools::observation_tool(&jobs, &run, &id, name, args).map(Some)
-                } else if let Some(r) = &resident {
-                    agent_tools::resident_tool(&jobs, r, &spec.id, &id, name, args).map(Some)
                 } else {
-                    Err("tool is unavailable in this anonymous workload".into())
+                    agent_tools::dispatch(&jobs, &run, resident.as_ref(), &id, name, args).map(Some)
                 }
             })();
             let (result, success) = match result {

@@ -768,8 +768,12 @@ fn read_continuity_file(path: &std::path::Path, expected: &str, quota: usize) ->
     }
     Ok(String::from_utf8(bytes)?)
 }
-pub fn tool_spec() -> Value {
-    json!({"type":"function","name":"boxen_continuity","description":"This tool reads and updates the attached resident’s durable Boxen identity and memory. The read action returns current contents, revision, usage, and quota. The write action replaces supplied identity or memory fields when expected_revision matches and the result fits the quota; omitted fields remain unchanged. memory_file supplies exact UTF-8 memory bytes from a host-local file (relative paths resolve against the resident workspace) with required memory_sha256; it is exclusive with memory and returns a small revision/hash receipt. File sources still pass the same revision and quota checks. Revision conflicts and quota failures leave stored continuity unchanged. The tool cannot address another resident or change quota or placement.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["read","write"]},"expected_revision":{"type":"integer","minimum":1},"identity":{"type":"string"},"memory":{"type":"string"},"memory_file":{"type":"string"},"memory_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"}},"required":["action"],"additionalProperties":false}})
+pub fn tool_spec() -> crate::agent_tools::ToolSpec {
+    crate::agent_tools::ToolSpec::new(
+        "boxen_continuity",
+        "This tool reads and updates the attached resident’s durable Boxen identity and memory. The read action returns current contents, revision, usage, and quota. The write action replaces supplied identity or memory fields when expected_revision matches and the result fits the quota; omitted fields remain unchanged. memory_file supplies exact UTF-8 memory bytes from a host-local file (relative paths resolve against the resident workspace) with required memory_sha256; it is exclusive with memory and returns a small revision/hash receipt. File sources still pass the same revision and quota checks. Revision conflicts and quota failures leave stored continuity unchanged. The tool cannot address another resident or change quota or placement.",
+        json!({"type":"object","properties":{"action":{"type":"string","enum":["read","write"]},"expected_revision":{"type":"integer","minimum":1},"identity":{"type":"string"},"memory":{"type":"string"},"memory_file":{"type":"string"},"memory_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"}},"required":["action"],"additionalProperties":false}),
+    )
 }
 
 #[cfg(test)]

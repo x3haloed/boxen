@@ -20,6 +20,45 @@ use std::{
 };
 
 pub const TOKEN_ENV: &str = "BOXEN_RESIDENT_BRIDGE_TOKEN";
+
+enum BridgeScope {
+    Resident(Resident),
+    Anonymous,
+    CodexWork { is_resident: bool },
+}
+
+impl BridgeScope {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Resident(_) => "resident",
+            Self::Anonymous | Self::CodexWork { .. } => "work",
+        }
+    }
+    fn resident(&self) -> Option<&Resident> {
+        match self {
+            Self::Resident(resident) => Some(resident),
+            Self::Anonymous | Self::CodexWork { .. } => None,
+        }
+    }
+    fn tools(&self, jobs: &Jobs) -> Vec<Value> {
+        let specs = match self {
+            Self::Resident(_) => agent_tools::daemon_tools(jobs, true),
+            Self::Anonymous => agent_tools::daemon_tools(jobs, false),
+            Self::CodexWork { is_resident } => crate::work_tools::tools_for(jobs, *is_resident),
+        };
+        specs.iter().map(agent_tools::ToolSpec::to_mcp).collect()
+    }
+    fn allows(&self, tool: &str) -> bool {
+        match self {
+            Self::CodexWork { .. } => crate::work_tools::is_tool(tool),
+            Self::Anonymous => {
+                crate::work_tools::is_tool(tool) || agent_tools::is_observation_tool(tool)
+            }
+            Self::Resident(_) => true,
+        }
+    }
+}
+
 pub struct Bridge {
     pub token: String,
     address: SocketAddr,
@@ -35,12 +74,16 @@ impl Bridge {
         {
             return Err("resident bridge scope does not match the accepted activation".into());
         }
-        Self::start_scoped(jobs, run, Some(resident))
+        Self::start_scoped(jobs, run, BridgeScope::Resident(resident))
     }
     pub fn start_work(jobs: Arc<Jobs>, run: Arc<Run>) -> Result<Self> {
-        Self::start_scoped(jobs, run, None)
+        Self::start_scoped(jobs, run, BridgeScope::Anonymous)
     }
-    fn start_scoped(jobs: Arc<Jobs>, run: Arc<Run>, resident: Option<Resident>) -> Result<Self> {
+    pub fn start_codex_work(jobs: Arc<Jobs>, run: Arc<Run>) -> Result<Self> {
+        let is_resident = run.snapshot().record.resident.is_some();
+        Self::start_scoped(jobs, run, BridgeScope::CodexWork { is_resident })
+    }
+    fn start_scoped(jobs: Arc<Jobs>, run: Arc<Run>, scope: BridgeScope) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let address = listener.local_addr()?;
         let token = state::random_hex()?;
@@ -49,10 +92,11 @@ impl Bridge {
         let secret = token.clone();
         let bound_run = Arc::new(Mutex::new(Some(run.clone())));
         let current = bound_run.clone();
+        let label = scope.label();
         run.diagnostic(
             Level::Info,
             "resident_bridge.started",
-            || json!({"address":address.to_string(),"scope":if resident.is_some(){"resident"}else{"work"}}),
+            || json!({"address":address.to_string(),"scope":label}),
             || Value::Null,
         );
         let thread = std::thread::spawn(move || {
@@ -60,14 +104,7 @@ impl Bridge {
                 if stopping.load(Ordering::Acquire) {
                     break;
                 }
-                let result = serve(
-                    &mut stream,
-                    &secret,
-                    &jobs,
-                    &run,
-                    &current,
-                    resident.as_ref(),
-                );
+                let result = serve(&mut stream, &secret, &jobs, &run, &current, &scope);
                 if let Err(error) = result {
                     run.diagnostic(
                         Level::Warn,
@@ -168,7 +205,7 @@ fn serve(
     jobs: &Arc<Jobs>,
     run: &Arc<Run>,
     bound_run: &Mutex<Option<Arc<Run>>>,
-    resident: Option<&Resident>,
+    scope: &BridgeScope,
 ) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(2);
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
@@ -266,22 +303,12 @@ fn serve(
             json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"boxen-resident","version":env!("CARGO_PKG_VERSION")}}),
         ),
         "ping" => Ok(json!({})),
-        "tools/list" => {
-            let mut tools = crate::work_tools::tools_for(jobs, resident.is_some());
-            if resident.is_some() {
-                tools.extend(agent_tools::resident_tools());
-                tools.extend(agent_tools::observation_tools());
-            }
-            for tool in &mut tools {
-                tool.as_object_mut().unwrap().remove("type");
-            }
-            Ok(json!({"tools":tools}))
-        }
+        "tools/list" => Ok(json!({"tools": scope.tools(jobs)})),
         "tools/call" => {
             let bound = bound_run.lock().unwrap().clone();
             match bound {
-                Some(bound) => call(jobs, &bound, resident, id, &request["params"]),
-                None => Err("No Antigravity prompt currently owns new Boxen tool calls".into()),
+                Some(bound) => call(jobs, &bound, scope, id, &request["params"]),
+                None => Err("No active prompt currently owns new Boxen tool calls".into()),
             }
         }
         _ => Err("bridge method is unavailable".into()),
@@ -307,7 +334,7 @@ fn remaining(deadline: Instant) -> Result<Duration> {
 fn call(
     jobs: &Arc<Jobs>,
     run: &Arc<Run>,
-    resident: Option<&Resident>,
+    scope: &BridgeScope,
     id: &Value,
     params: &Value,
 ) -> Result<Value> {
@@ -346,21 +373,10 @@ fn call(
         json!({"call_id":call_id,"params":params}),
     )?;
     let args = params["arguments"].clone();
-    let result = if crate::work_tools::is_tool(tool) {
-        crate::work_tools::call(jobs, run, &call_id, tool, args)
-    } else if resident.is_none() {
-        Err("This run-scoped bridge exposes the machine and work tools".into())
-    } else if matches!(tool, "boxen_observations" | "boxen_adapter") {
-        agent_tools::observation_tool(jobs, run, &call_id, tool, args)
+    let result = if !scope.allows(tool) {
+        Err("This run-scoped bridge does not expose that tool".into())
     } else {
-        agent_tools::resident_tool(
-            jobs,
-            resident.expect("resident scope checked"),
-            &snapshot.record.spec.id,
-            &call_id,
-            tool,
-            args,
-        )
+        agent_tools::dispatch(jobs, run, scope.resident(), &call_id, tool, args)
     };
     let success = result.is_ok();
     let output = match result {
@@ -379,4 +395,60 @@ fn call(
         || output,
     );
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anonymous_bridge_allows_observations_and_codex_work_excludes_resident_threads() {
+        let dir = std::env::temp_dir().join(format!(
+            "boxen-bridge-scope-{}",
+            state::random_hex().unwrap()
+        ));
+        let jobs = Jobs::open(dir.clone(), "codex".into(), "0".repeat(64)).unwrap();
+
+        let anon = BridgeScope::Anonymous;
+        let anon_names: Vec<_> = anon
+            .tools(&jobs)
+            .into_iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert!(anon_names.iter().any(|n| n == "boxen_observations"));
+        assert!(anon_names.iter().any(|n| n == "boxen_adapter"));
+        assert!(anon_names.iter().any(|n| n == "boxen_work"));
+        assert_eq!(
+            anon_names.iter().any(|n| n == "boxen_threads"),
+            crate::thread_history::agent_continuity_enabled()
+        );
+        assert!(!anon_names.iter().any(|n| n == "boxen_continuity"));
+        assert!(anon.allows("boxen_observations"));
+        assert!(anon.allows("boxen_adapter"));
+        assert!(!anon.allows("boxen_continuity"));
+
+        let codex_resident_work = BridgeScope::CodexWork { is_resident: true };
+        let crw_names: Vec<_> = codex_resident_work
+            .tools(&jobs)
+            .into_iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert!(crw_names.iter().any(|n| n == "boxen_work"));
+        assert!(!crw_names.iter().any(|n| n == "boxen_threads"));
+        assert!(!crw_names.iter().any(|n| n == "boxen_observations"));
+        assert!(!codex_resident_work.allows("boxen_observations"));
+
+        let codex_anon_work = BridgeScope::CodexWork { is_resident: false };
+        let caw_names: Vec<_> = codex_anon_work
+            .tools(&jobs)
+            .into_iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            caw_names.iter().any(|n| n == "boxen_threads"),
+            crate::thread_history::agent_continuity_enabled()
+        );
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

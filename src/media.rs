@@ -9,8 +9,12 @@ const MAX_FILE: usize = 2 * 1024 * 1024;
 const MAX_RUN: u64 = 16 * 1024 * 1024;
 pub const REQUEST_LIMIT: usize = 24 * 1024 * 1024;
 
-pub fn tool() -> Value {
-    json!({"type":"function","function":{"name":"boxen_read","description":"This tool reads a file on the executing host, relative to the working directory or by absolute path. UTF-8 text returns up to 65536 bytes, with byte offset and limit. PNG/JPEG/GIF/WebP images, WAV/MP3/FLAC/Ogg audio, MP4/MOV/WebM video and PDFs return immutable original-file snapshots as native model input, with explicit tool provenance. After a successful read, the image, audible content, video, or PDF pages appear directly in the next model input for perception; a separate analysis, OCR, or transcription tool is not needed on a compatible model. Model/provider support is required; PDFs use native processing without OCR fallback. Binary files are sent whole, at most 2 MiB each and 16 MiB per run; offsets/limits on media are rejected. There is no automatic transcription, conversion, frame extraction, or summarization. The file must be regular; unknown binary formats are rejected. Media bytes are retained independently of the source path.","parameters":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":65536}},"required":["path"],"additionalProperties":false}}})
+pub fn tool() -> crate::agent_tools::ToolSpec {
+    crate::agent_tools::ToolSpec::new(
+        "boxen_read",
+        "This tool reads a file on the executing host, relative to the working directory or by absolute path. UTF-8 text returns up to 65536 bytes, with byte offset and limit. PNG/JPEG/GIF/WebP images, WAV/MP3/FLAC/Ogg audio, MP4/MOV/WebM video and PDFs return immutable original-file snapshots as native model input, with explicit tool provenance. After a successful read, the image, audible content, video, or PDF pages appear directly in the next model input for perception; a separate analysis, OCR, or transcription tool is not needed on a compatible model. Model/provider support is required; PDFs use native processing without OCR fallback. Binary files are sent whole, at most 2 MiB each and 16 MiB per run; offsets/limits on media are rejected. There is no automatic transcription, conversion, frame extraction, or summarization. The file must be regular; unknown binary formats are rejected. Media bytes are retained independently of the source path.",
+        json!({"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":65536}},"required":["path"],"additionalProperties":false}),
+    )
 }
 fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))

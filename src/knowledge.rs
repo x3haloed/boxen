@@ -44,7 +44,7 @@ fn peers(jobs: &Jobs) -> Vec<crate::state::Peer> {
         .unwrap_or_default()
 }
 
-pub fn tool(jobs: &Jobs) -> Option<Value> {
+pub fn tool(jobs: &Jobs) -> Option<crate::agent_tools::ToolSpec> {
     if !jobs.knowledge_config().is_file() && !peers(jobs).iter().any(|peer| peer.knowledge) {
         return None;
     }
@@ -67,10 +67,9 @@ pub fn tool(jobs: &Jobs) -> Option<Value> {
             },"required":["relation","kb","claim_id"],"additionalProperties":false}}
         },"required":["claim_id","layer","status","scope","title","body"],"additionalProperties":false
     });
-    Some(json!({
-        "type":"function",
-        "name":TOOL,
-        "description":concat!(
+    Some(crate::agent_tools::ToolSpec::new(
+        TOOL,
+        concat!(
             "This tool accesses knowledge bases on Boxen machines. hosts lists the local and paired KB hosts. ",
             "machine accepts an exact host identity or an advertised name. Omission uses the local addon or the only advertised host. ",
             "list returns granted KBs and charters. search accepts one kb or kbs on that host and an optional exact scope. ",
@@ -80,14 +79,14 @@ pub fn tool(jobs: &Jobs) -> Option<Value> {
             "For an assigned curator, queue returns pending deltas and current KB revision. dependents pages reverse links, including cross-KB links the curator can see. ",
             "frontier takes confirmed affected seeds and up to four queries in downstream vocabulary. It combines bounded reverse-dependency traversal with separate search for guides that lack a link. It is useful when a change breaks a premise other workflows may rely on. ",
             "Distinct sibling scopes can preserve both valid facts by flagging the affected existing claim contested and stating each scope. A threshold correction that leaves the governing outcome and guidance unchanged can be recorded as no_change. A falsified universal claim is revised or invalidated. ",
-            "Each draft can state its impact explicitly. update revises guidance, including when current guidance needs revalidation. reopen applies to a formerly rejected claim with a tripped guard and changes it to under_review. flag_conflict yields contested. invalidate yields invalidated. " ,
+            "Each draft can state its impact explicitly. update revises guidance, including when current guidance needs revalidation. reopen applies to a formerly rejected claim with a tripped guard and changes it to under_review. flag_conflict yields contested. invalidate yields invalidated. ",
             "decide assesses one delta by its submitter and proposal_id with the inspected expected_revision, stable decision_id, outcome, reason and revised claims where applicable. ",
             "An accepted outcome includes claim edits. A no_change outcome retains the evidence without rewriting existing claims. A declined outcome retains the decision. ",
             "Review-required assignments stage decisions for an operator. Delegated assignments publish directly. Exact retries recover decision receipts. ",
             "Claim drafts carry claim_id, layer, status, scope, title, body, optional source, guards and links. Guards carry kind, condition and state. Links carry relation, kb, claim_id and optional revision. ",
             "An existing rejected claim reopens under_review. A claim's original scope and competing evidence remain available in prior revisions."
         ),
-        "inputSchema":{
+        json!({
             "type":"object",
             "properties":{
                 "action":{"type":"string","enum":["hosts","list","search","read","propose","proposal","queue","dependents","frontier","decide"]},
@@ -109,8 +108,8 @@ pub fn tool(jobs: &Jobs) -> Option<Value> {
                 "claims":{"type":"array","maxItems":16,"items":claim}
             },
             "required":["action"],"additionalProperties":false
-        }
-    }))
+        }),
+    ))
 }
 
 pub fn call(jobs: &Jobs, run: &Run, call_id: &str, args: Value) -> Result<Value> {
