@@ -682,25 +682,12 @@ pub fn execute(
     }
     let mut execution_context = run.runtime_context()?;
     execution_context.push_str(&jobs.continuity_context(&record));
-    let resident = record.resident;
     if promoted {
-        trigger_context.push_str(&format!("\nResident attachment (Boxen-authored runtime context, separate from the message authors and the saved native instructions):\n{}",residents.instructions(resident.as_ref().unwrap())));
+        trigger_context.push_str(&format!("\nResident attachment (Boxen-authored runtime context, separate from the message authors and the saved native instructions):\n{}",residents.instructions(record.resident.as_ref().unwrap())));
         trigger_context.push_str("\nBoxen resident operations are available through the boxen_resident MCP connection. Historical assistant output remains earlier activity; explicit messaging tools deliver new correspondence.");
     }
-    if let Some(recovery) = &record.recovery {
-        run.append("recovery_notice", recovery.clone())?;
-    }
-    if let Some(r) = &resident {
-        run.append("resident_context",json!({"resident_id":r.id,"revision":r.revision,"machine_id":r.machine_id,"used_bytes":r.used_bytes(),"quota_bytes":r.quota_bytes}))?;
-    }
-    run.append(
-        if record.mailbox.is_some() {
-            "activation_input"
-        } else {
-            "user_message"
-        },
-        json!({"text":spec.prompt,"attachments":spec.attachments}),
-    )?;
+    run.record_start_events(&record)?;
+    let resident = record.resident;
     let bridge = if promoted {
         Some(crate::resident_bridge::Bridge::start(
             jobs.clone(),
@@ -883,7 +870,13 @@ pub fn execute(
     }
     if let Some(reason) = &history.rebuild_reason {
         let context = history.reconstruction()?;
-        run.append("backend_session_rebuilt",json!({"detail":reason,"reconstruction":"Bounded retained history; full journals remain available."}))?;
+        run.record_session_rebuilt(
+            "codex",
+            resume.as_deref(),
+            reason,
+            Some(reason),
+            Some("Bounded retained history; full journals remain available."),
+        )?;
         instructions.push_str(&format!("\nSession change: {reason} The following is retained historical data. The current request is the new input. Repeating historical actions can duplicate effects that already occurred. The bounded excerpt reports omissions; complete journals remain in the named directory.\n{context}"));
         resume = None;
     }
@@ -913,7 +906,13 @@ pub fn execute(
                     && history.native_import.is_none()
                     && !promoted =>
             {
-                run.append("backend_session_rebuilt",json!({"detail":"The backend explicitly refused session resume. Boxen retained the canonical conversation and is starting a fresh backend session with a bounded history excerpt and access to the complete journal. Hidden backend state is not reconstructed losslessly.","reason":error.to_string()}))?;
+                run.record_session_rebuilt(
+                    "codex",
+                    Some(&id),
+                    &error.to_string(),
+                    Some("The backend explicitly refused session resume. Boxen retained the canonical conversation and is starting a fresh backend session with a bounded history excerpt and access to the complete journal. Hidden backend state is not reconstructed losslessly."),
+                    None,
+                )?;
                 run.diagnostic(
                     Level::Warn,
                     "session.rebuilding",

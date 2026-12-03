@@ -636,37 +636,15 @@ pub fn execute(
         || json!({"connected":true}),
     );
 
-    let mut context = record.trigger_context()
-        + &record.observation_context()
-        + &run.runtime_context()?
-        + &jobs.continuity_context(&record)
-        + &jobs.attachments.context(&spec.attachments);
-    if let Some(recovery) = &record.recovery {
-        run.append("recovery_notice", recovery.clone())?;
-        context.push_str(&format!("\nRecovery incident: {recovery}"));
-    }
-    if let Some(reason) = rebuild {
-        run.append(
-            "backend_session_rebuilt",
-            json!({"backend":"claude","previous_backend_thread":resume,"reason":reason}),
-        )?;
-        context.push_str(&format!("\n{reason} Boxen supplies retained conversation evidence. Hidden state and omitted payloads remain unavailable. Historical effects are retained as evidence and are not replayed.\n{}", history.reconstruction()?));
-    }
+    let reconstruction = if let Some(reason) = rebuild {
+        run.record_session_rebuilt("claude", resume.as_deref(), &reason, None, None)?;
+        history.managed_reconstruction(&reason)?
+    } else {
+        String::new()
+    };
     let private = record.resident.is_some();
-    if let Some(resident) = &record.resident {
-        context.push_str(&jobs.residents.instructions(resident));
-        context.push_str("\nBoxen resident operations are available through the boxen MCP connection. Assistant narration remains private. Explicit messaging tool calls deliver correspondence.");
-        run.append("resident_context", json!({"resident_id":resident.id,"revision":resident.revision,
-            "machine_id":resident.machine_id,"used_bytes":resident.used_bytes(),"quota_bytes":resident.quota_bytes}))?;
-    }
-    run.append(
-        if private {
-            "activation_input"
-        } else {
-            "user_message"
-        },
-        json!({"text":spec.prompt,"attachments":spec.attachments}),
-    )?;
+    let context = jobs.managed_context(&run, &record, &reconstruction)?;
+    run.record_start_events(&record)?;
     if run.cancellation_requested() {
         return Ok(RunOutcome::Cancelled(
             "Cancelled before the Claude Code prompt".into(),

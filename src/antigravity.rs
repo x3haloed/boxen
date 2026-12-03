@@ -953,14 +953,12 @@ pub fn execute(
         )));
     }
     let (session, options, rebuild) = prepared?;
-    let mut reconstruction = String::new();
-    if let Some(reason) = rebuild {
-        run.append(
-            "backend_session_rebuilt",
-            json!({"backend":"antigravity","previous_backend_thread":resume,"reason":reason}),
-        )?;
-        reconstruction.push_str(&format!("\n{reason} Boxen supplies retained conversation evidence. Hidden state and omitted payloads remain unavailable. Historical effects are retained as evidence and are not replayed.\n{}",history.reconstruction()?));
-    }
+    let reconstruction = if let Some(reason) = rebuild {
+        run.record_session_rebuilt("antigravity", resume.as_deref(), &reason, None, None)?;
+        history.managed_reconstruction(&reason)?
+    } else {
+        String::new()
+    };
     let current = begin_prompt(
         &mut rpc,
         &bridge,
@@ -996,29 +994,8 @@ fn begin_prompt(
     let record = run.snapshot().record;
     let resident = record.resident.as_ref();
     let spec = &record.spec;
-    let mut context = record.trigger_context()
-        + &record.observation_context()
-        + &run.runtime_context()?
-        + &jobs.continuity_context(&record)
-        + &jobs.attachments.context(&spec.attachments);
-    if let Some(recovery) = &record.recovery {
-        run.append("recovery_notice", recovery.clone())?;
-        context.push_str(&format!("\nRecovery incident: {recovery}"));
-    }
-    context.push_str(reconstruction);
-    if let Some(resident) = resident {
-        context.push_str(&jobs.residents.instructions(resident));
-        context.push_str("\nBoxen resident operations are available through the boxen MCP connection. Assistant narration remains private. Explicit messaging tool calls deliver correspondence.");
-        run.append("resident_context",json!({"resident_id":resident.id,"revision":resident.revision,"machine_id":resident.machine_id,"used_bytes":resident.used_bytes(),"quota_bytes":resident.quota_bytes}))?;
-    }
-    run.append(
-        if resident.is_some() {
-            "activation_input"
-        } else {
-            "user_message"
-        },
-        json!({"text":spec.prompt,"attachments":spec.attachments}),
-    )?;
+    let context = jobs.managed_context(&run, &record, reconstruction)?;
+    run.record_start_events(&record)?;
     let observed: serde_json::Map<String, Value> = ["model", "thought_level", "mode"]
         .into_iter()
         .filter_map(|key| {

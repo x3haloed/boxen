@@ -1162,21 +1162,8 @@ pub fn execute(
     let observation_context = record.observation_context();
     let mut execution_context = run.runtime_context()?;
     execution_context.push_str(&jobs.continuity_context(&record));
+    run.record_start_events(&record)?;
     let resident = record.resident;
-    if let Some(recovery) = &record.recovery {
-        run.append("recovery_notice", recovery.clone())?;
-    }
-    run.append(
-        if resident.is_some() {
-            "activation_input"
-        } else {
-            "user_message"
-        },
-        json!({"text":spec.prompt,"attachments":spec.attachments}),
-    )?;
-    if let Some(r) = &resident {
-        run.append("resident_context",json!({"resident_id":r.id,"revision":r.revision,"machine_id":r.machine_id,"used_bytes":r.used_bytes(),"quota_bytes":r.quota_bytes}))?;
-    }
     let context_started = Instant::now();
     let mut source = history.source()?;
     let mut context_cursor = 0;

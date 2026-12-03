@@ -1357,6 +1357,56 @@ impl Run {
         self.append("assistant_message", data)?;
         Ok(())
     }
+    /// Records the canonical run-start journal events (`recovery_notice`,
+    /// `resident_context`, and `activation_input` or `user_message`) once.
+    pub(crate) fn record_start_events(&self, record: &Record) -> Result<()> {
+        if let Some(recovery) = &record.recovery {
+            self.append("recovery_notice", recovery.clone())?;
+        }
+        if let Some(resident) = &record.resident {
+            self.append(
+                "resident_context",
+                json!({
+                    "resident_id": resident.id,
+                    "revision": resident.revision,
+                    "machine_id": resident.machine_id,
+                    "used_bytes": resident.used_bytes(),
+                    "quota_bytes": resident.quota_bytes,
+                }),
+            )?;
+        }
+        self.append(
+            if record.resident.is_some() {
+                "activation_input"
+            } else {
+                "user_message"
+            },
+            json!({"text":record.spec.prompt,"attachments":record.spec.attachments}),
+        )?;
+        Ok(())
+    }
+    pub(crate) fn record_session_rebuilt(
+        &self,
+        backend: &str,
+        previous_backend_thread: Option<&str>,
+        reason: &str,
+        detail: Option<&str>,
+        reconstruction: Option<&str>,
+    ) -> Result<()> {
+        let mut data = json!({
+            "backend": backend,
+            "previous_backend_thread": previous_backend_thread,
+            "reason": reason,
+        });
+        if let Some(detail) = detail {
+            data["detail"] = json!(detail);
+        }
+        if let Some(reconstruction) = reconstruction {
+            data["reconstruction"] = json!(reconstruction);
+        }
+        self.append("backend_session_rebuilt", data)?;
+        Ok(())
+    }
     /// Reads all turn-relevant indexed journal events across the entire run
     /// (without pagination truncation and without decoding streaming deltas).
     pub(crate) fn turn_events(&self) -> Result<(Snapshot, Vec<Event>)> {
@@ -1708,6 +1758,12 @@ impl History {
         }
         Ok(json!({"canonical_thread":self.thread_id,"retained_runs_directory":self.directory,"total_prior_events":total,"included_recent_events":recent.len(),"omitted_older_events":total.saturating_sub(recent.len()),"recent_events":recent}).to_string())
     }
+    pub(crate) fn managed_reconstruction(&self, reason: &str) -> Result<String> {
+        Ok(format!(
+            "\n{reason} Boxen supplies retained conversation evidence. Hidden state and omitted payloads remain unavailable. Historical effects are retained as evidence and are not replayed.\n{}",
+            self.reconstruction()?
+        ))
+    }
 }
 
 struct AntigravityCatalog {
@@ -1868,6 +1924,28 @@ impl Jobs {
             SESSION_START_ORIENTATION_LIMIT,
         )
         .unwrap_or_default()
+    }
+
+    pub(crate) fn managed_context(
+        &self,
+        run: &Run,
+        record: &Record,
+        reconstruction: &str,
+    ) -> Result<String> {
+        let mut context = record.trigger_context()
+            + &record.observation_context()
+            + &run.runtime_context()?
+            + &self.continuity_context(record)
+            + &self.attachments.context(&record.spec.attachments);
+        if let Some(recovery) = &record.recovery {
+            context.push_str(&format!("\nRecovery incident: {recovery}"));
+        }
+        context.push_str(reconstruction);
+        if let Some(resident) = &record.resident {
+            context.push_str(&self.residents.instructions(resident));
+            context.push_str("\nBoxen resident operations are available through the boxen MCP connection. Assistant narration remains private. Explicit messaging tool calls deliver correspondence.");
+        }
+        Ok(context)
     }
 
     fn anonymous_thread_spec(&self, owner: &str, id: &str) -> Result<Spec> {
