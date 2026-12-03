@@ -3217,6 +3217,20 @@ impl Jobs {
         }
         Ok(())
     }
+    fn route_address(
+        &self,
+        owner: &str,
+        network: Option<&Arc<crate::state::State>>,
+        address: &Address,
+    ) -> Result<(String, Option<String>)> {
+        if !matches!(address, Address::Connector { .. })
+            && let Some(state) = network
+        {
+            return crate::network::route(state, self, address);
+        }
+        self.validate_address(owner, address)?;
+        Ok((owner.to_owned(), None))
+    }
     pub fn send_mail(
         &self,
         owner: &str,
@@ -3230,138 +3244,36 @@ impl Jobs {
         }
         self.attachments.require(&spec.attachments)?;
         let network = self.network.lock().unwrap().clone();
-        let (recipient_owner, destination) = if !matches!(spec.to, Address::Connector { .. }) {
-            if let Some(state) = &network {
-                crate::network::route(state, self, &spec.to)?
-            } else {
-                self.validate_address(owner, &spec.to)?;
-                (owner.to_owned(), None)
-            }
-        } else {
-            self.validate_address(owner, &spec.to)?;
-            (owner.to_owned(), None)
-        };
+        let (recipient_owner, destination) = self.route_address(owner, network.as_ref(), &spec.to)?;
         if let Some(reply) = &spec.reply_to {
-            if let Some(state) = &network {
-                if !matches!(reply, Address::Connector { .. }) {
-                    crate::network::route(state, self, reply)?;
-                } else {
-                    self.validate_address(owner, reply)?;
-                }
-            } else {
-                self.validate_address(owner, reply)?;
-            }
+            self.route_address(owner, network.as_ref(), reply)?;
         }
         if matches!(&sender, Address::Connector { .. }) {
             return Err("native connector senders enter through scoped intake".into());
+        }
+        if matches!(spec.to, Address::Connector { .. }) {
+            return crate::messaging::accept_connector_send(
+                self,
+                owner,
+                &recipient_owner,
+                sender,
+                spec,
+                source,
+            );
         }
         let route = destination
             .as_deref()
             .map(crate::mailbox::Route::Network)
             .unwrap_or(crate::mailbox::Route::Local);
-        if let Address::Connector {
-            instance,
-            conversation,
-        } = &spec.to
-        {
-            let Address::Resident { id } = &sender else {
-                return Err("external sends have a bound resident sender".into());
-            };
-            let connector = if let Some(service) = &spec.service {
-                let connector = self.connectors.get(owner, instance)?;
-                let tool = crate::message_service::declared(
-                    &connector,
-                    service["operation"]
-                        .as_str()
-                        .ok_or("service operation required")?,
-                )?;
-                crate::messaging::authorize_action(
-                    self,
-                    owner,
-                    id,
-                    instance,
-                    conversation,
-                    &tool.permission,
-                )?
-            } else {
-                crate::messaging::authorize(self, owner, id, instance, conversation, true)?
-            };
-            if !spec.attachments.is_empty()
-                && connector.definition.provider != crate::guest_chat::PROVIDER
-            {
-                return Err("file references are supported by Boxen mail and guest chat".into());
-            }
-            if !spec.subject.is_empty()
-                && !connector
-                    .definition
-                    .capabilities
-                    .iter()
-                    .any(|c| c == "subjects")
-            {
-                return Err("this connector does not transport message subjects".into());
-            }
-            if let Some(reply) = &spec.in_reply_to {
-                if !connector
-                    .definition
-                    .capabilities
-                    .iter()
-                    .any(|c| c == "replies")
-                {
-                    return Err("connector instance does not declare replies".into());
-                }
-                let original = self.mailboxes.get(owner, reply)?;
-                if original.to != sender && original.sender != sender {
-                    return Err("external reply reference is unavailable to this sender".into());
-                }
-                let origin = original
-                    .origin
-                    .ok_or("external reply references a message with native provenance")?;
-                if origin["instance"] != *instance || origin["conversation"] != *conversation {
-                    return Err("reply provenance belongs to another connector conversation".into());
-                }
-            }
-            if connector.definition.provider == crate::guest_chat::PROVIDER {
-                let _transition = self.connectors.intake.lock().unwrap();
-                let connector =
-                    crate::messaging::authorize(self, owner, id, instance, conversation, true)?;
-                let binding = crate::guest_chat::binding(&connector.definition)?;
-                if binding.resident != *id || binding.conversation != *conversation {
-                    return Err(
-                        "guest chat sends belong to the bound resident and conversation".into(),
-                    );
-                }
-                if !connector
-                    .policy()
-                    .permits(id, "send", conversation, &Value::Null)
-                {
-                    return Err("guest chat send is denied by connector policy".into());
-                }
-                let message = self.mailboxes.accept_routed(
-                    &recipient_owner,
-                    sender,
-                    spec,
-                    source,
-                    None,
-                    crate::mailbox::Route::GuestChat,
-                )?;
-                self.notify();
-                return Ok(message);
-            }
-        }
         let message =
             self.mailboxes
                 .accept_routed(&recipient_owner, sender, spec, source, None, route)?;
         self.notify();
         Ok(message)
     }
-    pub fn messaging_notify(&self) {
-        self.notify();
-    }
     fn assigned_mail(&self, owner: &str, resident: &str) -> HashMap<String, (String, Option<u64>)> {
-        self.runs
-            .lock()
-            .unwrap()
-            .values()
+        self.thread_runs(resident)
+            .into_iter()
             .filter_map(|run| {
                 let inner = run.inner.lock().unwrap();
                 let snapshot = &inner.snapshot;
@@ -3382,15 +3294,24 @@ impl Jobs {
             .flat_map(|(run, input, ids)| ids.into_iter().map(move |id| (id, (run.clone(), input))))
             .collect()
     }
-    pub fn inbox(&self, owner: &str, address: Address, after: u64) -> Result<Value> {
+    pub(crate) fn inbox_entries(
+        &self,
+        owner: &str,
+        address: &Address,
+        after: u64,
+    ) -> Result<(Vec<Message>, HashMap<String, (String, Option<u64>)>, u64)> {
         self.mailboxes.check()?;
-        self.validate_address(owner, &address)?;
-        let assigned = match &address {
+        self.validate_address(owner, address)?;
+        let assigned = match address {
             Address::Resident { id } => self.assigned_mail(owner, id),
             _ => HashMap::new(),
         };
-        let messages = self.mailboxes.messages(owner, &address, after);
+        let messages = self.mailboxes.messages(owner, address, after);
         let next_after = messages.last().map(|m| m.seq).unwrap_or(after);
+        Ok((messages, assigned, next_after))
+    }
+    pub fn inbox(&self, owner: &str, address: Address, after: u64) -> Result<Value> {
+        let (messages, assigned, next_after) = self.inbox_entries(owner, &address, after)?;
         let values: Vec<_> = messages
             .iter()
             .map(|m| {

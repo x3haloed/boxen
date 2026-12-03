@@ -37,6 +37,62 @@ pub struct Binding {
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
+pub struct ServiceTool {
+    pub name: String,
+    pub description: String,
+    pub kind: String,
+    pub permission: String,
+    #[serde(default)]
+    pub parameters: Value,
+}
+
+pub fn service_tools(instance: &Instance) -> Vec<ServiceTool> {
+    if instance.definition.provider == crate::guest_chat::PROVIDER {
+        return vec![ServiceTool {
+            name: "send_files".into(),
+            kind: "action".into(),
+            permission: "send".into(),
+            description: "Sends a guest chat reply with 1–8 local files, each up to 32 MiB. Relative paths use the resident working directory. Boxen retains the original bytes before accepting the reply. The guest can preview supported images and save original files in the desktop client. Arguments contain paths and optional body and in_reply_to.".into(),
+            parameters: json!({"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":8},"body":{"type":"string"},"in_reply_to":{"type":"string"}},"required":["paths"],"additionalProperties":false}),
+        }];
+    }
+    if instance.definition.provider != "discord" {
+        return instance.definition.tools.clone();
+    }
+    vec![
+        ServiceTool {
+            name: "send_files".into(),
+            kind: "action".into(),
+            permission: "files".into(),
+            description: "Sends text and 1–10 files from the executing host or HTTP(S) URLs. URL reads have a 15-second deadline, forward no service credentials and do not follow redirects. paths are snapshotted before queue acceptance, at most 2 MiB per file and 16 MiB per run. The remote connector receives retained bytes, not local paths. Text can be empty for an attachment-only post. Native file support does not imply model perception.".into(),
+            parameters: json!({"type":"object","properties":{"body":{"type":"string"},"paths":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":10}},"required":["paths"],"additionalProperties":false}),
+        },
+        ServiceTool {
+            name: "read_context".into(),
+            kind: "query".into(),
+            permission: "read".into(),
+            description: "Returns a bounded chronological native message window. message_id centers the window; before_id or after_id select directional pages; limit defaults to 25 and is at most 50. The next windows use IDs or opaque cursors. Reading does not subscribe or send correspondence.".into(),
+            parameters: json!({"type":"object","properties":{"message_id":{"type":"string"},"before_id":{"type":"string"},"after_id":{"type":"string"},"before_cursor":{"type":"string"},"after_cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":50},"before":{"type":"integer","minimum":0,"maximum":50},"after":{"type":"integer","minimum":0,"maximum":50}},"additionalProperties":false}),
+        },
+        ServiceTool {
+            name: "react".into(),
+            kind: "action".into(),
+            permission: "react".into(),
+            description: "Adds this account's reaction to a native message. message_id and emoji identify the effect; a Unicode emoji or custom name:id is accepted. Attention does not grant reaction permission.".into(),
+            parameters: json!({"type":"object","properties":{"message_id":{"type":"string"},"emoji":{"type":"string"}},"required":["message_id","emoji"],"additionalProperties":false}),
+        },
+    ]
+}
+
+pub fn declared_tool(instance: &Instance, name: &str) -> Result<ServiceTool> {
+    service_tools(instance)
+        .into_iter()
+        .find(|t| t.name == name)
+        .ok_or_else(|| "connector operation is not declared by this instance".into())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Definition {
     pub id: String,
     pub name: String,
@@ -48,7 +104,7 @@ pub struct Definition {
     pub settings: Value,
     pub capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tools: Vec<crate::message_service::Tool>,
+    pub tools: Vec<ServiceTool>,
     pub bindings: Vec<Binding>,
     #[serde(default = "yes")]
     pub enabled: bool,
@@ -102,7 +158,11 @@ impl Instance {
             .bindings
             .iter()
             .map(|b| b.resident.clone())
-            .chain(self.policy().grants.into_iter().map(|g| g.resident))
+            .chain(
+                self.policy
+                    .iter()
+                    .flat_map(|p| p.grants.iter().map(|g| g.resident.clone())),
+            )
             .collect();
         residents.sort();
         residents.dedup();
@@ -607,26 +667,12 @@ pub fn authorize(
     conversation: &str,
     send: bool,
 ) -> Result<Instance> {
+    let action = if send { "send" } else { "receive" };
     let i = jobs.connectors.get(owner, instance)?;
-    if !i
-        .definition
-        .capabilities
-        .iter()
-        .any(|c| c == if send { "send" } else { "receive" })
-    {
+    if !i.definition.capabilities.iter().any(|c| c == action) {
         return Err("connector instance does not declare this operation".into());
     }
-    if !i.definition.enabled {
-        return Err("connector instance is disabled; pending correspondence is retained".into());
-    }
-    if !i.policy().potential(
-        resident,
-        if send { "send" } else { "receive" },
-        conversation,
-    ) {
-        return Err("connector conversation has no matching resident binding or policy grant for this operation".into());
-    }
-    Ok(i)
+    authorize_action(jobs, owner, resident, instance, conversation, action)
 }
 pub fn operation(
     jobs: &std::sync::Arc<Jobs>,
@@ -652,7 +698,7 @@ pub fn operation(
                     .ok_or("destination conversation required")?;
                 let connector = jobs.connectors.get(owner, instance)?;
                 let name = args["operation"].as_str().ok_or("operation required")?;
-                let tool = crate::message_service::declared(&connector, name)?;
+                let tool = declared_tool(&connector, name)?;
                 authorize_action(jobs, owner, r, instance, conversation, &tool.permission)?;
                 let arguments = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
                 if !arguments.is_object() {
@@ -663,10 +709,7 @@ pub fn operation(
                     .map(str::to_owned)
                     .or_else(|| jobs.mailboxes.source_id(&source))
                     .unwrap_or(state::random_hex()?);
-                let mut service = json!({"operation":name,"arguments":arguments});
-                if let Some(paths) = args.get("_source_paths") {
-                    service["source_paths"] = paths.clone();
-                }
+                let service = json!({"operation":name,"arguments":arguments});
                 let message = jobs.send_mail(
                     owner,
                     Address::Resident { id: r.into() },
@@ -750,23 +793,23 @@ pub fn operation(
                             .ok_or("conversation required")?,
                     )?
                 };
-                let page = jobs.inbox(owner, a, args["after"].as_u64().unwrap_or(0))?;
-                let messages = page["messages"]
-                    .as_array()
-                    .ok_or("invalid inbox projection")?
+                let (entries, assigned, next_after) =
+                    jobs.inbox_entries(owner, &a, args["after"].as_u64().unwrap_or(0))?;
+                let messages: Vec<_> = entries
                     .iter()
-                    .map(|v| {
-                        let m: Message = serde_json::from_value(v.clone()).unwrap();
-                        let mut p = project(jobs, &m);
-                        p["presented_in"] = v["presented_in"].clone();
-                        p["presentation"] = v["delivery"].clone();
-                        if let Some(input) = v.get("activation_input") {
-                            p["activation_input"] = input.clone();
+                    .map(|m| {
+                        let mut p = project(jobs, m);
+                        let assignment = assigned.get(&m.id);
+                        p["presented_in"] = json!(assignment.map(|(run, _)| run));
+                        p["presentation"] =
+                            json!(if assignment.is_some() { "presented" } else { "queued" });
+                        if let Some((run, input)) = assignment {
+                            p["activation_input"] = json!({"run_id":run,"seq":input});
                         }
                         p
                     })
-                    .collect::<Vec<_>>();
-                Ok(json!({"messages":messages,"next_after":page["next_after"]}))
+                    .collect();
+                Ok(json!({"messages":messages,"next_after":next_after}))
             }
             "send" => {
                 if resident.is_none() {
@@ -906,7 +949,7 @@ pub fn operation(
                             owner,
                             artifact["run"].as_str().ok_or("artifact run required")?,
                         )?;
-                        let bytes = crate::media::upload_bytes(jobs.artifact_root(), artifact)?;
+                        let bytes = crate::media::read_artifact(jobs.artifact_root(), artifact)?;
                         let offset = args["offset"].as_u64().unwrap_or(0) as usize;
                         let limit =
                             args["limit"].as_u64().unwrap_or(65536).clamp(1, 262144) as usize;
@@ -1082,12 +1125,7 @@ pub fn operation(
                         let permission = m
                             .service
                             .as_ref()
-                            .map(|s| {
-                                crate::message_service::declared(
-                                    &instance,
-                                    s["operation"].as_str().unwrap_or(""),
-                                )
-                            })
+                            .map(|s| declared_tool(&instance, s["operation"].as_str().unwrap_or("")))
                             .transpose()?
                             .map(|tool| tool.permission)
                             .unwrap_or_else(|| "send".into());
@@ -1149,9 +1187,7 @@ pub fn operation(
                             );
                         }
                         let native_reply = if let Some(reply) = &m.in_reply_to {
-                            if !jobs
-                                .connectors
-                                .get(owner, id)?
+                            if !instance
                                 .definition
                                 .capabilities
                                 .iter()
@@ -1437,7 +1473,7 @@ fn guest_chat_send(jobs: &Jobs, owner: &str, id: &str, args: &Value) -> Result<V
         format!("connector:{message_id}"),
         Some(message),
     )?;
-    jobs.messaging_notify();
+    jobs.notify();
     Ok(json!({"id":message_id,"accepted":true}))
 }
 fn ingest_locked(jobs: &Jobs, owner: &str, id: &str, args: &Value) -> Result<Value> {
@@ -1558,7 +1594,7 @@ fn ingest_locked(jobs: &Jobs, owner: &str, id: &str, args: &Value) -> Result<Val
         }
     }
     jobs.mailboxes.checkpoint(&key, cursor, &digest)?;
-    jobs.messaging_notify();
+    jobs.notify();
     event(
         owner,
         id,
@@ -1904,11 +1940,348 @@ fn list_instances(
         None => jobs.connectors.list_all(),
     };
     for i in connectors {
-        instances.push(json!({"id":i.definition.id,"name":i.definition.name,"provider":i.definition.provider,"account":i.definition.account,"enabled":i.definition.enabled,"health":jobs.connectors.health(&i.definition.id),"bindings":i.definition.bindings.iter().filter(|b|resident.is_none_or(|r|b.resident==r)).collect::<Vec<_>>(),"capabilities":i.definition.capabilities,"tools":crate::message_service::tools(&i)}));
+        instances.push(json!({"id":i.definition.id,"name":i.definition.name,"provider":i.definition.provider,"account":i.definition.account,"enabled":i.definition.enabled,"health":jobs.connectors.health(&i.definition.id),"bindings":i.definition.bindings.iter().filter(|b|resident.is_none_or(|r|b.resident==r)).collect::<Vec<_>>(),"capabilities":i.definition.capabilities,"tools":service_tools(&i)}));
     }
     json!({"instances":instances,"issues":if resident.is_none(){json!(jobs.connectors.issues)}else{json!([])}})
 }
 
 pub(crate) fn operator_list(jobs: &std::sync::Arc<Jobs>, actor: &str) -> Value {
     list_instances(jobs, actor, None, None)
+}
+
+pub(crate) fn is_service_action(jobs: &Jobs, owner: &str, args: &Value) -> Result<bool> {
+    let instance = jobs.connectors.get(
+        owner,
+        args["to"]["instance"]
+            .as_str()
+            .ok_or("destination instance required")?,
+    )?;
+    Ok(declared_tool(
+        &instance,
+        args["operation"].as_str().ok_or("operation required")?,
+    )?
+    .kind
+        == "action")
+}
+
+pub(crate) fn accept_connector_send(
+    jobs: &Jobs,
+    owner: &str,
+    recipient_owner: &str,
+    sender: Address,
+    spec: Send,
+    source: String,
+) -> Result<Message> {
+    let Address::Connector {
+        instance,
+        conversation,
+    } = &spec.to
+    else {
+        return Err("connector send requires a connector destination".into());
+    };
+    let Address::Resident { id } = &sender else {
+        return Err("external sends have a bound resident sender".into());
+    };
+    let connector = if let Some(service) = &spec.service {
+        let connector = jobs.connectors.get(owner, instance)?;
+        let tool = declared_tool(
+            &connector,
+            service["operation"]
+                .as_str()
+                .ok_or("service operation required")?,
+        )?;
+        authorize_action(jobs, owner, id, instance, conversation, &tool.permission)?
+    } else {
+        authorize(jobs, owner, id, instance, conversation, true)?
+    };
+    if !spec.attachments.is_empty() && connector.definition.provider != crate::guest_chat::PROVIDER
+    {
+        return Err("file references are supported by Boxen mail and guest chat".into());
+    }
+    if !spec.subject.is_empty()
+        && !connector
+            .definition
+            .capabilities
+            .iter()
+            .any(|c| c == "subjects")
+    {
+        return Err("this connector does not transport message subjects".into());
+    }
+    if let Some(reply) = &spec.in_reply_to {
+        if !connector
+            .definition
+            .capabilities
+            .iter()
+            .any(|c| c == "replies")
+        {
+            return Err("connector instance does not declare replies".into());
+        }
+        let original = jobs.mailboxes.get(owner, reply)?;
+        if original.to != sender && original.sender != sender {
+            return Err("external reply reference is unavailable to this sender".into());
+        }
+        let origin = original
+            .origin
+            .ok_or("external reply references a message with native provenance")?;
+        if origin["instance"] != *instance || origin["conversation"] != *conversation {
+            return Err("reply provenance belongs to another connector conversation".into());
+        }
+    }
+    let route = if connector.definition.provider == crate::guest_chat::PROVIDER {
+        let _transition = jobs.connectors.intake.lock().unwrap();
+        let connector = authorize(jobs, owner, id, instance, conversation, true)?;
+        let binding = crate::guest_chat::binding(&connector.definition)?;
+        if binding.resident != *id || binding.conversation != *conversation {
+            return Err("guest chat sends belong to the bound resident and conversation".into());
+        }
+        if !connector
+            .policy()
+            .permits(id, "send", conversation, &Value::Null)
+        {
+            return Err("guest chat send is denied by connector policy".into());
+        }
+        let message = jobs.mailboxes.accept_routed(
+            recipient_owner,
+            sender,
+            spec,
+            source,
+            None,
+            crate::mailbox::Route::GuestChat,
+        )?;
+        jobs.notify();
+        return Ok(message);
+    } else {
+        crate::mailbox::Route::Local
+    };
+    let message = jobs
+        .mailboxes
+        .accept_routed(recipient_owner, sender, spec, source, None, route)?;
+    jobs.notify();
+    Ok(message)
+}
+
+fn discord_upload_file(root: &std::path::Path, cwd: &str, run: &str, path: &str) -> Result<Value> {
+    use std::io::Read;
+    if path.is_empty() || path.len() > 4096 {
+        return Err("upload path contains 1–4096 bytes".into());
+    }
+    let (bytes, filename) = if path.starts_with("https://") || path.starts_with("http://") {
+        let uri: tungstenite::http::Uri = path.parse().map_err(|_| "upload URL is invalid")?;
+        if uri.authority().is_none_or(|a| a.as_str().contains('@')) {
+            return Err("upload URLs have an authority without embedded credentials".into());
+        }
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .timeout_global(Some(std::time::Duration::from_secs(15)))
+            .build()
+            .into();
+        let response = agent
+            .get(path)
+            .call()
+            .map_err(|_| "upload URL fetch failed")?;
+        if !response.status().is_success() {
+            return Err(
+                "upload URL returned a non-success status; redirects are not followed".into(),
+            );
+        }
+        let mut bytes = Vec::new();
+        response
+            .into_body()
+            .into_reader()
+            .take((crate::media::MAX_FILE + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "upload URL body is unavailable")?;
+        if bytes.len() > crate::media::MAX_FILE {
+            return Err("upload URL exceeds 2 MiB".into());
+        }
+        let filename = uri
+            .path()
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("attachment")
+            .to_owned();
+        (bytes, filename)
+    } else {
+        let path = std::path::Path::new(cwd).join(path);
+        let bytes = crate::media::file_bytes(&path)?;
+        let filename = path
+            .file_name()
+            .and_then(|v| v.to_str())
+            .ok_or("upload filename is UTF-8")?
+            .to_owned();
+        (bytes, filename)
+    };
+    let digest = crate::media::retain(root, run, &bytes)?;
+    if filename.len() > 256 || filename.chars().any(char::is_control) {
+        return Err("upload filename is bounded and has no control characters".into());
+    }
+    Ok(
+        json!({"run":run,"sha256":digest,"bytes":bytes.len(),"filename":filename,"mime":crate::media::kind(&bytes).map(|(_,m)|m).unwrap_or("application/octet-stream")}),
+    )
+}
+
+fn discord_send_files(
+    jobs: &std::sync::Arc<Jobs>,
+    resident: &crate::residents::Resident,
+    run_id: &str,
+    args: &Value,
+    source: String,
+) -> Result<Value> {
+    let owner = &resident.owner;
+    if let Some(id) = jobs
+        .mailboxes
+        .source_id(&source)
+        .or_else(|| args["id"].as_str().map(str::to_owned))
+        && let Ok(old) = jobs.mailboxes.get(owner, &id)
+    {
+        if !matches!(&old.to,Address::Connector{instance,conversation} if Some(instance.as_str())==args["to"]["instance"].as_str() && Some(conversation.as_str())==args["to"]["conversation"].as_str())
+            || old.sender
+                != (Address::Resident {
+                    id: resident.id.clone(),
+                })
+            || old.service.as_ref().is_none_or(|s| {
+                s["source_paths"] != args["arguments"]["paths"]
+                    || s["arguments"]["body"].as_str().unwrap_or("")
+                        != args["arguments"]["body"].as_str().unwrap_or("")
+                    || s["operation"] != args["operation"]
+            })
+        {
+            return Err("retained upload request has different input or sender".into());
+        }
+        return operation(
+            jobs,
+            owner,
+            Some(&resident.id),
+            json!({"action":"status","id":id}),
+            source,
+        );
+    }
+    let instance = args["to"]["instance"].as_str().ok_or("instance required")?;
+    let conversation = args["to"]["conversation"]
+        .as_str()
+        .ok_or("conversation required")?;
+    authorize_action(jobs, owner, &resident.id, instance, conversation, "files")?;
+    let input = &args["arguments"];
+    if input.get("body").is_some_and(|v| !v.is_string()) {
+        return Err("upload body is text".into());
+    }
+    let paths = input["paths"]
+        .as_array()
+        .filter(|v| !v.is_empty() && v.len() <= 10)
+        .ok_or("upload contains 1–10 paths")?;
+    if input
+        .as_object()
+        .is_none_or(|m| m.keys().any(|k| !matches!(k.as_str(), "paths" | "body")))
+    {
+        return Err("upload arguments contain paths and optional body".into());
+    }
+    let run = jobs.get(owner, run_id)?;
+    let snapshots: Result<Vec<_>> = paths
+        .iter()
+        .map(|p| {
+            discord_upload_file(
+                jobs.artifact_root(),
+                &resident.cwd,
+                run_id,
+                p.as_str().ok_or("upload paths are strings")?,
+            )
+        })
+        .collect();
+    let files = match snapshots {
+        Ok(v) => v,
+        Err(error) => {
+            run.diagnostic(
+                Level::Warn,
+                "messaging.upload_failed",
+                || json!({"error":error.to_string()}),
+                || Value::Null,
+            );
+            return Err(error);
+        }
+    };
+    let total_bytes: u64 = files.iter().filter_map(|f| f["bytes"].as_u64()).sum();
+    if total_bytes > 16 * 1024 * 1024 {
+        return Err("upload batch exceeds 16 MiB".into());
+    }
+    run.diagnostic(
+        Level::Info,
+        "messaging.upload_prepared",
+        || json!({"count":files.len(),"bytes":total_bytes}),
+        || Value::Null,
+    );
+    let message_id = args["id"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| jobs.mailboxes.source_id(&source))
+        .unwrap_or(state::random_hex()?);
+    let service = json!({
+        "operation": "send_files",
+        "arguments": {"body": input["body"].as_str().unwrap_or(""), "files": files},
+        "source_paths": input["paths"].clone(),
+    });
+    let message = jobs.send_mail(
+        owner,
+        Address::Resident {
+            id: resident.id.clone(),
+        },
+        Send {
+            attachment_request: None,
+            attachments: vec![],
+            service: Some(service),
+            id: message_id,
+            to: address(instance, conversation)?,
+            subject: String::new(),
+            body: String::new(),
+            reply_to: None,
+            in_reply_to: None,
+        },
+        source,
+    )?;
+    Ok(project(jobs, &message))
+}
+
+pub(crate) fn resident_call(
+    jobs: &std::sync::Arc<Jobs>,
+    resident: &crate::residents::Resident,
+    run_id: &str,
+    call_id: &str,
+    args: Value,
+) -> Result<Value> {
+    let owner = &resident.owner;
+    let source = format!("run:{run_id}:{call_id}");
+    let instance_id = args["to"]["instance"]
+        .as_str()
+        .ok_or("destination instance required")?;
+    let connector = jobs.connectors.get(owner, instance_id)?;
+    if connector.definition.provider == crate::guest_chat::PROVIDER
+        && args["operation"] == "send_files"
+    {
+        return guest_chat_send_files(jobs, resident, &args, source);
+    }
+    let wait = args["wait_ms"].as_u64().unwrap_or(5000).min(20000);
+    let mut result =
+        if connector.definition.provider == "discord" && args["operation"] == "send_files" {
+            discord_send_files(jobs, resident, run_id, &args, source)?
+        } else {
+            operation(jobs, owner, Some(&resident.id), args, source)?
+        };
+    if wait > 0
+        && let Some(id) = result["id"].as_str().map(str::to_owned)
+    {
+        let run = jobs.get(owner, run_id)?;
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(wait);
+        while std::time::Instant::now() < end && !run.cancellation_requested() {
+            if let Some(receipt) = jobs.mailboxes.receipt(&id) {
+                let done = receipt.get("external_id").is_some();
+                result["delivery"] = receipt;
+                if done {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    Ok(result)
 }

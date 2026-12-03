@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{fs, io::Read, path::Path};
-const MAX_FILE: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_FILE: usize = 2 * 1024 * 1024;
 const MAX_RUN: u64 = 16 * 1024 * 1024;
 pub const REQUEST_LIMIT: usize = 24 * 1024 * 1024;
 
@@ -57,7 +57,7 @@ pub(crate) fn kind(b: &[u8]) -> Option<(&'static str, &'static str)> {
     }
 }
 
-fn file_bytes(path: &Path) -> Result<Vec<u8>> {
+pub(crate) fn file_bytes(path: &Path) -> Result<Vec<u8>> {
     // Nonblocking open prevents a raced FIFO replacement from hanging the daemon.
     let mut options = fs::OpenOptions::new();
     options.read(true);
@@ -84,7 +84,7 @@ fn file_bytes(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn retain(root: &Path, run: &str, bytes: &[u8]) -> Result<String> {
+pub(crate) fn retain(root: &Path, run: &str, bytes: &[u8]) -> Result<String> {
     crate::jobs::valid_id(run)?;
     let digest = hash(bytes);
     let directory = root.join(run).join("artifacts");
@@ -104,67 +104,7 @@ fn retain(root: &Path, run: &str, bytes: &[u8]) -> Result<String> {
     }
     Ok(digest)
 }
-pub fn upload(root: &Path, cwd: &str, run: &str, path: &str) -> Result<Value> {
-    if path.is_empty() || path.len() > 4096 {
-        return Err("upload path contains 1–4096 bytes".into());
-    }
-    let (bytes, filename) = if path.starts_with("https://") || path.starts_with("http://") {
-        let uri: tungstenite::http::Uri = path.parse().map_err(|_| "upload URL is invalid")?;
-        if uri.authority().is_none_or(|a| a.as_str().contains('@')) {
-            return Err("upload URLs have an authority without embedded credentials".into());
-        }
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .timeout_global(Some(std::time::Duration::from_secs(15)))
-            .build()
-            .into();
-        let response = agent
-            .get(path)
-            .call()
-            .map_err(|_| "upload URL fetch failed")?;
-        if !response.status().is_success() {
-            return Err(
-                "upload URL returned a non-success status; redirects are not followed".into(),
-            );
-        }
-        let mut bytes = Vec::new();
-        response
-            .into_body()
-            .into_reader()
-            .take((MAX_FILE + 1) as u64)
-            .read_to_end(&mut bytes)
-            .map_err(|_| "upload URL body is unavailable")?;
-        if bytes.len() > MAX_FILE {
-            return Err("upload URL exceeds 2 MiB".into());
-        }
-        let filename = uri
-            .path()
-            .rsplit('/')
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("attachment")
-            .to_owned();
-        (bytes, filename)
-    } else {
-        let path = Path::new(cwd).join(path);
-        let bytes = file_bytes(&path)?;
-        let filename = path
-            .file_name()
-            .and_then(|v| v.to_str())
-            .ok_or("upload filename is UTF-8")?
-            .to_owned();
-        (bytes, filename)
-    };
-    let digest = retain(root, run, &bytes)?;
-    if filename.len() > 256 || filename.chars().any(char::is_control) {
-        return Err("upload filename is bounded and has no control characters".into());
-    }
-    Ok(
-        json!({"run":run,"sha256":digest,"bytes":bytes.len(),"filename":filename,"mime":kind(&bytes).map(|(_,m)|m).unwrap_or("application/octet-stream")}),
-    )
-}
-pub fn upload_bytes(root: &Path, artifact: &Value) -> Result<Vec<u8>> {
+pub(crate) fn read_artifact(root: &Path, artifact: &Value) -> Result<Vec<u8>> {
     let run = artifact["run"].as_str().ok_or("artifact run required")?;
     let digest = artifact["sha256"]
         .as_str()

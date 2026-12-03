@@ -23,25 +23,8 @@ pub fn resident_tool(
     mut args: Value,
 ) -> Result<Value> {
     let owner = &resident.owner;
-    let mut discord_upload = false;
-    let mut guest_upload = false;
     let service_action = if tool == "boxen_messages" && args["action"] == "call" {
-        let instance = jobs.connectors.get(
-            owner,
-            args["to"]["instance"]
-                .as_str()
-                .ok_or("destination instance required")?,
-        )?;
-        discord_upload =
-            instance.definition.provider == "discord" && args["operation"] == "send_files";
-        guest_upload = instance.definition.provider == crate::guest_chat::PROVIDER
-            && args["operation"] == "send_files";
-        crate::message_service::declared(
-            &instance,
-            args["operation"].as_str().ok_or("operation required")?,
-        )?
-        .kind
-            == "action"
+        crate::messaging::is_service_action(jobs, owner, &args)?
     } else {
         false
     };
@@ -58,105 +41,6 @@ pub fn resident_tool(
         );
         jobs.get(owner, run_id)?
             .reserve_message(call_id, &fingerprint)?;
-    }
-    if guest_upload {
-        return crate::messaging::guest_chat_send_files(
-            jobs,
-            resident,
-            &args,
-            format!("run:{run_id}:{call_id}"),
-        );
-    }
-    if discord_upload {
-        let source = format!("run:{run_id}:{call_id}");
-        if let Some(id) = jobs
-            .mailboxes
-            .source_id(&source)
-            .or_else(|| args["id"].as_str().map(str::to_owned))
-            && let Ok(old) = jobs.mailboxes.get(owner, &id)
-        {
-            if !matches!(&old.to,Address::Connector{instance,conversation} if Some(instance.as_str())==args["to"]["instance"].as_str() && Some(conversation.as_str())==args["to"]["conversation"].as_str())
-                || old.sender
-                    != (Address::Resident {
-                        id: resident.id.clone(),
-                    })
-                || old.service.as_ref().is_none_or(|s| {
-                    s["source_paths"] != args["arguments"]["paths"]
-                        || s["arguments"]["body"].as_str().unwrap_or("")
-                            != args["arguments"]["body"].as_str().unwrap_or("")
-                        || s["operation"] != args["operation"]
-                })
-            {
-                return Err("retained upload request has different input or sender".into());
-            }
-            return crate::messaging::operation(
-                jobs,
-                owner,
-                Some(&resident.id),
-                json!({"action":"status","id":id}),
-                source,
-            );
-        }
-        crate::messaging::authorize_action(
-            jobs,
-            owner,
-            &resident.id,
-            args["to"]["instance"].as_str().ok_or("instance required")?,
-            args["to"]["conversation"]
-                .as_str()
-                .ok_or("conversation required")?,
-            "files",
-        )?;
-        let input = args["arguments"].clone();
-        if input.get("body").is_some_and(|v| !v.is_string()) {
-            return Err("upload body is text".into());
-        }
-        let paths = input["paths"]
-            .as_array()
-            .filter(|v| !v.is_empty() && v.len() <= 10)
-            .ok_or("upload contains 1–10 paths")?;
-        if input
-            .as_object()
-            .is_none_or(|m| m.keys().any(|k| !matches!(k.as_str(), "paths" | "body")))
-        {
-            return Err("upload arguments contain paths and optional body".into());
-        }
-        let run = jobs.get(owner, run_id)?;
-        let snapshots: Result<Vec<_>> = paths
-            .iter()
-            .map(|p| {
-                crate::media::upload(
-                    jobs.artifact_root(),
-                    &resident.cwd,
-                    run_id,
-                    p.as_str().ok_or("upload paths are strings")?,
-                )
-            })
-            .collect();
-        let files = match snapshots {
-            Ok(v) => v,
-            Err(error) => {
-                run.diagnostic(
-                    crate::logging::Level::Warn,
-                    "messaging.upload_failed",
-                    || json!({"error":error.to_string()}),
-                    || Value::Null,
-                );
-                return Err(error);
-            }
-        };
-        if files
-            .iter()
-            .filter_map(|f| f["bytes"].as_u64())
-            .sum::<u64>()
-            > 16 * 1024 * 1024
-        {
-            return Err("upload batch exceeds 16 MiB".into());
-        }
-        run.diagnostic(crate::logging::Level::Info,"messaging.upload_prepared",||json!({"count":files.len(),"bytes":files.iter().filter_map(|f|f["bytes"].as_u64()).sum::<u64>()}),||Value::Null);
-        args["_source_paths"] = input["paths"].clone();
-        args["arguments"] =
-            json!({"body":args["arguments"]["body"].as_str().unwrap_or(""),"files":files});
     }
     match tool {
         "boxen_schedule" => {
@@ -185,6 +69,15 @@ pub fn resident_tool(
             jobs.schedule_operation(owner, args)
         }
         "boxen_messages" => {
+            if args["action"] == "call" {
+                return crate::messaging::resident_call(
+                    jobs,
+                    resident,
+                    run_id,
+                    call_id,
+                    args,
+                );
+            }
             if args["action"] == "status"
                 && let Some(incoming_id) = args["in_reply_to"].as_str()
             {
@@ -196,35 +89,13 @@ pub fn resident_tool(
                     .expect("status arguments")
                     .remove("in_reply_to");
             }
-            let wait = if args["action"] == "call" {
-                args["wait_ms"].as_u64().unwrap_or(5000).min(20000)
-            } else {
-                0
-            };
-            let mut result = crate::messaging::operation(
+            crate::messaging::operation(
                 jobs,
                 owner,
                 Some(&resident.id),
                 args,
                 format!("run:{run_id}:{call_id}"),
-            )?;
-            if wait > 0
-                && let Some(id) = result["id"].as_str().map(str::to_owned)
-            {
-                let run = jobs.get(owner, run_id)?;
-                let end = std::time::Instant::now() + std::time::Duration::from_millis(wait);
-                while std::time::Instant::now() < end && !run.cancellation_requested() {
-                    if let Some(receipt) = jobs.mailboxes.receipt(&id) {
-                        let done = receipt.get("external_id").is_some();
-                        result["delivery"] = receipt;
-                        if done {
-                            break;
-                        }
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-            }
-            Ok(result)
+            )
         }
         "boxen_continuity" => jobs.residents.tool(owner, &resident.id, args),
         "boxen_mailbox" => jobs.inbox(
