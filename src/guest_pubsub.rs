@@ -1,5 +1,9 @@
 //! Outbound-only runner for a single Boxen guest correspondence binding.
-use crate::{Result, guest_chat, messaging::Instance, state};
+use crate::{
+    Result, guest_chat,
+    messaging::{self, Instance},
+    state,
+};
 use boxen_guest_transport::{
     Attachment, BlobStore, Connection, Control, Message, Packet, PendingMessages, Presence,
     fresh_presence, lock_channel, now_seconds,
@@ -26,7 +30,7 @@ pub fn run(home: &Path, mut args: Vec<String>) -> Result<()> {
     let instance = crate::take_option(&mut args, "--instance")?
         .ok_or("--instance is a configured guest chat connector ID")?;
     crate::jobs::valid_id(&instance)?;
-    let control = guest_chat::Control::open(home, &mut args)?;
+    let control = guest_chat::open_control(home, &mut args)?;
     if !args.is_empty() {
         return Err("unexpected guest-pubsub arguments".into());
     }
@@ -111,16 +115,7 @@ struct Checkpoint {
 }
 
 fn save_checkpoint(path: &Path, checkpoint: &Checkpoint) -> Result<()> {
-    let temp = path.with_extension("new");
-    // This runner holds the channel lock, so any previous temporary file is
-    // the incomplete result of an interrupted checkpoint.
-    match fs::remove_file(&temp) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    state::write_new(&temp, &serde_json::to_vec(checkpoint)?)?;
-    fs::rename(temp, path)?;
+    state::replace_file(path, &serde_json::to_vec(checkpoint)?)?;
     #[cfg(all(unix, not(cosmo)))]
     File::open(
         path.parent()
@@ -190,7 +185,7 @@ impl PresenceWatch {
 
 fn publish_replies(
     cloud: &mut Connection,
-    control: &guest_chat::Control,
+    control: &messaging::Control,
     checkpoint: &mut Checkpoint,
     path: &Path,
     files: &Files,
@@ -239,7 +234,7 @@ fn publish_replies(
 
 fn receive_messages(
     cloud: &mut Connection,
-    control: &guest_chat::Control,
+    control: &messaging::Control,
     instance: &str,
     files: &Files,
     pending: &mut PendingMessages,
@@ -270,7 +265,7 @@ fn receive_messages(
 }
 
 fn accept(
-    control: &guest_chat::Control,
+    control: &messaging::Control,
     instance: &str,
     files: &Files,
     packet: &Message,

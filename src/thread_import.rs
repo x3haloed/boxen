@@ -140,13 +140,9 @@ impl Jobs {
         let execution = crate::execution::Execution::capture(
             self.directory.parent().ok_or("run directory has no home")?,
         )?;
-        if execution.desktop_available == Some(false)
-            && execution.mode == crate::execution::Mode::UserSession
-        {
-            return Err(
-                "native history import awaits the configured account's macOS login session".into(),
-            );
-        }
+        execution.require_desktop_session(
+            "native history import awaits the configured account's macOS login session",
+        )?;
         let (metadata, turns) = match spec.backend {
             NativeBackend::Codex => self.read_codex_history(owner, spec, &execution)?,
             NativeBackend::Claude => {

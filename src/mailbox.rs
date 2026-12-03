@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     fs::{File, OpenOptions},
-    io::{BufRead, BufReader, Read, Write},
+    io::Write,
     path::PathBuf,
     sync::{Condvar, Mutex},
     time::Duration,
@@ -160,21 +160,11 @@ impl Mailboxes {
                 );
                 let retained = (|| -> Result<()> {
                     state::private_dir(&directory)?;
-                    let mut options = OpenOptions::new();
-                    options.create(true).append(true);
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::OpenOptionsExt;
-                        options.mode(0o600);
-                    }
-                    let mut file = options.open(directory.join("incidents.jsonl"))?;
-                    writeln!(
-                        file,
-                        "{}",
-                        json!({"at":jobs::now(),"kind":"mailbox_unavailable","detail":issue})
-                    )?;
-                    file.sync_data()?;
-                    Ok(())
+                    state::append_jsonl(
+                        &directory.join("incidents.jsonl"),
+                        &json!({"at":jobs::now(),"kind":"mailbox_unavailable","detail":issue})
+                            .to_string(),
+                    )
                 })();
                 if let Err(error) = retained {
                     issue.push_str(&format!(" Incident retention also failed: {error}"));
@@ -235,35 +225,18 @@ impl Mailboxes {
             cursors: HashMap::new(),
             network: NetworkDispatch::default(),
         };
-        let mut reader = BufReader::new(File::open(&path)?);
-        let mut complete = 0;
-        loop {
-            let mut line = Vec::new();
-            if reader
-                .by_ref()
-                .take(1024 * 1024 + 1)
-                .read_until(b'\n', &mut line)?
-                == 0
-            {
-                break;
-            }
-            if line.len() > 1024 * 1024 {
-                return Err("mailbox journal record exceeds 1 MiB".into());
-            }
-            if !line.ends_with(b"\n") {
-                OpenOptions::new()
-                    .write(true)
-                    .open(&path)?
-                    .set_len(complete)?;
-                break;
-            }
-            let value: Value = serde_json::from_slice(&line)?;
-            if value["seq"].as_u64() != Some(inner.seq + 1) {
-                return Err("mailbox journal sequence mismatch".into());
-            }
-            Self::project(&mut inner, &value)?;
-            complete += line.len() as u64;
-        }
+        state::read_jsonl_recover(
+            &path,
+            Some(1024 * 1024),
+            "mailbox journal record exceeds 1 MiB",
+            |line| {
+                let value: Value = serde_json::from_slice(line)?;
+                if value["seq"].as_u64() != Some(inner.seq + 1) {
+                    return Err("mailbox journal sequence mismatch".into());
+                }
+                Self::project(&mut inner, &value)
+            },
+        )?;
         logging::record(
             Level::Info,
             Target::State,

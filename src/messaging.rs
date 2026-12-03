@@ -486,15 +486,11 @@ impl Connectors {
                 "another enabled instance on this host controls this account's presence".into(),
             );
         }
-        let temporary = self
-            .directory
-            .join(format!("{id}.pending-{}", state::random_hex()?));
         let bytes = serde_json::to_vec(&next)?;
         if bytes.len() > 32 * 1024 {
             return Err("connector configuration exceeds 32 KiB".into());
         }
-        state::write_new(&temporary, &bytes)?;
-        fs::rename(&temporary, self.directory.join(format!("{id}.json")))?;
+        state::replace_file(&self.directory.join(format!("{id}.json")), &bytes)?;
         inner.insert(id.into(), next.clone());
         drop(inner);
         event(
@@ -2284,4 +2280,113 @@ pub(crate) fn resident_call(
         }
     }
     Ok(result)
+}
+
+pub(crate) fn parse_loopback_http(url: &str, error: &str) -> Result<String> {
+    let origin = url
+        .strip_prefix("http://")
+        .map(|rest| rest.trim_end_matches('/'))
+        .ok_or(error)?;
+    let address: std::net::SocketAddr = origin.parse().map_err(|_| error)?;
+    if !address.ip().is_loopback() {
+        return Err(error.into());
+    }
+    Ok(format!("http://{address}"))
+}
+
+pub(crate) struct Control {
+    agent: ureq::Agent,
+    url: String,
+    peer: String,
+    address: Option<String>,
+    token: String,
+    limit: u64,
+}
+
+impl Control {
+    pub(crate) fn open(
+        home: &std::path::Path,
+        url: &str,
+        url_error: &str,
+        peer: Option<String>,
+        address: Option<String>,
+        timeout: std::time::Duration,
+        limit: u64,
+    ) -> Result<Self> {
+        let url = parse_loopback_http(url, url_error)?;
+        let raw_token = fs::read_to_string(home.join("control-token"))?;
+        let raw_token = raw_token.trim();
+        state::key(raw_token)?;
+        let token = format!("Bearer {raw_token}");
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .proxy(None)
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .timeout_global(Some(timeout))
+            .build()
+            .into();
+        let mut status_response = agent
+            .get(format!("{url}/api/status"))
+            .header("Authorization", &token)
+            .call()?;
+        if status_response.status().as_u16() != 200 {
+            return Err(format!(
+                "local control API rejected status request (HTTP {})",
+                status_response.status()
+            )
+            .into());
+        }
+        let status: Value = status_response
+            .body_mut()
+            .with_config()
+            .limit(512 * 1024)
+            .read_json()?;
+        let peer = match peer {
+            Some(peer) => peer,
+            None => {
+                let local = status["identity"]
+                    .as_str()
+                    .ok_or("local daemon identity unavailable")?
+                    .to_owned();
+                state::key(&local)?;
+                local
+            }
+        };
+        Ok(Self {
+            agent,
+            url,
+            peer,
+            address,
+            token,
+            limit,
+        })
+    }
+
+    pub(crate) fn call(&self, connector_instance: Option<&str>, args: Value) -> Result<Value> {
+        let mut body = json!({
+            "peer": self.peer,
+            "connector_instance": connector_instance,
+            "request": {"op": "messaging", "args": args},
+        });
+        if let Some(address) = &self.address {
+            body["address"] = json!(address);
+        }
+        let mut response = self
+            .agent
+            .post(format!("{}/api/operation", self.url))
+            .header("Authorization", &self.token)
+            .send_json(body)?;
+        if response.status().as_u16() != 200 {
+            return Err(format!(
+                "local messaging API rejected request (HTTP {})",
+                response.status()
+            )
+            .into());
+        }
+        Ok(response
+            .body_mut()
+            .with_config()
+            .limit(self.limit)
+            .read_json()?)
+    }
 }

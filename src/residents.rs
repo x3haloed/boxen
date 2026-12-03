@@ -7,7 +7,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::{collections::HashMap, fs, path::PathBuf, sync::Mutex};
 
 pub fn default_backend() -> String {
@@ -226,19 +226,10 @@ impl Residents {
                 }
                 Err(error) => {
                     let mut issue = json!({"at":jobs::now(),"kind":"resident_unavailable","id":path.file_stem().and_then(|v|v.to_str()),"file":path,"detail":error.to_string(),"recovery":"Original state preserved. Other residents and anonymous work remain available. Restoring this file from a known copy makes this resident available again on restart."});
-                    let retained = (|| -> Result<()> {
-                        let mut options = fs::OpenOptions::new();
-                        options.create(true).append(true);
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::OpenOptionsExt;
-                            options.mode(0o600);
-                        }
-                        let mut file = options.open(directory.join("incidents.jsonl"))?;
-                        writeln!(file, "{issue}")?;
-                        file.sync_data()?;
-                        Ok(())
-                    })();
+                    let retained = state::append_jsonl(
+                        &directory.join("incidents.jsonl"),
+                        &issue.to_string(),
+                    );
                     if let Err(error) = retained {
                         issue["incident_record_error"] = json!(error.to_string());
                     }
@@ -520,15 +511,10 @@ impl Residents {
         Ok(resident)
     }
     fn save(&self, id: &str, stored: &Stored) -> Result<()> {
-        let temporary = self
-            .directory
-            .join(format!(".pending-{}", state::random_hex()?));
-        state::write_new(&temporary, &serde_json::to_vec(stored)?)?;
-        if let Err(error) = fs::rename(&temporary, self.directory.join(format!("{id}.json"))) {
-            let _ = fs::remove_file(temporary);
-            return Err(error.into());
-        }
-        Ok(())
+        state::replace_file(
+            &self.directory.join(format!("{id}.json")),
+            &serde_json::to_vec(stored)?,
+        )
     }
     pub fn update(&self, owner: &str, id: &str, patch: Patch) -> Result<Resident> {
         let mut entries = self.entries.lock().unwrap();

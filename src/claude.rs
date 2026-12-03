@@ -2,21 +2,19 @@
 use crate::{
     Result,
     jobs::{Control, History, Jobs, Run, RunOutcome},
-    logging::{self, Context, Level, Target},
+    logging::Level,
     resident_bridge::Bridge,
-    runtime::OutstandingWork,
+    runtime::{self, DiagnosticScope, MAX_STREAM_FRAME, OutstandingWork},
 };
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
-    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
-const MAX_FRAME: u64 = 4 * 1024 * 1024;
 const WAIT: Duration = Duration::from_millis(25);
 const SETUP: Duration = Duration::from_secs(15);
 const STOP: Duration = Duration::from_secs(10);
@@ -46,54 +44,23 @@ pub fn discover(home: &Path) -> Option<String> {
         .map(|path| path.to_string_lossy().into_owned())
 }
 
-enum Scope<'a> {
-    Run(&'a Run),
-    Catalog(&'a str),
-}
-
-impl Scope<'_> {
-    fn diagnostic(&self, level: Level, event: &str, fields: impl FnOnce() -> Value) {
-        match self {
-            Self::Run(run) => run.diagnostic(level, event, fields, || Value::Null),
-            Self::Catalog(owner) => logging::record(
-                level,
-                Target::Runtime,
-                event,
-                Context::peer(owner),
-                fields,
-                || Value::Null,
-            ),
-        }
-    }
-
-    fn cancelled(&self) -> bool {
-        matches!(self, Self::Run(run) if run.cancellation_requested())
-    }
-}
-
 enum Frame {
     Data(Value),
     Idle,
     Closed,
 }
 
-struct Stream<'a> {
+struct Stream {
     child: Child,
     input: Option<ChildStdin>,
     output: mpsc::Receiver<Result<Value>>,
-    scope: Scope<'a>,
+    scope: DiagnosticScope,
 }
 
-impl Drop for Stream<'_> {
+impl Drop for Stream {
     fn drop(&mut self) {
         self.input.take();
-        #[cfg(unix)]
-        // The CLI was started in an isolated process group.
-        unsafe {
-            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
-        }
-        let _ = self.child.kill();
-        let status = self.child.wait();
+        let status = runtime::kill_process_group(&mut self.child);
         self.scope.diagnostic(
             Level::Debug,
             "claude.process_stopped",
@@ -102,13 +69,9 @@ impl Drop for Stream<'_> {
     }
 }
 
-impl<'a> Stream<'a> {
-    fn launch(mut command: Command, cwd: &Path, scope: Scope<'a>) -> Result<Self> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
+impl Stream {
+    fn launch(mut command: Command, cwd: &Path, scope: DiagnosticScope) -> Result<Self> {
+        runtime::isolate_process_group(&mut command);
         scope.diagnostic(Level::Info, "claude.process_starting", || json!({}));
         let mut child = command
             .args([
@@ -135,30 +98,12 @@ impl<'a> Stream<'a> {
             })?;
         let input = child.stdin.take();
         let stdout = child.stdout.take().expect("piped Claude stdout");
-        let (tx, output) = mpsc::sync_channel(64);
-        std::thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            let mut line = Vec::new();
-            loop {
-                line.clear();
-                let frame = match reader
-                    .by_ref()
-                    .take(MAX_FRAME + 1)
-                    .read_until(b'\n', &mut line)
-                {
-                    Ok(0) => break,
-                    Ok(_) if line.len() as u64 > MAX_FRAME => {
-                        Err("Claude Code stream frame exceeds 4 MiB".into())
-                    }
-                    Ok(_) => serde_json::from_slice(&line)
-                        .map_err(|_| "Claude Code returned an invalid stream frame".into()),
-                    Err(error) => Err(error.into()),
-                };
-                let failed = frame.is_err();
-                if tx.send(frame).is_err() || failed {
-                    break;
-                }
+        let output = runtime::spawn_jsonl_reader(stdout, 64, MAX_STREAM_FRAME, |line| {
+            if line.len() as u64 > MAX_STREAM_FRAME {
+                return Err("Claude Code stream frame exceeds 4 MiB".into());
             }
+            serde_json::from_slice(line)
+                .map_err(|_| "Claude Code returned an invalid stream frame".into())
         });
         scope.diagnostic(
             Level::Info,
@@ -175,9 +120,7 @@ impl<'a> Stream<'a> {
 
     fn send(&mut self, frame: Value) -> Result<()> {
         let input = self.input.as_mut().ok_or("Claude Code input is closed")?;
-        serde_json::to_writer(&mut *input, &frame)?;
-        input.write_all(b"\n")?;
-        input.flush()?;
+        runtime::write_jsonl(input, &frame)?;
         self.scope.diagnostic(Level::Trace, "claude.frame_sent", || {
             json!({"type":frame["type"],"subtype":frame["request"]["subtype"],"request_id":frame["request_id"]})
         });
@@ -273,7 +216,7 @@ pub fn models(mut command: Command, cwd: &Path, owner: &str) -> Result<Value> {
         "--settings",
         r#"{"disableAllHooks":true}"#,
     ]);
-    let mut stream = Stream::launch(command, cwd, Scope::Catalog(owner))?;
+    let mut stream = Stream::launch(command, cwd, DiagnosticScope::Catalog(owner.into()))?;
     let Setup::Ready(init) = stream.setup("initialize", json!({"subtype":"initialize"}), None)?
     else {
         return Err("Claude Code returned no catalog session".into());
@@ -367,10 +310,11 @@ impl Turn<'_> {
                         "backend_thread",
                         json!({"id":session,"backend":"claude","model":model}),
                     )?;
-                    Scope::Run(self.run).diagnostic(
+                    self.run.diagnostic(
                         Level::Info,
                         "claude.session_ready",
                         || json!({"session_id":session,"model":model}),
+                        || Value::Null,
                     );
                     self.session = Some(session.into());
                 }
@@ -385,9 +329,12 @@ impl Turn<'_> {
                     "backend_compaction",
                     json!({"backend":"claude","trigger":trigger,"pre_tokens":pre_tokens}),
                 )?;
-                Scope::Run(self.run).diagnostic(Level::Info, "claude.compaction", || {
-                    json!({"trigger":trigger,"pre_tokens":pre_tokens})
-                });
+                self.run.diagnostic(
+                    Level::Info,
+                    "claude.compaction",
+                    || json!({"trigger":trigger,"pre_tokens":pre_tokens}),
+                    || Value::Null,
+                );
             }
             (Some("stream_event"), _) if frame["parent_tool_use_id"].is_null() => {
                 self.stream_event(&frame["event"])?;
@@ -455,10 +402,11 @@ impl Turn<'_> {
                         "tool":"Background task","backend":"claude","status":status,"result":description,
                         "success":done.then_some(status == "completed")}),
                 )?;
-                Scope::Run(self.run).diagnostic(
+                self.run.diagnostic(
                     Level::Debug,
                     "claude.task_activity",
                     || json!({"task_id":task,"settled":done}),
+                    || Value::Null,
                 );
             }
             _ => {}
@@ -480,9 +428,12 @@ impl Turn<'_> {
                 });
                 if let Some(input) = input {
                     self.run.append("backend_usage", json!({"backend":"claude","input_tokens":input}))?;
-                    Scope::Run(self.run).diagnostic(Level::Debug, "claude.input_usage", || {
-                        json!({"input_tokens":input})
-                    });
+                    self.run.diagnostic(
+                        Level::Debug,
+                        "claude.input_usage",
+                        || json!({"input_tokens":input}),
+                        || Value::Null,
+                    );
                 }
                 return Ok(());
             }
@@ -589,7 +540,7 @@ pub fn execute(
         if let Some(session) = session {
             command.arg("--resume").arg(session);
         }
-        Stream::launch(command, Path::new(&spec.cwd), Scope::Run(&run))
+        Stream::launch(command, Path::new(&spec.cwd), DiagnosticScope::Run(Arc::clone(&run)))
     };
     let mut rebuild = history.rebuild_reason.clone();
     let native = resume.as_deref().filter(|_| rebuild.is_none());
@@ -630,10 +581,11 @@ pub fn execute(
     {
         return Err("Claude Code could not connect to the Boxen tools".into());
     }
-    Scope::Run(&run).diagnostic(
+    run.diagnostic(
         Level::Info,
         "claude.bridge_ready",
         || json!({"connected":true}),
+        || Value::Null,
     );
 
     let reconstruction = if let Some(reason) = rebuild {
@@ -729,20 +681,22 @@ pub fn execute(
             let accepted = reply["subtype"] == "success";
             if reply["request_id"] == "interrupt" {
                 stop_acknowledged = accepted;
-                Scope::Run(&run).diagnostic(
+                run.diagnostic(
                     Level::Info,
                     "claude.interrupt_reply",
                     || json!({"accepted":accepted}),
+                    || Value::Null,
                 );
             } else if let Some(task) = reply["request_id"]
                 .as_str()
                 .and_then(|id| id.strip_prefix("stop-task:"))
                 && task_stop_requests.contains(task)
             {
-                Scope::Run(&run).diagnostic(
+                run.diagnostic(
                     Level::Info,
                     "claude.stop_task_reply",
                     || json!({"task_id":task,"accepted":accepted}),
+                    || Value::Null,
                 );
             }
         }
@@ -761,10 +715,15 @@ pub fn execute(
                 json!({"backend":"claude",
                 "stop_reason":frame["stop_reason"],"outstanding_tasks":turn.tasks.len()}),
             )?;
-            Scope::Run(&run).diagnostic(Level::Info, "claude.prompt_ended", || {
-                json!({"subtype":frame["subtype"],
-                "outstanding_tasks":turn.tasks.len(),"outstanding_tools":turn.tools.len()})
-            });
+            run.diagnostic(
+                Level::Info,
+                "claude.prompt_ended",
+                || {
+                    json!({"subtype":frame["subtype"],
+                    "outstanding_tasks":turn.tasks.len(),"outstanding_tools":turn.tools.len()})
+                },
+                || Value::Null,
+            );
             result = Some(frame.clone());
         }
         turn.project(&frame)?;

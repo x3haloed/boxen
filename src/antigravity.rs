@@ -4,21 +4,19 @@ use crate::{
     acp_form::Form,
     execution::Execution,
     jobs::{Control, History, Jobs, Run, RunOutcome},
-    logging::{self, Context, Level, Target},
+    logging::Level,
     resident_bridge::Bridge,
-    runtime::OutstandingWork,
+    runtime::{self, DiagnosticScope, MAX_STREAM_FRAME, OutstandingWork},
 };
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
 
-const MAX_LINE: u64 = 4 * 1024 * 1024;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 pub const UNAVAILABLE: &str = "Antigravity is unavailable on the executing machine";
@@ -59,46 +57,14 @@ pub fn executable(configured: &str, account: Option<&Execution>) -> Option<PathB
         })
 }
 
-#[derive(Clone)]
-enum Scope {
-    Run(Arc<Run>),
-    Catalog(String),
-}
-
-impl Scope {
-    fn diagnostic(&self, level: Level, event: &str, fields: impl FnOnce() -> Value) {
-        match self {
-            Self::Run(run) => run.diagnostic(level, event, fields, || Value::Null),
-            Self::Catalog(owner) => logging::record(
-                level,
-                Target::Runtime,
-                event,
-                Context::peer(owner),
-                fields,
-                || Value::Null,
-            ),
-        }
-    }
-
-    fn cancelled(&self) -> bool {
-        matches!(self, Self::Run(run) if run.cancellation_requested())
-    }
-}
-
 struct Process {
     child: Child,
-    scope: Scope,
+    scope: DiagnosticScope,
 }
 
 impl Drop for Process {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            // SAFETY: this child leads a dedicated group created by launch.
-            unsafe { libc::kill(-(self.child.id() as i32), libc::SIGKILL) };
-        }
-        let _ = self.child.kill();
-        let exit = self.child.wait();
+        let exit = runtime::kill_process_group(&mut self.child);
         self.scope.diagnostic(
             Level::Info,
             "antigravity.process_stopped",
@@ -111,16 +77,16 @@ struct Rpc {
     input: ChildStdin,
     output: mpsc::Receiver<Result<Value>>,
     next: u64,
-    scope: Scope,
+    scope: DiagnosticScope,
 }
 
 impl Rpc {
-    fn launch(mut command: Command, cwd: &Path, scope: Scope) -> Result<(Process, Self)> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
+    fn launch(
+        mut command: Command,
+        cwd: &Path,
+        scope: DiagnosticScope,
+    ) -> Result<(Process, Self)> {
+        runtime::isolate_process_group(&mut command);
         scope.diagnostic(
             Level::Info,
             "antigravity.process_starting",
@@ -155,37 +121,15 @@ impl Rpc {
             .stdout
             .take()
             .ok_or("missing Antigravity stdout")?;
-        let (tx, output_rx) = mpsc::sync_channel(64);
-        std::thread::spawn(move || {
-            let mut reader = BufReader::new(output);
-            let mut line = Vec::new();
-            loop {
-                line.clear();
-                let item = match reader
-                    .by_ref()
-                    .take(MAX_LINE + 1)
-                    .read_until(b'\n', &mut line)
-                {
-                    Ok(0) => break,
-                    Ok(_)
-                        if line.starts_with(
-                            b"Open the following link to authenticate the ACP server: ",
-                        ) =>
-                    {
-                        Err("Antigravity requires sign-in on the executing host".into())
-                    }
-                    Ok(_) if line.len() as u64 > MAX_LINE => {
-                        Err("Antigravity ACP frame exceeds 4 MiB".into())
-                    }
-                    Ok(_) => serde_json::from_slice(&line)
-                        .map_err(|_| "Antigravity returned an invalid ACP frame".into()),
-                    Err(error) => Err(error.into()),
-                };
-                let failed = item.is_err();
-                if tx.send(item).is_err() || failed {
-                    break;
-                }
+        let output_rx = runtime::spawn_jsonl_reader(output, 64, MAX_STREAM_FRAME, |line| {
+            if line.starts_with(b"Open the following link to authenticate the ACP server: ") {
+                return Err("Antigravity requires sign-in on the executing host".into());
             }
+            if line.len() as u64 > MAX_STREAM_FRAME {
+                return Err("Antigravity ACP frame exceeds 4 MiB".into());
+            }
+            serde_json::from_slice(line)
+                .map_err(|_| "Antigravity returned an invalid ACP frame".into())
         });
         scope.diagnostic(
             Level::Info,
@@ -204,9 +148,7 @@ impl Rpc {
     }
 
     fn send(&mut self, message: Value) -> Result<()> {
-        serde_json::to_writer(&mut self.input, &message)?;
-        self.input.write_all(b"\n")?;
-        self.input.flush()?;
+        runtime::write_jsonl(&mut self.input, &message)?;
         // ACP setup frames may contain the MCP capability, including in header values.
         self.scope.diagnostic(
             Level::Trace,
@@ -372,7 +314,7 @@ fn collect_models(
 
 pub fn models(command: Command, cwd: &Path, owner: &str) -> Result<Value> {
     let deadline = Instant::now() + Duration::from_secs(8);
-    let (_process, mut rpc) = Rpc::launch(command, cwd, Scope::Catalog(owner.into()))?;
+    let (_process, mut rpc) = Rpc::launch(command, cwd, DiagnosticScope::Catalog(owner.into()))?;
     let capabilities = rpc.initialize(deadline)?;
     let reply = rpc.setup_until("session/new", json!({"cwd":cwd,"mcpServers":[]}), deadline)?;
     let session = result(&reply, "session/new")?;
@@ -889,7 +831,7 @@ pub fn execute(
 ) -> Result<Option<RunOutcome>> {
     let record = run.snapshot().record;
     let spec = &record.spec;
-    let scope = Scope::Run(run.clone());
+    let scope = DiagnosticScope::Run(run.clone());
     let binary = executable(configured, record.execution.as_ref());
     scope.diagnostic(Level::Info, "antigravity.executable", || {
         json!({"available":binary.is_some(),"automatic":configured == "auto"})
@@ -1022,7 +964,7 @@ fn begin_prompt(
     if resident.is_none() {
         bridge.bind_work(Some(run.clone()));
     }
-    rpc.scope = Scope::Run(run.clone());
+    rpc.scope = DiagnosticScope::Run(run.clone());
     run.status("running", "Antigravity is executing on this machine")?;
     let prompt = rpc.call("session/prompt", json!({"sessionId":session,"prompt":prompt_parts(
         &spec.prompt,

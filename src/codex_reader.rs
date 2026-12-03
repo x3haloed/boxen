@@ -3,10 +3,10 @@ use crate::{
     Result,
     execution::Execution,
     logging::{self, Context, Level, Target},
+    runtime::{self, MAX_STREAM_FRAME},
 };
 use serde_json::{Value, json};
 use std::{
-    io::{BufRead, BufReader, Read, Write},
     process::{Child, ChildStdin, Stdio},
     sync::mpsc,
     time::{Duration, Instant},
@@ -16,7 +16,7 @@ use std::{
 pub(crate) struct NativeReader {
     child: Child,
     stdin: ChildStdin,
-    incoming: mpsc::Receiver<std::result::Result<Value, String>>,
+    incoming: mpsc::Receiver<Result<Value>>,
     next_id: u64,
     owner: String,
     purpose: &'static str,
@@ -53,22 +53,15 @@ impl NativeReader {
             .stdout
             .take()
             .ok_or("native reader stdout unavailable")?;
-        let (send, incoming) = mpsc::sync_channel(4);
-        std::thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            loop {
-                let mut line = Vec::new();
-                let result=match reader.by_ref().take(4*1024*1024+1).read_until(b'\n',&mut line){
-                    Ok(0)=>break,
-                    Ok(_) if line.len()>4*1024*1024=>Err("native read response exceeds 4 MiB; smaller history pages may be available".into()),
-                    Ok(_)=>serde_json::from_slice(&line).map_err(|e|format!("invalid native read response: {e}")),
-                    Err(e)=>Err(e.to_string()),
-                };
-                let failed = result.is_err();
-                if send.send(result).is_err() || failed {
-                    break;
-                }
+        let incoming = runtime::spawn_jsonl_reader(stdout, 4, MAX_STREAM_FRAME, |line| {
+            if line.len() as u64 > MAX_STREAM_FRAME {
+                return Err(
+                    "native read response exceeds 4 MiB; smaller history pages may be available"
+                        .into(),
+                );
             }
+            serde_json::from_slice(line)
+                .map_err(|e| format!("invalid native read response: {e}").into())
         });
         let mut this = Self {
             child,
@@ -84,10 +77,7 @@ impl NativeReader {
         Ok(this)
     }
     fn write(&mut self, v: Value) -> Result<()> {
-        serde_json::to_writer(&mut self.stdin, &v)?;
-        self.stdin.write_all(b"\n")?;
-        self.stdin.flush()?;
-        Ok(())
+        runtime::write_jsonl(&mut self.stdin, &v)
     }
     pub fn request(&mut self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id;

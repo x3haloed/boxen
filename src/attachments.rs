@@ -134,24 +134,13 @@ impl Store {
         self.capture_local(path)
     }
     pub(crate) fn read_local(path: &Path) -> Result<Vec<u8>> {
-        let mut options = OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NONBLOCK);
-        }
-        let file = options.open(path)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.len() > FILE_LIMIT {
-            return Err("attachments are regular files of at most 32 MiB".into());
-        }
-        let mut bytes = Vec::new();
-        file.take(FILE_LIMIT + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > FILE_LIMIT {
-            return Err("attachment grew beyond 32 MiB".into());
-        }
-        Ok(bytes)
+        state::read_regular_file(
+            path,
+            FILE_LIMIT,
+            "attachments are regular files of at most 32 MiB",
+            "attachments are regular files of at most 32 MiB",
+            "attachment grew beyond 32 MiB",
+        )
     }
     pub fn require(&self, files: &[Attachment]) -> Result<()> {
         if files.len() > MESSAGE_LIMIT {

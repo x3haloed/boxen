@@ -4,7 +4,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{fs, io::Read, path::Path};
+use std::{fs, path::Path};
 pub(crate) const MAX_FILE: usize = 2 * 1024 * 1024;
 const MAX_RUN: u64 = 16 * 1024 * 1024;
 pub const REQUEST_LIMIT: usize = 24 * 1024 * 1024;
@@ -58,30 +58,13 @@ pub(crate) fn kind(b: &[u8]) -> Option<(&'static str, &'static str)> {
 }
 
 pub(crate) fn file_bytes(path: &Path) -> Result<Vec<u8>> {
-    // Nonblocking open prevents a raced FIFO replacement from hanging the daemon.
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
-    }
-    let mut file = options.open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err("read accepts regular files only".into());
-    }
-    if metadata.len() > MAX_FILE as u64 {
-        return Err("file exceeds 2 MiB; an explicit smaller artifact can be read".into());
-    }
-    let mut bytes = Vec::new();
-    file.by_ref()
-        .take((MAX_FILE + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_FILE {
-        return Err("file grew beyond 2 MiB while reading".into());
-    }
-    Ok(bytes)
+    state::read_regular_file(
+        path,
+        MAX_FILE as u64,
+        "read accepts regular files only",
+        "file exceeds 2 MiB; an explicit smaller artifact can be read",
+        "file grew beyond 2 MiB while reading",
+    )
 }
 
 pub(crate) fn retain(root: &Path, run: &str, bytes: &[u8]) -> Result<String> {

@@ -9,7 +9,6 @@ use fs2::FileExt;
 use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
-    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -112,16 +111,7 @@ fn write(state: &State, p: &Peer) -> Result<()> {
     {
         return Err("network membership storage is full".into());
     }
-    let tmp = PathBuf::from(format!(
-        "{}.pending-{}",
-        path.display(),
-        state::random_hex()?
-    ));
-    state::write_new(&tmp, &serde_json::to_vec(p)?)?;
-    if let Err(e) = fs::rename(&tmp, &path) {
-        let _ = fs::remove_file(tmp);
-        return Err(e.into());
-    }
+    state::replace_file(&path, &serde_json::to_vec(p)?)?;
     logging::record(
         Level::Info,
         Target::Peer,
@@ -488,9 +478,7 @@ pub fn retain_catalog(state: &State, remote: &str, rows: Value) -> Result<()> {
     }
     let _guard = lock(state)?;
     state.require_trust(remote)?;
-    let tmp = directory.join(format!("{remote}.pending-{}", state::random_hex()?));
-    state::write_new(&tmp, &bytes)?;
-    fs::rename(tmp, path)?;
+    state::replace_file(&path, &bytes)?;
     logging::record(
         Level::Debug,
         Target::Peer,

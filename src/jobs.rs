@@ -1766,7 +1766,7 @@ impl History {
     }
 }
 
-struct AntigravityCatalog {
+struct ModelCatalogCache {
     execution: crate::execution::Execution,
     binary: PathBuf,
     fetched: Instant,
@@ -1865,9 +1865,9 @@ pub struct Jobs {
     codex_catalog: Mutex<()>,
     antigravity_path: String,
     claude_path: Option<String>,
-    claude_catalog: Mutex<Option<(crate::execution::Execution, Instant, Value)>>,
+    claude_catalog: Mutex<Option<ModelCatalogCache>>,
     antigravity_sessions: Mutex<HashMap<String, Arc<crate::antigravity::SessionSlot>>>,
-    antigravity_catalog: Mutex<Option<AntigravityCatalog>>,
+    antigravity_catalog: Mutex<Option<ModelCatalogCache>>,
     pub inference: crate::inference::Config,
     pub chat_endpoints: crate::inference::LocalEndpoints,
     _lock: File,
@@ -2625,6 +2625,72 @@ impl Jobs {
         );
         result
     }
+    fn log_model_catalog(owner: &str, event: &str, result: &Result<Value>) {
+        logging::record(
+            if result.is_ok() {
+                Level::Debug
+            } else {
+                Level::Warn
+            },
+            Target::Runtime,
+            event,
+            Context::peer(owner),
+            || {
+                json!({
+                    "accepted": result.is_ok(),
+                    "count": result.as_ref().ok().and_then(|v| v["models"].as_array()).map(Vec::len)
+                })
+            },
+            || Value::Null,
+        );
+    }
+
+    fn cached_model_catalog(
+        &self,
+        owner: &str,
+        cache: &Mutex<Option<ModelCatalogCache>>,
+        event: &str,
+        busy_error: &str,
+        desktop_error: &str,
+        dir_name: &str,
+        label: &str,
+        resolve_binary: impl FnOnce(&crate::execution::Execution) -> Result<PathBuf>,
+        fetch: impl FnOnce(std::process::Command, &Path) -> Result<Value>,
+    ) -> Result<Value> {
+        let result = (|| -> Result<Value> {
+            let mut cached = cache.try_lock().map_err(|_| busy_error)?;
+            let home = self.runtime_home().ok_or("run directory has no home")?;
+            let execution = crate::execution::Execution::capture(home)?;
+            let binary = resolve_binary(&execution)?;
+            execution.require_desktop_session(desktop_error)?;
+            if let Some(catalog) = &*cached
+                && catalog.execution == execution
+                && catalog.binary == binary
+                && catalog.fetched.elapsed() < Duration::from_secs(60)
+            {
+                return Ok(catalog.models.clone());
+            }
+            let cwd = home.canonicalize()?.join(dir_name);
+            if fs::symlink_metadata(&cwd).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(
+                    format!("{label} model catalog directory cannot be a symbolic link").into(),
+                );
+            }
+            state::private_dir(&cwd)?;
+            execution.own_managed_path(&cwd)?;
+            let models = fetch(execution.command(&binary), &cwd)?;
+            *cached = Some(ModelCatalogCache {
+                execution,
+                binary,
+                fetched: Instant::now(),
+                models: models.clone(),
+            });
+            Ok(models)
+        })();
+        Self::log_model_catalog(owner, event, &result);
+        result
+    }
+
     pub fn codex_models(&self, owner: &str) -> Result<Value> {
         let result = (|| -> Result<Value> {
             // Catalog lookups make no changes and never hold workload admission.
@@ -2635,142 +2701,57 @@ impl Jobs {
             let execution = crate::execution::Execution::capture(
                 self.runtime_home().ok_or("run directory has no home")?,
             )?;
-            if execution.desktop_available == Some(false)
-                && execution.mode == crate::execution::Mode::UserSession
-            {
-                return Err("Codex model lookup becomes available when the configured account has a macOS login session".into());
-            }
+            execution.require_desktop_session(
+                "Codex model lookup becomes available when the configured account has a macOS login session",
+            )?;
             crate::codex_reader::models(&self.codex_path, owner, &execution)
         })();
-        logging::record(
-            if result.is_ok() {
-                Level::Debug
-            } else {
-                Level::Warn
-            },
-            Target::Runtime,
-            "codex_models.lookup",
-            Context::peer(owner),
-            || {
-                json!({"accepted":result.is_ok(),
-                       "count":result.as_ref().ok().and_then(|v| v["models"].as_array()).map(Vec::len)})
-            },
-            || Value::Null,
-        );
+        Self::log_model_catalog(owner, "codex_models.lookup", &result);
         result
     }
 
     pub fn antigravity_models(&self, owner: &str) -> Result<Value> {
-        let result = (|| -> Result<Value> {
-            let mut cached = self
-                .antigravity_catalog
-                .try_lock()
-                .map_err(|_| "An Antigravity model lookup is already running on this machine")?;
-            let home = self.runtime_home().ok_or("run directory has no home")?;
-            let execution = crate::execution::Execution::capture(home)?;
-            let binary = crate::antigravity::executable(&self.antigravity_path, Some(&execution));
-            logging::record(
-                Level::Info,
-                Target::Runtime,
-                "antigravity.executable",
-                Context::peer(owner),
-                || json!({"available":binary.is_some(),"automatic":self.antigravity_path == "auto"}),
-                || Value::Null,
-            );
-            let binary = binary.ok_or(crate::antigravity::UNAVAILABLE)?;
-            if execution.desktop_available == Some(false)
-                && execution.mode == crate::execution::Mode::UserSession
-            {
-                return Err("Antigravity model lookup becomes available when the configured account has a macOS login session".into());
-            }
-            if let Some(catalog) = &*cached
-                && catalog.execution == execution
-                && catalog.binary == binary
-                && catalog.fetched.elapsed() < Duration::from_secs(60)
-            {
-                return Ok(catalog.models.clone());
-            }
-            let cwd = home.canonicalize()?.join("antigravity-model-catalog");
-            if fs::symlink_metadata(&cwd).is_ok_and(|m| m.file_type().is_symlink()) {
-                return Err("Antigravity model catalog directory cannot be a symbolic link".into());
-            }
-            state::private_dir(&cwd)?;
-            execution.own_managed_path(&cwd)?;
-            let models = crate::antigravity::models(execution.command(&binary), &cwd, owner)?;
-            *cached = Some(AntigravityCatalog {
-                execution,
-                binary,
-                fetched: Instant::now(),
-                models: models.clone(),
-            });
-            Ok(models)
-        })();
-        logging::record(
-            if result.is_ok() {
-                Level::Debug
-            } else {
-                Level::Warn
-            },
-            Target::Runtime,
+        self.cached_model_catalog(
+            owner,
+            &self.antigravity_catalog,
             "antigravity_models.lookup",
-            Context::peer(owner),
-            || {
-                json!({"accepted":result.is_ok(),
-                "count":result.as_ref().ok().and_then(|v| v["models"].as_array()).map(Vec::len)})
+            "An Antigravity model lookup is already running on this machine",
+            "Antigravity model lookup becomes available when the configured account has a macOS login session",
+            "antigravity-model-catalog",
+            "Antigravity",
+            |execution| {
+                let binary = crate::antigravity::executable(&self.antigravity_path, Some(execution));
+                logging::record(
+                    Level::Info,
+                    Target::Runtime,
+                    "antigravity.executable",
+                    Context::peer(owner),
+                    || json!({"available":binary.is_some(),"automatic":self.antigravity_path == "auto"}),
+                    || Value::Null,
+                );
+                binary.ok_or_else(|| crate::antigravity::UNAVAILABLE.into())
             },
-            || Value::Null,
-        );
-        result
+            |command, cwd| crate::antigravity::models(command, cwd, owner),
+        )
     }
+
     pub fn claude_models(&self, owner: &str) -> Result<Value> {
-        let result = (|| -> Result<Value> {
-            let binary = self
-                .claude_path
-                .as_ref()
-                .ok_or("Claude Code is unavailable on the executing machine")?;
-            let mut cached = self
-                .claude_catalog
-                .try_lock()
-                .map_err(|_| "A Claude Code model lookup is already running on this machine")?;
-            let home = self.runtime_home().ok_or("Run directory has no home")?;
-            let execution = crate::execution::Execution::capture(home)?;
-            if execution.desktop_available == Some(false)
-                && execution.mode == crate::execution::Mode::UserSession
-            {
-                return Err("Claude Code model lookup becomes available when the configured account has a macOS login session".into());
-            }
-            if let Some((account, fetched, catalog)) = &*cached
-                && *account == execution
-                && fetched.elapsed() < Duration::from_secs(60)
-            {
-                return Ok(catalog.clone());
-            }
-            let cwd = home.canonicalize()?.join("claude-model-catalog");
-            if fs::symlink_metadata(&cwd).is_ok_and(|m| m.file_type().is_symlink()) {
-                return Err("Claude Code model catalog directory cannot be a symbolic link".into());
-            }
-            state::private_dir(&cwd)?;
-            execution.own_managed_path(&cwd)?;
-            let catalog = crate::claude::models(execution.command(binary), &cwd, owner)?;
-            *cached = Some((execution, Instant::now(), catalog.clone()));
-            Ok(catalog)
-        })();
-        logging::record(
-            if result.is_ok() {
-                Level::Debug
-            } else {
-                Level::Warn
-            },
-            Target::Runtime,
+        self.cached_model_catalog(
+            owner,
+            &self.claude_catalog,
             "claude_models.lookup",
-            Context::peer(owner),
-            || {
-                json!({"accepted":result.is_ok(),
-                "count":result.as_ref().ok().and_then(|value| value["models"].as_array()).map(Vec::len)})
+            "A Claude Code model lookup is already running on this machine",
+            "Claude Code model lookup becomes available when the configured account has a macOS login session",
+            "claude-model-catalog",
+            "Claude Code",
+            |_| {
+                self.claude_path
+                    .as_ref()
+                    .map(PathBuf::from)
+                    .ok_or_else(|| "Claude Code is unavailable on the executing machine".into())
             },
-            || Value::Null,
-        );
-        result
+            |command, cwd| crate::claude::models(command, cwd, owner),
+        )
     }
 
     fn describe_backend(

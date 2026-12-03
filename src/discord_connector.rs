@@ -1,6 +1,10 @@
 //! A bundled addon using only the public messaging API. The runner owns one bot
 //! credential, while the daemon owns routing, accepted intake and send receipts.
-use crate::{Result, messaging::Instance, state};
+use crate::{
+    Result,
+    messaging::{self, Instance},
+    state,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -14,24 +18,17 @@ use std::{
 pub(crate) mod gateway;
 const API: &str = "https://discord.com/api/v10";
 struct Control {
-    agent: ureq::Agent,
-    url: String,
-    token: String,
-    peer: String,
-    address: String,
+    client: messaging::Control,
     instance: String,
     local_instance: bool,
 }
 impl Control {
     fn call(&self, mut args: Value) -> Result<Value> {
         args["instance"] = json!(self.instance);
-        let mut r=self.agent.post(format!("{}/api/operation",self.url)).header("Authorization",format!("Bearer {}",self.token)).send_json(json!({"peer":self.peer,"address":self.address,"connector_instance":if self.local_instance {Some(&self.instance)}else{None},"request":{"op":"messaging","args":args}}))?;
-        if r.status().as_u16() != 200 {
-            return Err(
-                format!("local messaging API rejected request (HTTP {})", r.status()).into(),
-            );
-        }
-        Ok(r.body_mut().with_config().limit(512 * 1024).read_json()?)
+        self.client.call(
+            self.local_instance.then_some(self.instance.as_str()),
+            args,
+        )
     }
 }
 struct Discord {
@@ -227,9 +224,7 @@ fn snowflake(s: &str) -> Result<u64> {
     Ok(s.parse()?)
 }
 fn loopback(url: &str) -> bool {
-    url.strip_prefix("http://")
-        .and_then(|a| a.trim_end_matches('/').parse::<std::net::SocketAddr>().ok())
-        .is_some_and(|a| a.ip().is_loopback())
+    messaging::parse_loopback_http(url, "").is_ok()
 }
 fn notices(event: &str, instance: &str, fields: Value) {
     println!(
@@ -243,11 +238,6 @@ pub fn run(home: &Path, mut args: Vec<String>) -> Result<()> {
     crate::jobs::valid_id(&instance)?;
     let url =
         crate::take_option(&mut args, "--url")?.unwrap_or_else(|| "http://127.0.0.1:42425".into());
-    if !loopback(&url) {
-        return Err(
-            "connector control capabilities are sent only to a loopback HTTP origin".into(),
-        );
-    }
     let credential_override =
         crate::take_option(&mut args, "--credential-file")?.map(std::path::PathBuf::from);
     if credential_override
@@ -271,30 +261,27 @@ pub fn run(home: &Path, mut args: Vec<String>) -> Result<()> {
     if !args.is_empty() {
         return Err("unexpected Discord connector arguments".into());
     }
+    let local_instance = peer.is_none();
+    let client = messaging::Control::open(
+        home,
+        &url,
+        "connector control capabilities are sent only to a loopback HTTP origin",
+        peer,
+        Some(address),
+        Duration::from_secs(15),
+        512 * 1024,
+    )?;
+    let control = Control {
+        client,
+        local_instance,
+        instance: instance.clone(),
+    };
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(15)))
         .build()
         .into();
-    let token = fs::read_to_string(home.join("control-token"))?
-        .trim()
-        .to_owned();
-    let local: Value = agent
-        .get(format!("{url}/api/status"))
-        .header("Authorization", format!("Bearer {token}"))
-        .call()?
-        .body_mut()
-        .read_json()?;
-    let control = Control {
-        agent: agent.clone(),
-        url,
-        token,
-        local_instance: peer.is_none(),
-        peer: peer.unwrap_or_else(|| local["identity"].as_str().unwrap_or("").into()),
-        address,
-        instance: instance.clone(),
-    };
     let first: Instance = serde_json::from_value(control.call(json!({"action":"get"}))?)?;
     if first.definition.provider != "discord" {
         return Err("Discord runner requires a discord connector instance".into());

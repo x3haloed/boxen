@@ -100,6 +100,102 @@ pub(crate) fn publish_new(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    let temporary = PathBuf::from(format!("{}.pending-{}", path.display(), random_hex()?));
+    if let Err(error) = write_new(&temporary, bytes) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+pub(crate) fn append_jsonl(path: &Path, line: &str) -> Result<()> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    writeln!(file, "{line}")?;
+    file.sync_data()?;
+    Ok(())
+}
+
+pub(crate) fn read_jsonl_recover(
+    path: &Path,
+    max_line: Option<usize>,
+    limit_error: &str,
+    mut visit: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    use std::io::{BufRead, BufReader, Read};
+    let mut reader = BufReader::new(fs::File::open(path)?);
+    let mut complete = 0u64;
+    loop {
+        let mut line = Vec::new();
+        let read = match max_line {
+            Some(limit) => reader
+                .by_ref()
+                .take(limit as u64 + 1)
+                .read_until(b'\n', &mut line)?,
+            None => reader.read_until(b'\n', &mut line)?,
+        };
+        if read == 0 {
+            break;
+        }
+        if max_line.is_some_and(|limit| line.len() > limit) {
+            return Err(limit_error.into());
+        }
+        if !line.ends_with(b"\n") {
+            OpenOptions::new()
+                .write(true)
+                .open(path)?
+                .set_len(complete)?;
+            break;
+        }
+        visit(&line)?;
+        complete += line.len() as u64;
+    }
+    Ok(())
+}
+
+pub(crate) fn read_regular_file(
+    path: &Path,
+    limit: u64,
+    not_file_error: &str,
+    too_large_error: &str,
+    grew_error: &str,
+) -> Result<Vec<u8>> {
+    use std::io::Read;
+    // Nonblocking open prevents a raced FIFO replacement from hanging the daemon.
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(not_file_error.into());
+    }
+    if metadata.len() > limit {
+        return Err(too_large_error.into());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(grew_error.into());
+    }
+    Ok(bytes)
+}
+
 impl State {
     pub fn directory(&self) -> &Path {
         &self.directory
@@ -183,5 +279,60 @@ impl State {
             .into_iter()
             .filter(|p| p.key != self.public_key() && !p.removed)
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persistence_helpers_replace_recover_and_bound() {
+        let root = std::env::temp_dir().join(format!("boxen-state-test-{}", random_hex().unwrap()));
+        private_dir(&root).unwrap();
+
+        let target = root.join("item.json");
+        replace_file(&target, b"{\"v\":1}").unwrap();
+        replace_file(&target, b"{\"v\":2}").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"{\"v\":2}");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+
+        let log = root.join("events.jsonl");
+        append_jsonl(&log, "{\"n\":1}").unwrap();
+        append_jsonl(&log, "{\"n\":2}").unwrap();
+        OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .unwrap()
+            .write_all(b"{\"n\":3")
+            .unwrap();
+        let mut seen = Vec::new();
+        read_jsonl_recover(&log, Some(64), "too long", |line| {
+            let v: serde_json::Value = serde_json::from_slice(line)?;
+            seen.push(v["n"].as_u64().unwrap());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, vec![1, 2]);
+        assert_eq!(fs::read(&log).unwrap(), b"{\"n\":1}\n{\"n\":2}\n");
+
+        assert!(
+            read_regular_file(&target, 3, "not file", "too large", "grew")
+                .unwrap_err()
+                .to_string()
+                .contains("too large")
+        );
+        assert!(
+            read_regular_file(&root, 64, "not file", "too large", "grew")
+                .unwrap_err()
+                .to_string()
+                .contains("not file")
+        );
+        assert_eq!(
+            read_regular_file(&target, 64, "not file", "too large", "grew").unwrap(),
+            b"{\"v\":2}"
+        );
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

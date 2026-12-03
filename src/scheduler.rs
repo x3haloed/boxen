@@ -199,22 +199,9 @@ impl Schedules {
             }
             let loaded = (|| -> Result<Stored> {
                 let mut stored = None;
-                let mut sequence = 0;
-                let mut complete = 0;
-                let mut reader = BufReader::new(fs::File::open(&path)?);
-                loop {
-                    let mut bytes = Vec::new();
-                    if reader.read_until(b'\n', &mut bytes)? == 0 {
-                        break;
-                    }
-                    if !bytes.ends_with(b"\n") {
-                        OpenOptions::new()
-                            .write(true)
-                            .open(&path)?
-                            .set_len(complete)?;
-                        break;
-                    }
-                    let e: Value = serde_json::from_slice(&bytes)?;
+                let mut sequence = 0u64;
+                state::read_jsonl_recover(&path, None, "", |bytes| {
+                    let e: Value = serde_json::from_slice(bytes)?;
                     if sequence == 0 && e["kind"] == "timer_checkpoint" {
                         sequence = e["seq"]
                             .as_u64()
@@ -245,9 +232,9 @@ impl Schedules {
                     {
                         return Err("schedule record identity or revision mismatch".into());
                     }
-                    complete += bytes.len() as u64;
                     stored = Some(next);
-                }
+                    Ok(())
+                })?;
                 stored.ok_or_else(|| "empty schedule journal".into())
             })();
             match loaded {
@@ -314,17 +301,9 @@ impl Schedules {
                 checkpoint["kind"] = json!("timer_checkpoint");
                 checkpoint["detail"] =
                     json!({"earlier_timer_records_coalesced":true,"latest_operation":kind});
-                let tmp = path.with_extension("pending");
-                if tmp.exists() {
-                    fs::remove_file(&tmp)?;
-                }
                 let mut encoded = serde_json::to_vec(&checkpoint)?;
                 encoded.push(b'\n');
-                state::write_new(&tmp, &encoded)?;
-                if let Err(error) = fs::rename(&tmp, &path) {
-                    let _ = fs::remove_file(tmp);
-                    return Err(error.into());
-                }
+                state::replace_file(&path, &encoded)?;
             } else {
                 let mut file = options.open(path)?;
                 file.write_all(&bytes)?;

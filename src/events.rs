@@ -228,19 +228,9 @@ impl Events {
         if bytes.len() > 4 * 1024 * 1024 {
             return Err("observation storage exceeds its 4 MiB bound".into());
         }
-        let tmp = self.path.with_extension("pending");
-        let result = (|| -> Result<()> {
-            if tmp.exists() {
-                fs::remove_file(&tmp)?;
-            }
-            state::write_new(&tmp, &bytes)?;
-            fs::rename(&tmp, &self.path)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp);
+        if let Err(error) = state::replace_file(&self.path, &bytes) {
             inner.unavailable=Some("Observation storage failed; original evidence is preserved and other workloads continue. Reload after storage repair reconciles accepted input.".into());
-            result?;
+            return Err(error);
         }
         logging::record(
             Level::Debug,

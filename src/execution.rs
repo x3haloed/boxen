@@ -178,6 +178,13 @@ impl Execution {
         })
     }
 
+    pub(crate) fn require_desktop_session(&self, message: &str) -> Result<()> {
+        if self.desktop_available == Some(false) && self.mode == Mode::UserSession {
+            return Err(message.into());
+        }
+        Ok(())
+    }
+
     pub fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
         if self.mode != Mode::UserSession || self.platform != "macos" {
             return Command::new(program);
