@@ -440,11 +440,6 @@ impl Residents {
         fields: &[String],
         has_history: bool,
     ) -> Result<Resident> {
-        if fields.is_empty() || fields.len() > crate::resident_definitions::FIELDS.len() {
-            return Err(
-                "manual definition application names a nonempty bounded set of fields".into(),
-            );
-        }
         let mut entries = self.entries.lock().unwrap();
         let prior = Self::authorized(&entries, owner, id)?;
         if prior.resident.revision != expected {
@@ -461,21 +456,7 @@ impl Residents {
         let mut stored = prior.clone();
         let mut value = serde_json::to_value(&stored.resident)?;
         let template = serde_json::to_value(&definition.spec)?;
-        let mut unique = std::collections::HashSet::new();
-        for field in fields {
-            if !crate::resident_definitions::FIELDS.contains(&field.as_str())
-                || !unique.insert(field)
-            {
-                return Err("manual application fields are unique resident template fields".into());
-            }
-            if has_history
-                && matches!(field.as_str(), "backend" | "cwd" | "model")
-                && value[field] != template[field]
-            {
-                return Err("backend, model and working directory remain pinned after the first accepted run; no backend conversation is implicitly reconstructed".into());
-            }
-            value[field] = template[field].clone();
-        }
+        crate::resident_definitions::apply_fields(&mut value, &template, fields, has_history)?;
         let mut resident: Resident = serde_json::from_value(value)?;
         resident.revision = resident
             .revision

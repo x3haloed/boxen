@@ -280,6 +280,15 @@ impl State {
             .filter(|p| p.key != self.public_key() && !p.removed)
             .collect())
     }
+    pub fn peer_address(&self, id: &str) -> Result<Option<String>> {
+        if id == self.public_key() {
+            return Ok(None);
+        }
+        let Ok(peer) = crate::network::member(self, id) else {
+            return Ok(None);
+        };
+        Ok((!peer.removed && !peer.address.is_empty()).then_some(peer.address))
+    }
 }
 
 #[cfg(test)]

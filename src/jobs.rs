@@ -1773,6 +1773,16 @@ struct ModelCatalogCache {
     models: Value,
 }
 
+struct RunLaunch {
+    spec: Spec,
+    backend: Backend,
+    automatic_cwd: bool,
+    run: Arc<Run>,
+    receiver: mpsc::Receiver<Control>,
+    history: History,
+    resume: Option<String>,
+}
+
 struct CatalogMeta {
     event: &'static str,
     busy_error: &'static str,
@@ -2135,88 +2145,6 @@ impl Jobs {
         }
         result
     }
-    fn payment_cooldown(
-        &self,
-        owner: &str,
-        thread: &str,
-        backend: &str,
-        model: &str,
-        time: u64,
-    ) -> Option<u64> {
-        const WINDOW_MS: u64 = 10 * 60_000;
-        const COOLDOWN_MS: u64 = 60_000;
-        if !crate::runtime::is_inference(backend) {
-            return None;
-        }
-        let mut latest = 0;
-        let mut previous = 0;
-        let mut completed = 0;
-        let cutoff = time.saturating_sub(WINDOW_MS + COOLDOWN_MS);
-        for run in self.thread_runs(thread) {
-            let inner = run.inner.lock().unwrap();
-            let record = &inner.snapshot.record;
-            if record.owner != owner
-                || record.spec.backend != backend
-                || record.spec.model != model
-                || inner.journal.last_at < cutoff
-            {
-                continue;
-            }
-            if inner.snapshot.status == "completed" {
-                completed = completed.max(inner.journal.last_at);
-            } else if let Some(at) = inner.journal.workload_payment_at
-                && at >= cutoff
-                && self
-                    .run_machine(&record.spec.id)
-                    .is_ok_and(|machine| machine == self.machine_id())
-            {
-                if at >= latest {
-                    previous = latest;
-                    latest = at;
-                } else {
-                    previous = previous.max(at);
-                }
-            }
-        }
-        let deadline = latest.saturating_add(COOLDOWN_MS);
-        (previous > completed && latest - previous <= WINDOW_MS && deadline > time)
-            .then_some(deadline)
-    }
-
-    fn automatic_payment_cooldown(
-        &self,
-        owner: &str,
-        target: &crate::scheduler::WorkloadTarget,
-        time: u64,
-    ) -> Option<u64> {
-        use crate::scheduler::WorkloadTarget;
-        match target {
-            WorkloadTarget::Resident { id } => {
-                let resident = self.residents.get(owner, id).ok()?;
-                self.payment_cooldown(owner, id, &resident.backend, &resident.model, time)
-            }
-            WorkloadTarget::Thread { id } => {
-                let spec = self.anonymous_thread_spec(owner, id).ok()?;
-                self.payment_cooldown(owner, id, &spec.backend, &spec.model, time)
-            }
-        }
-    }
-
-    fn report_payment_deferral(owner: &str, thread: &str, trigger: &str, until: u64) {
-        logging::record(
-            Level::Debug,
-            Target::Workload,
-            "inference.payment_cooldown_deferred",
-            Context {
-                peer_id: Some(owner),
-                thread_id: Some(thread),
-                ..Context::default()
-            },
-            || json!({"trigger":trigger,"retry_at_ms":until,"http_status":402}),
-            || Value::Null,
-        );
-    }
-
     fn thread_is_active(&self, owner: Option<&str>, thread: &str) -> bool {
         self.thread_runs(thread).into_iter().any(|run| {
             let inner = run.inner.lock().unwrap();
@@ -3259,16 +3187,19 @@ impl Jobs {
         self.validate_address(owner, address)?;
         Ok((owner.to_owned(), None))
     }
+    pub(crate) fn network_state(&self) -> Result<Arc<crate::state::State>> {
+        self.network
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| "machine network unavailable".into())
+    }
+
     pub(crate) fn route_network_address(
         &self,
         address: &Address,
     ) -> Result<(String, Option<String>)> {
-        let state = self
-            .network
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or("Machine network unavailable")?;
+        let state = self.network_state()?;
         crate::network::route(&state, self, address)
     }
 
@@ -4034,6 +3965,229 @@ impl Jobs {
         self.start_locked(owner, spec, None, None, after, Some(source))
     }
 
+    fn validate_submission(
+        &self,
+        owner: &str,
+        spec: &Spec,
+        activation_present: bool,
+        runs: &RunCatalog,
+    ) -> Result<(Option<Resident>, Backend, Option<thread_move::Move>, bool)> {
+        if spec.resident_id.is_some() && !activation_present {
+            return Err("identity-bearing agents receive mailbox messages; direct turn submission is unavailable".into());
+        }
+        let resident =
+            self.residents
+                .context(owner, &spec.thread_id, spec.resident_id.as_deref())?;
+        let automatic_cwd = resident.is_none() && spec.cwd.is_empty();
+        if let Some(r) = &resident
+            && (spec.cwd != r.cwd || spec.model != r.model || spec.backend != r.backend)
+        {
+            return Err("resident working directory and model are pinned to its definition".into());
+        }
+        if let Some(destination) = &spec.completion_handoff {
+            valid_id(&destination.machine_id)?;
+            valid_id(&destination.request_id)?;
+            if activation_present || destination.request_id == spec.id {
+                return Err("Handoff completion requires an anonymous request and a distinct destination run ID".into());
+            }
+            if destination.machine_id != self.machine_id() {
+                self.network
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .ok_or("Machine network unavailable for the required handoff")?
+                    .require_trust(&destination.machine_id)?;
+            }
+        }
+        let backend = Backend::parse(&spec.backend)?;
+        backend
+            .require(&spec.required_capabilities, resident.is_some())
+            .inspect_err(|error| {
+                logging::record(
+                    Level::Info,
+                    Target::Workload,
+                    "submission.capability_rejected",
+                    Context::run(&spec.id, &spec.thread_id, owner),
+                    || json!({"backend":spec.backend,"required_capabilities":spec.required_capabilities,"detail":error.to_string()}),
+                    || Value::Null,
+                );
+            })?;
+        match backend {
+            Backend::Claude if self.claude_path.is_none() => {
+                return Err("Claude Code is unavailable on the executing machine".into());
+            }
+            Backend::OpenRouter
+                if !activation_present || !spec.required_capabilities.is_empty() =>
+            {
+                self.inference.ready()?
+            }
+            Backend::ChatCompletions
+                if !activation_present || !spec.required_capabilities.is_empty() =>
+            {
+                self.chat_endpoints.get(&spec.backend).inspect_err(|_| {
+                    logging::record(
+                        Level::Info,
+                        Target::Workload,
+                        "submission.endpoint_unavailable",
+                        Context::run(&spec.id, &spec.thread_id, owner),
+                        || json!({"backend":spec.backend}),
+                        || Value::Null,
+                    );
+                })?;
+            }
+            _ => {}
+        }
+        if let Some(settings) = &spec.context {
+            settings.validate()?;
+            if !backend.is_inference() {
+                return Err("Boxen context policies apply to the built-in runtime; managed runtimes own their native compaction".into());
+            }
+        }
+        if !activation_present {
+            self.attachments.require(&spec.attachments)?;
+        }
+        if (spec.prompt.is_empty() && spec.attachments.is_empty()) || spec.prompt.len() > 256 * 1024
+        {
+            return Err("prompt must contain 1–262144 bytes".into());
+        }
+        let placement = self.placement(&spec.thread_id)?;
+        if let Some(moved) = &placement
+            && moved.target != self.machine_id()
+        {
+            return Err(format!("conversation execution moved to machine {}", moved.target).into());
+        }
+        if placement
+            .as_ref()
+            .is_some_and(|m| !runs.contains_key(m.head()))
+        {
+            return Err("accepted move history is unavailable".into());
+        }
+        Ok((resident, backend, placement, automatic_cwd))
+    }
+
+    fn spawn_run_worker(self: &Arc<Self>, launch: RunLaunch) {
+        let RunLaunch {
+            spec,
+            backend,
+            automatic_cwd,
+            run,
+            receiver,
+            history,
+            resume,
+        } = launch;
+        let session = (backend == Backend::Antigravity
+            && run.snapshot().record.resident.is_none())
+        .then(|| {
+            let session = Arc::new(crate::antigravity::SessionSlot::default());
+            self.antigravity_sessions
+                .lock()
+                .unwrap()
+                .insert(spec.thread_id.clone(), session.clone());
+            session
+        });
+        let binary = self.codex_path.clone();
+        let antigravity = self.antigravity_path.clone();
+        let claude = self.claude_path.clone();
+        let jobs = self.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<Option<RunOutcome>> {
+                if let Some(execution) = &run.snapshot().record.execution {
+                    execution.own_managed_path(&jobs.directory)?;
+                    for previous in &history.runs {
+                        let (directory, attachments) = {
+                            let inner = previous.inner.lock().unwrap();
+                            let spec = &inner.snapshot.record.spec;
+                            (jobs.directory.join(&spec.id), spec.attachments.clone())
+                        };
+                        jobs.attachments.prepare_execution(&attachments, execution)?;
+                        execution.own_run_history(&directory)?;
+                    }
+                    execution.own_run_history(&jobs.directory.join(&spec.id))?;
+                    run.diagnostic(Level::Info, "execution.storage_prepared",
+                        || json!({"account":execution.account,"uid":execution.uid,"prior_runs":history.runs.len(),"automatic_cwd":automatic_cwd}), || Value::Null);
+                    if !execution.prepare(&run)? {
+                        return Ok(Some(RunOutcome::Cancelled(
+                            "Cancelled while waiting for the execution session".into(),
+                        )));
+                    }
+                }
+                match backend {
+                    Backend::OpenRouter | Backend::ChatCompletions => crate::inference::execute(
+                        &spec,
+                        run.clone(),
+                        receiver,
+                        jobs.clone(),
+                        history,
+                    )
+                    .map(Some),
+                    Backend::Antigravity => crate::antigravity::execute(
+                        &antigravity,
+                        resume,
+                        run.clone(),
+                        receiver,
+                        jobs.clone(),
+                        history,
+                        session.as_deref(),
+                    ),
+                    Backend::Claude => crate::claude::execute(
+                        claude.as_deref().ok_or("Claude Code is unavailable")?,
+                        resume,
+                        run.clone(),
+                        receiver,
+                        jobs.clone(),
+                        history,
+                    )
+                    .map(Some),
+                    Backend::Codex => codex::execute(
+                        &binary,
+                        &spec,
+                        resume,
+                        run.clone(),
+                        receiver,
+                        jobs.clone(),
+                        history,
+                    )
+                    .map(Some),
+                }
+            })();
+            if let Some(session) = session {
+                let mut sessions = jobs.antigravity_sessions.lock().unwrap();
+                if sessions
+                    .get(&spec.thread_id)
+                    .is_some_and(|current| Arc::ptr_eq(current, &session))
+                {
+                    sessions.remove(&spec.thread_id);
+                }
+            }
+            let outcome = match result {
+                Ok(Some(outcome)) => outcome,
+                Ok(None) => return,
+                Err(error) => {
+                    run.diagnostic(
+                        Level::Error,
+                        "execution.failed",
+                        || json!({"error":error.to_string()}),
+                        || Value::Null,
+                    );
+                    if matches!(run.snapshot().status.as_str(), "running" | "waiting") {
+                        RunOutcome::Interrupted(error.to_string())
+                    } else {
+                        RunOutcome::Failed(error.to_string())
+                    }
+                }
+            };
+            if let Err(error) = run.settle(outcome) {
+                run.diagnostic(
+                    Level::Error,
+                    "execution.settlement_failed",
+                    || json!({"error":error.to_string()}),
+                    || Value::Null,
+                );
+            }
+            jobs.notify();
+        });
+    }
+
     fn start_locked(
         self: &Arc<Self>,
         owner: &str,
@@ -4077,90 +4231,8 @@ impl Jobs {
             }
             return Err("run id already exists with different input or owner".into());
         }
-        if spec.resident_id.is_some() && activation.is_none() {
-            return Err("identity-bearing agents receive mailbox messages; direct turn submission is unavailable".into());
-        }
-        let resident =
-            self.residents
-                .context(owner, &spec.thread_id, spec.resident_id.as_deref())?;
-        let automatic_cwd = resident.is_none() && spec.cwd.is_empty();
-        if let Some(r) = &resident
-            && (spec.cwd != r.cwd || spec.model != r.model || spec.backend != r.backend)
-        {
-            return Err("resident working directory and model are pinned to its definition".into());
-        }
-        if let Some(destination) = &spec.completion_handoff {
-            valid_id(&destination.machine_id)?;
-            valid_id(&destination.request_id)?;
-            if activation.is_some() || destination.request_id == spec.id {
-                return Err("Handoff completion requires an anonymous request and a distinct destination run ID".into());
-            }
-            if destination.machine_id != self.machine_id() {
-                self.network
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .ok_or("Machine network unavailable for the required handoff")?
-                    .require_trust(&destination.machine_id)?;
-            }
-        }
-        let backend = Backend::parse(&spec.backend)?;
-        backend.require(&spec.required_capabilities, resident.is_some()).inspect_err(|error| {
-            logging::record(Level::Info, Target::Workload, "submission.capability_rejected",
-                Context::run(&spec.id, &spec.thread_id, owner),
-                || json!({"backend":spec.backend,"required_capabilities":spec.required_capabilities,"detail":error.to_string()}),
-                || Value::Null);
-        })?;
-        match backend {
-            Backend::Claude if self.claude_path.is_none() => {
-                return Err("Claude Code is unavailable on the executing machine".into());
-            }
-            Backend::OpenRouter
-                if activation.is_none() || !spec.required_capabilities.is_empty() =>
-            {
-                self.inference.ready()?
-            }
-            Backend::ChatCompletions
-                if activation.is_none() || !spec.required_capabilities.is_empty() =>
-            {
-                self.chat_endpoints.get(&spec.backend).inspect_err(|_| {
-                    logging::record(
-                        Level::Info,
-                        Target::Workload,
-                        "submission.endpoint_unavailable",
-                        Context::run(&spec.id, &spec.thread_id, owner),
-                        || json!({"backend":spec.backend}),
-                        || Value::Null,
-                    );
-                })?;
-            }
-            _ => {}
-        }
-        if let Some(settings) = &spec.context {
-            settings.validate()?;
-            if !backend.is_inference() {
-                return Err("Boxen context policies apply to the built-in runtime; managed runtimes own their native compaction".into());
-            }
-        }
-        if activation.is_none() {
-            self.attachments.require(&spec.attachments)?;
-        }
-        if (spec.prompt.is_empty() && spec.attachments.is_empty()) || spec.prompt.len() > 256 * 1024
-        {
-            return Err("prompt must contain 1–262144 bytes".into());
-        }
-        let placement = self.placement(&spec.thread_id)?;
-        if let Some(moved) = &placement
-            && moved.target != self.machine_id()
-        {
-            return Err(format!("conversation execution moved to machine {}", moved.target).into());
-        }
-        if placement
-            .as_ref()
-            .is_some_and(|m| !runs.contains_key(m.head()))
-        {
-            return Err("accepted move history is unavailable".into());
-        }
+        let (resident, backend, placement, automatic_cwd) =
+            self.validate_submission(owner, &spec, activation.is_some(), &runs)?;
         submission_phase(owner, &spec, "directory_start", None);
         let requested_cwd = spec.cwd.clone();
         spec.cwd = self.resolve_working_directory(&spec.thread_id, &requested_cwd, false)?;
@@ -4453,115 +4525,14 @@ impl Jobs {
             });
             return Ok(snapshot);
         }
-        let session =
-            (backend == Backend::Antigravity && snapshot.record.resident.is_none()).then(|| {
-                let session = Arc::new(crate::antigravity::SessionSlot::default());
-                self.antigravity_sessions
-                    .lock()
-                    .unwrap()
-                    .insert(spec.thread_id.clone(), session.clone());
-                session
-            });
-        let binary = self.codex_path.clone();
-        let antigravity = self.antigravity_path.clone();
-        let claude = self.claude_path.clone();
-        let jobs = self.clone();
-        std::thread::spawn(move || {
-            let result = (|| -> Result<Option<RunOutcome>> {
-                if let Some(execution) = &run.snapshot().record.execution {
-                    execution.own_managed_path(&jobs.directory)?;
-                    for previous in &history.runs {
-                        let (directory, attachments) = {
-                            let inner = previous.inner.lock().unwrap();
-                            let spec = &inner.snapshot.record.spec;
-                            (jobs.directory.join(&spec.id), spec.attachments.clone())
-                        };
-                        jobs.attachments.prepare_execution(&attachments, execution)?;
-                        execution.own_run_history(&directory)?;
-                    }
-                    execution.own_run_history(&jobs.directory.join(&spec.id))?;
-                    run.diagnostic(Level::Info, "execution.storage_prepared",
-                        || json!({"account":execution.account,"uid":execution.uid,"prior_runs":history.runs.len(),"automatic_cwd":automatic_cwd}), || Value::Null);
-                    if !execution.prepare(&run)? {
-                        return Ok(Some(RunOutcome::Cancelled(
-                            "Cancelled while waiting for the execution session".into(),
-                        )));
-                    }
-                }
-                match backend {
-                    Backend::OpenRouter | Backend::ChatCompletions => crate::inference::execute(
-                        &spec,
-                        run.clone(),
-                        receiver,
-                        jobs.clone(),
-                        history,
-                    )
-                    .map(Some),
-                    Backend::Antigravity => crate::antigravity::execute(
-                        &antigravity,
-                        resume,
-                        run.clone(),
-                        receiver,
-                        jobs.clone(),
-                        history,
-                        session.as_deref(),
-                    ),
-                    Backend::Claude => crate::claude::execute(
-                        claude.as_deref().ok_or("Claude Code is unavailable")?,
-                        resume,
-                        run.clone(),
-                        receiver,
-                        jobs.clone(),
-                        history,
-                    )
-                    .map(Some),
-                    Backend::Codex => codex::execute(
-                        &binary,
-                        &spec,
-                        resume,
-                        run.clone(),
-                        receiver,
-                        jobs.clone(),
-                        history,
-                    )
-                    .map(Some),
-                }
-            })();
-            if let Some(session) = session {
-                let mut sessions = jobs.antigravity_sessions.lock().unwrap();
-                if sessions
-                    .get(&spec.thread_id)
-                    .is_some_and(|current| Arc::ptr_eq(current, &session))
-                {
-                    sessions.remove(&spec.thread_id);
-                }
-            }
-            let outcome = match result {
-                Ok(Some(outcome)) => outcome,
-                Ok(None) => return,
-                Err(error) => {
-                    run.diagnostic(
-                        Level::Error,
-                        "execution.failed",
-                        || json!({"error":error.to_string()}),
-                        || Value::Null,
-                    );
-                    if matches!(run.snapshot().status.as_str(), "running" | "waiting") {
-                        RunOutcome::Interrupted(error.to_string())
-                    } else {
-                        RunOutcome::Failed(error.to_string())
-                    }
-                }
-            };
-            if let Err(error) = run.settle(outcome) {
-                run.diagnostic(
-                    Level::Error,
-                    "execution.settlement_failed",
-                    || json!({"error":error.to_string()}),
-                    || Value::Null,
-                );
-            }
-            jobs.notify();
+        self.spawn_run_worker(RunLaunch {
+            spec,
+            backend,
+            automatic_cwd,
+            run,
+            receiver,
+            history,
+            resume,
         });
         Ok(snapshot)
     }

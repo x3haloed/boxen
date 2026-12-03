@@ -120,6 +120,88 @@ pub(crate) fn context(runs: &[Arc<Run>]) -> Result<String> {
     ))
 }
 impl Jobs {
+    pub(crate) fn payment_cooldown(
+        &self,
+        owner: &str,
+        thread: &str,
+        backend: &str,
+        model: &str,
+        time: u64,
+    ) -> Option<u64> {
+        const WINDOW_MS: u64 = 10 * 60_000;
+        const COOLDOWN_MS: u64 = 60_000;
+        if !crate::runtime::is_inference(backend) {
+            return None;
+        }
+        let mut latest = 0;
+        let mut previous = 0;
+        let mut completed = 0;
+        let cutoff = time.saturating_sub(WINDOW_MS + COOLDOWN_MS);
+        for run in self.thread_runs(thread) {
+            let inner = run.inner.lock().unwrap();
+            let record = &inner.snapshot.record;
+            if record.owner != owner
+                || record.spec.backend != backend
+                || record.spec.model != model
+                || inner.journal.last_at < cutoff
+            {
+                continue;
+            }
+            if inner.snapshot.status == "completed" {
+                completed = completed.max(inner.journal.last_at);
+            } else if let Some(at) = inner.journal.workload_payment_at
+                && at >= cutoff
+                && self
+                    .run_machine(&record.spec.id)
+                    .is_ok_and(|machine| machine == self.machine_id())
+            {
+                if at >= latest {
+                    previous = latest;
+                    latest = at;
+                } else {
+                    previous = previous.max(at);
+                }
+            }
+        }
+        let deadline = latest.saturating_add(COOLDOWN_MS);
+        (previous > completed && latest - previous <= WINDOW_MS && deadline > time)
+            .then_some(deadline)
+    }
+
+    pub(crate) fn automatic_payment_cooldown(
+        &self,
+        owner: &str,
+        target: &crate::scheduler::WorkloadTarget,
+        time: u64,
+    ) -> Option<u64> {
+        use crate::scheduler::WorkloadTarget;
+        match target {
+            WorkloadTarget::Resident { id } => {
+                let resident = self.residents.get(owner, id).ok()?;
+                self.payment_cooldown(owner, id, &resident.backend, &resident.model, time)
+            }
+            WorkloadTarget::Thread { id } => {
+                let spec = self.anonymous_thread_spec(owner, id).ok()?;
+                self.payment_cooldown(owner, id, &spec.backend, &spec.model, time)
+            }
+        }
+    }
+
+    pub(crate) fn report_payment_deferral(owner: &str, thread: &str, trigger: &str, until: u64) {
+        logging::record(
+            Level::Debug,
+            Target::Workload,
+            "inference.payment_cooldown_deferred",
+            Context {
+                peer_id: Some(owner),
+                thread_id: Some(thread),
+                ..Context::default()
+            },
+            || json!({"trigger":trigger,"retry_at_ms":until,"http_status":402}),
+            || Value::Null,
+        );
+    }
+
     pub fn inference_health(&self, actor: &str, offset: usize) -> Result<Value> {
         let mut runs = Vec::new();
         let mut thread_owners = BTreeMap::new();

@@ -559,16 +559,11 @@ fn deliver(
     let mut transport_failed = false;
     let result = (|| -> Result<Value> {
         state.require_trust(destination)?;
-        let peer = state
-            .peers()?
-            .into_iter()
-            .find(|p| p.key == destination)
-            .ok_or("destination is no longer a member")?;
-        if peer.address.is_empty() {
-            return Err("destination endpoint is not known".into());
-        }
+        let address = state
+            .peer_address(destination)?
+            .ok_or("destination endpoint is not known")?;
         let mut request = |request| {
-            crate::protocol::request(state, &peer.address, destination, request)
+            crate::protocol::request(state, &address, destination, request)
                 .inspect_err(|e| transport_failed = !e.is::<crate::protocol::Rejected>())
         };
         jobs.attachments

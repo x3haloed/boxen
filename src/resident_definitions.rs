@@ -23,6 +23,7 @@ pub const FIELDS: &[&str] = &[
     "cwd",
     "model",
     "context",
+    "reasoning_effort",
     "quota_bytes",
     "auto_activate",
 ];
@@ -69,11 +70,36 @@ pub fn patched(spec: &Create, patch: &serde_json::Map<String, Value>) -> Result<
     let mut value = serde_json::to_value(spec)?;
     for (key, v) in patch {
         if !FIELDS.contains(&key.as_str()) {
-            return Err("resident template fields are name, identity, memory, backend, cwd, model, context, quota_bytes and auto_activate".into());
+            return Err("resident template fields are name, identity, memory, backend, cwd, model, context, reasoning_effort, quota_bytes and auto_activate".into());
         }
         value[key] = v.clone();
     }
     Ok(serde_json::from_value(value)?)
+}
+
+pub fn apply_fields(
+    target: &mut Value,
+    template: &Value,
+    fields: &[String],
+    has_history: bool,
+) -> Result<()> {
+    if fields.is_empty() || fields.len() > FIELDS.len() {
+        return Err("manual definition application names a nonempty bounded set of fields".into());
+    }
+    let mut unique = std::collections::HashSet::new();
+    for field in fields {
+        if !FIELDS.contains(&field.as_str()) || !unique.insert(field) {
+            return Err("manual application fields are unique resident template fields".into());
+        }
+        if has_history
+            && matches!(field.as_str(), "backend" | "cwd" | "model")
+            && target[field] != template[field]
+        {
+            return Err("backend, model and working directory remain pinned after the first accepted run; no backend conversation is implicitly reconstructed".into());
+        }
+        target[field] = template[field].clone();
+    }
+    Ok(())
 }
 impl Definitions {
     pub fn open(directory: PathBuf, machine: String) -> Self {
@@ -356,4 +382,35 @@ fn record(owner: &str, r: &Revision, event: &'static str) {
         || json!({"definition_id":r.spec.id,"revision":r.revision}),
         || Value::Null,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn definition_fields_include_reasoning_effort_for_patch_and_apply() {
+        let spec = Create {
+            id: state::random_hex().unwrap(),
+            name: "Analyst".into(),
+            identity: "Identity".into(),
+            memory: "Memory".into(),
+            backend: "codex".into(),
+            cwd: "/tmp".into(),
+            model: "gpt-5".into(),
+            context: Default::default(),
+            reasoning_effort: Some("medium".into()),
+            quota_bytes: 65536,
+            auto_activate: false,
+        };
+        let mut patch = serde_json::Map::new();
+        patch.insert("reasoning_effort".into(), json!("high"));
+        let updated = patched(&spec, &patch).unwrap();
+        assert_eq!(updated.reasoning_effort.as_deref(), Some("high"));
+
+        let mut target = serde_json::to_value(&spec).unwrap();
+        let template = serde_json::to_value(&updated).unwrap();
+        apply_fields(&mut target, &template, &["reasoning_effort".into()], true).unwrap();
+        assert_eq!(target["reasoning_effort"], json!("high"));
+    }
 }

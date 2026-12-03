@@ -196,18 +196,10 @@ impl Jobs {
         let file: Attachment = if machine == self.machine_id() {
             serde_json::from_value(self.offer_workspace_file(&offer)?)?
         } else {
-            let network = self
-                .network
-                .lock()
-                .unwrap()
-                .clone()
-                .ok_or("machine network unavailable")?;
+            let network = self.network_state()?;
             let address = network
-                .peers()?
-                .into_iter()
-                .find(|p| p.key == machine && !p.address.is_empty())
-                .ok_or("historical machine address is unavailable")?
-                .address;
+                .peer_address(&machine)?
+                .ok_or("historical machine address is unavailable")?;
             let receive = |request| crate::protocol::request(&network, &address, &machine, request);
             let file: Attachment = serde_json::from_value(receive(offer)?)?;
             self.attachments.receive(&file, receive)?;

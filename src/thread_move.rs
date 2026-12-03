@@ -225,20 +225,11 @@ impl Jobs {
         for key in [id, thread, target, head] {
             valid_id(key)?;
         }
-        let network = self
-            .network
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or("machine network unavailable")?;
+        let network = self.network_state()?;
         let peer_address;
         let address = if address.is_empty() {
             peer_address = network
-                .peers()?
-                .into_iter()
-                .find(|p| p.key == target)
-                .map(|p| p.address)
-                .filter(|a| !a.is_empty())
+                .peer_address(target)?
                 .ok_or("Move could not be prepared: destination machine address is unavailable")?;
             &peer_address
         } else {
