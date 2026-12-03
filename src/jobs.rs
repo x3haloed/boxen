@@ -1283,6 +1283,14 @@ impl Run {
         );
         Ok((events, inner.snapshot.clone()))
     }
+    pub fn watch_batch(&self, after: &mut u64) -> Result<(Value, bool)> {
+        let (events, snapshot) = self.batch(*after, true)?;
+        if let Some(last) = events.last() {
+            *after = last.seq;
+        }
+        let done = terminal(&snapshot.status) && *after == snapshot.last_seq;
+        Ok((json!({"events":events,"snapshot":snapshot,"done":done}), done))
+    }
     pub(crate) fn response_progress(
         &self,
         kind: &str,
@@ -3586,24 +3594,6 @@ impl Jobs {
             return Err("thread identity has conflicting historical namespaces".into());
         }
         Ok(owners.into_iter().next())
-    }
-    pub fn owners(&self) -> Vec<String> {
-        let mut owners: std::collections::BTreeSet<String> =
-            self.residents.all().into_iter().map(|r| r.owner).collect();
-        owners.insert(self.machine_id().into());
-        owners.extend(
-            self.runs
-                .lock()
-                .unwrap()
-                .values()
-                .map(|r| r.inner.lock().unwrap().snapshot.record.owner.clone()),
-        );
-        owners.extend(self.definitions.owners());
-        owners.extend(self.connectors.owners());
-        owners.extend(self.mailboxes.owners());
-        owners.extend(self.schedules.owners());
-        owners.extend(self.observations.owners());
-        owners.into_iter().collect()
     }
     pub fn list(&self, owner: &str) -> Vec<Snapshot> {
         let mut records: Vec<_> = self

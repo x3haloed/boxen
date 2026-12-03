@@ -223,6 +223,14 @@ impl Subscription {
             }
         }
     }
+    pub fn next_batch(&self, timeout: Duration) -> (Value, bool) {
+        let (records, done) = match self.read(timeout) {
+            Delivery::Record(record) => (vec![record], false),
+            Delivery::Idle => (vec![], false),
+            Delivery::End => (vec![], true),
+        };
+        (json!({"records":records,"done":done}), done)
+    }
 }
 impl Drop for Subscription {
     fn drop(&mut self) {

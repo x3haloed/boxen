@@ -1,8 +1,8 @@
 use crate::{
     Result,
     infrastructure::{self, Attempt},
-    jobs::{Control, Jobs, Spec},
-    logging::{self, Context, Delivery, Filter, Level, Target},
+    jobs::Jobs,
+    logging::{self, Context, Filter, Level, Target},
     state::{self, State},
 };
 use serde::{Deserialize, Serialize};
@@ -531,288 +531,6 @@ pub fn ping(state: &State, address: &str, expected: &str, message: &str) -> Resu
     }
     Ok(reply)
 }
-pub fn operation(jobs: &Arc<Jobs>, owner: &str, request: &Value) -> Result<Value> {
-    logging::record(
-        Level::Debug,
-        Target::Daemon,
-        "operation.requested",
-        Context::peer(owner),
-        || json!({"op":request["op"]}),
-        || Value::Null,
-    );
-    let outcome = (|| -> Result<Value> {
-        match request["op"].as_str().unwrap_or("") {
-            "attachment" => {
-                let result = jobs.attachments.operation(request);
-                logging::record(
-                    if result.is_ok() {
-                        Level::Debug
-                    } else {
-                        Level::Warn
-                    },
-                    Target::State,
-                    "attachment.operation",
-                    Context::peer(owner),
-                    || json!({"action":request["action"],"digest":request["file"]["digest"],"offset":request["offset"],"complete":result.as_ref().ok().and_then(|v| v["complete"].as_bool())}),
-                    || Value::Null,
-                );
-                result
-            }
-            "log_status" => Ok(logging::global()?.status()),
-            "log_off" => {
-                logging::global()?.off();
-                Ok(logging::global()?.status())
-            }
-            "log_file" => {
-                let logger = logging::global()?;
-                logger.file(
-                    request["path"].as_str().ok_or("log path required")?,
-                    serde_json::from_value::<Filter>(
-                        request.get("filter").cloned().unwrap_or(json!({})),
-                    )?,
-                )?;
-                logging::record(
-                    Level::Info,
-                    Target::Daemon,
-                    "logging.file_enabled",
-                    Context::peer(owner),
-                    || json!({"path":request["path"]}),
-                    || Value::Null,
-                );
-                Ok(logger.status())
-            }
-            "start" | "start_checked" | "start_until_handoff" => {
-                let spec = serde_json::from_value::<Spec>(request["spec"].clone())?;
-                let expected = spec.start_operation();
-                if request["op"] != expected {
-                    return Err(format!("The selected requirements use {expected}").into());
-                }
-                Ok(serde_json::to_value(
-                    jobs.start_after(
-                        owner,
-                        spec,
-                        request
-                            .get("after")
-                            .map(|v| v.as_str().ok_or("after must be a run ID"))
-                            .transpose()?,
-                    )?,
-                )?)
-            }
-            "thread_reasoning" => jobs.thread_reasoning(
-                owner,
-                request["id"].as_str().ok_or("thread id required")?,
-                request
-                    .get("patch")
-                    .map(|v| serde_json::from_value(v.clone()))
-                    .transpose()?,
-            ),
-            "context" => jobs.context_operation(
-                owner,
-                request["thread_id"].as_str().ok_or("thread_id required")?,
-                request["args"].clone(),
-            ),
-            "events" => jobs.event_operation(owner, request["args"].clone()),
-            "schedule" => jobs.schedule_operation(owner, request["args"].clone()),
-            "runtime_info" => match request.get("run_id") {
-                Some(id) => {
-                    jobs.run_runtime_info(owner, id.as_str().ok_or("run_id must be a run ID")?)
-                }
-                None => Ok(jobs.runtime_info()),
-            },
-            "codex_models" => jobs.codex_models(owner),
-            "antigravity_models" => jobs.antigravity_models(owner),
-            "claude_models" => jobs.claude_models(owner),
-            "messaging" => crate::messaging::operation(
-                jobs,
-                owner,
-                None,
-                request["args"].clone(),
-                format!(
-                    "client-messaging:{owner}:{}",
-                    request["args"]["id"].as_str().unwrap_or("")
-                ),
-            ),
-            "mailbox_status" => Ok(jobs.mailboxes.status()),
-            "mailbox_send" => {
-                let client = request["client_id"].as_str().ok_or("client_id required")?;
-                crate::jobs::valid_id(client)?;
-                let spec: crate::mailbox::Send =
-                    serde_json::from_value(request["message"].clone())?;
-                let source = format!("client:{owner}:{client}:{}", spec.id);
-                let message = jobs.send_mail(
-                    owner,
-                    crate::mailbox::Address::Client {
-                        machine: owner.into(),
-                        id: client.into(),
-                    },
-                    spec,
-                    source,
-                )?;
-                crate::messaging::legacy_send_result(jobs, &message)
-            }
-            "resident_inbox" => jobs.inbox(
-                owner,
-                crate::mailbox::Address::Resident {
-                    id: request["id"].as_str().ok_or("resident id required")?.into(),
-                },
-                request["after"].as_u64().unwrap_or(0),
-            ),
-            "client_inbox" => jobs.inbox(
-                owner,
-                crate::mailbox::Address::Client {
-                    machine: owner.into(),
-                    id: request["client_id"]
-                        .as_str()
-                        .ok_or("client id required")?
-                        .into(),
-                },
-                request["after"].as_u64().unwrap_or(0),
-            ),
-            "inference_health" => {
-                jobs.inference_health(owner, request["offset"].as_u64().unwrap_or(0) as usize)
-            }
-            "inference_resume" => Ok(serde_json::to_value(
-                jobs.resume_inference(
-                    owner,
-                    request["failed_run_id"]
-                        .as_str()
-                        .ok_or("failed_run_id required")?,
-                    request["id"].as_str().ok_or("id required")?.into(),
-                )?,
-            )?),
-            "resident_activate" | "resident_activate_checked" => {
-                let requirements =
-                    crate::runtime::requirements(request.get("required_capabilities"))?;
-                let checked = request["op"] == "resident_activate_checked";
-                let has_requirements = !requirements.is_empty();
-                if checked != has_requirements {
-                    return Err("Activation with capability requirements uses resident_activate_checked and a nonempty required_capabilities set".into());
-                }
-                Ok(serde_json::to_value(
-                    jobs.activate(
-                        owner,
-                        request["id"].as_str().ok_or("resident id required")?,
-                        request["activation_id"]
-                            .as_str()
-                            .ok_or("activation_id required")?
-                            .into(),
-                        request["directions"].as_str().unwrap_or("").into(),
-                        requirements,
-                    )?,
-                )?)
-            }
-            "thread_result" => {
-                jobs.thread_result(owner, request["id"].as_str().ok_or("run id required")?)
-            }
-            "resident_definition" => jobs.definition_operation(owner, request["args"].clone()),
-            "resident_issues" => Ok(json!(jobs.residents.issues())),
-            "resident_create" => Ok(jobs
-                .create_resident(owner, serde_json::from_value(request["spec"].clone())?)?
-                .value()),
-            "resident_promote" => Ok(jobs
-                .promote(owner, serde_json::from_value(request["spec"].clone())?)?
-                .value()),
-            "resident_list" => Ok(json!(
-                jobs.residents
-                    .list(owner)
-                    .iter()
-                    .map(|r| r.value())
-                    .collect::<Vec<_>>()
-            )),
-            "resident_get" => Ok(jobs
-                .residents
-                .get(owner, request["id"].as_str().ok_or("resident id required")?)?
-                .value()),
-            "resident_update" => {
-                let resident = jobs.update_resident(
-                    owner,
-                    request["id"].as_str().ok_or("resident id required")?,
-                    serde_json::from_value(request["patch"].clone())?,
-                )?;
-                Ok(resident.value())
-            }
-            "thread_activity" => {
-                jobs.thread_activity(owner, request["id"].as_str().ok_or("thread id required")?)
-            }
-            "list" => {
-                let resident = request
-                    .get("resident_id")
-                    .map(|v| v.as_str().ok_or("resident_id is a string"))
-                    .transpose()?;
-                if let Some(id) = resident {
-                    jobs.residents.get(owner, id)?;
-                }
-                Ok(serde_json::to_value(
-                    jobs.list(owner)
-                        .into_iter()
-                        .filter(|s| {
-                            resident
-                                .is_none_or(|id| s.record.spec.resident_id.as_deref() == Some(id))
-                        })
-                        .collect::<Vec<_>>(),
-                )?)
-            }
-            "transcript_import" => Ok(serde_json::to_value(
-                jobs.import_transcript(owner, serde_json::from_value(request["spec"].clone())?)?,
-            )?),
-            "thread_import" => Ok(serde_json::to_value(
-                jobs.import_native(owner, serde_json::from_value(request["spec"].clone())?)?,
-            )?),
-            "get" => Ok(serde_json::to_value(
-                jobs.get(owner, request["id"].as_str().ok_or("run id required")?)?
-                    .snapshot(),
-            )?),
-            "control" => {
-                let run = jobs.get(owner, request["id"].as_str().ok_or("run id required")?)?;
-                let mut action: Control = serde_json::from_value(request["action"].clone())?;
-                if let Control::Steer {
-                    attachments,
-                    file_context,
-                    ..
-                } = &mut action
-                {
-                    jobs.attachments.require(attachments)?;
-                    if let Some(execution) = &run.snapshot().record.execution {
-                        jobs.attachments.prepare_execution(attachments, execution)?;
-                        run.diagnostic(
-                            Level::Debug,
-                            "execution.attachments_prepared",
-                            || json!({"account":execution.account,"attachments":attachments.len()}),
-                            || Value::Null,
-                        );
-                    }
-                    *file_context = jobs.attachments.context(attachments);
-                }
-                run.control(action)?;
-                Ok(json!({"accepted":true}))
-            }
-            _ => Err("unknown peer operation".into()),
-        }
-    })();
-    logging::record(
-        if outcome.is_ok() {
-            Level::Debug
-        } else {
-            Level::Warn
-        },
-        Target::Daemon,
-        if outcome.is_ok() {
-            "operation.completed"
-        } else {
-            "operation.rejected"
-        },
-        Context {
-            peer_id: Some(owner),
-            run_id: request["id"]
-                .as_str()
-                .or_else(|| request["spec"]["id"].as_str()),
-            ..Context::default()
-        },
-        || json!({"op":request["op"],"error":outcome.as_ref().err().map(|e|e.to_string())}),
-        || Value::Null,
-    );
-    outcome
-}
 fn handle(stream: TcpStream, state: &State, jobs: Option<&Arc<Jobs>>) -> Result<()> {
     let connection_id = next_connection();
     let outcome = handle_inner(stream, state, jobs, connection_id);
@@ -901,12 +619,8 @@ fn handle_inner(
             session.send(&json!({"records":[],"done":false,"session":logging::global()?.status()["session_id"]}))?;
             loop {
                 state.require_trust(&remote)?;
-                let (records, done) = match subscription.read(Duration::from_secs(1)) {
-                    Delivery::Record(record) => (vec![record], false),
-                    Delivery::Idle => (vec![], false),
-                    Delivery::End => (vec![], true),
-                };
-                session.send(&json!({"records":records,"done":done}))?;
+                let (batch, done) = subscription.next_batch(Duration::from_secs(1));
+                session.send(&batch)?;
                 if done {
                     break;
                 }
@@ -967,13 +681,8 @@ fn handle_inner(
                 let mut after = request["after"].as_u64().unwrap_or(0);
                 loop {
                     state.require_trust(&remote)?;
-                    let (events, snapshot) = run.batch(after, true)?;
-                    if let Some(last) = events.last() {
-                        after = last.seq;
-                    }
-                    let done =
-                        crate::jobs::terminal(&snapshot.status) && after == snapshot.last_seq;
-                    session.send(&json!({"events":events,"snapshot":snapshot,"done":done}))?;
+                    let (batch, done) = run.watch_batch(&mut after)?;
+                    session.send(&batch)?;
                     if done {
                         break;
                     }

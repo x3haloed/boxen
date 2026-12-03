@@ -1,4 +1,4 @@
-use crate::logging::{self, Context, Delivery, Filter, Level, Target};
+use crate::logging::{self, Context, Filter, Level, Target};
 use crate::{Result, jobs::Jobs, protocol, state::State};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -279,16 +279,11 @@ fn handle(
                     Err(error) => json!({"error":error.to_string()}),
                 }
             } else {
-                let (records, done) = match local_subscription
+                local_subscription
                     .as_ref()
                     .ok_or("missing log subscription")?
-                    .read(Duration::from_secs(1))
-                {
-                    Delivery::Record(record) => (vec![record], false),
-                    Delivery::Idle => (vec![], false),
-                    Delivery::End => (vec![], true),
-                };
-                json!({"records":records,"done":done})
+                    .next_batch(Duration::from_secs(1))
+                    .0
             };
             let mut bytes = serde_json::to_vec(&batch)?;
             bytes.push(b'\n');
@@ -378,12 +373,7 @@ fn handle(
                 }
             } else {
                 let run = local_run.as_ref().ok_or("local run not available")?;
-                let (events, snapshot) = run.batch(after, true)?;
-                if let Some(last) = events.last() {
-                    after = last.seq;
-                }
-                let done = crate::jobs::terminal(&snapshot.status) && after == snapshot.last_seq;
-                json!({"events":events,"snapshot":snapshot,"done":done})
+                run.watch_batch(&mut after)?.0
             };
             let mut bytes = serde_json::to_vec(&batch)?;
             bytes.push(b'\n');

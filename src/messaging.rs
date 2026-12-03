@@ -136,13 +136,12 @@ pub struct Connectors {
     unavailable: bool,
 }
 impl Connectors {
-    pub fn owners(&self) -> Vec<String> {
+    pub fn owner_of(&self, id: &str) -> Option<String> {
         self.inner
             .lock()
             .unwrap()
-            .values()
+            .get(id)
             .map(|r| r.owner.clone())
-            .collect()
     }
 
     pub fn open(directory: PathBuf) -> Result<Self> {
@@ -291,16 +290,23 @@ impl Connectors {
         }
         Ok(value)
     }
-    pub fn list(&self, owner: &str, resident: Option<&str>) -> Vec<Instance> {
+    fn list_scoped(&self, owner: Option<&str>, resident: Option<&str>) -> Vec<Instance> {
         self.inner
             .lock()
             .unwrap()
             .values()
             .filter(|i| {
-                i.owner == owner && resident.is_none_or(|r| i.residents().iter().any(|id| id == r))
+                owner.is_none_or(|o| i.owner == o)
+                    && resident.is_none_or(|r| i.residents().iter().any(|id| id == r))
             })
             .cloned()
             .collect()
+    }
+    pub fn list(&self, owner: &str, resident: Option<&str>) -> Vec<Instance> {
+        self.list_scoped(Some(owner), resident)
+    }
+    pub fn list_all(&self) -> Vec<Instance> {
+        self.list_scoped(None, None)
     }
     pub(crate) fn local_runner_instance(&self, id: &str) -> Result<Instance> {
         self.inner
@@ -732,17 +738,7 @@ pub fn operation(
                 )?;
                 Ok(json!({"revision":next.revision,"attention":next.attention(target)}))
             }
-            "list" => {
-                let mut instances = vec![
-                    json!({"id":"boxen","provider":"boxen","capabilities":["receive","send","replies","subjects"],"account":owner}),
-                ];
-                for i in jobs.connectors.list(owner, resident) {
-                    instances.push(json!({"id":i.definition.id,"name":i.definition.name,"provider":i.definition.provider,"account":i.definition.account,"enabled":i.definition.enabled,"health":jobs.connectors.health(&i.definition.id),"bindings":i.definition.bindings.iter().filter(|b|resident.is_none_or(|r|b.resident==r)).collect::<Vec<_>>(),"capabilities":i.definition.capabilities,"tools":crate::message_service::tools(&i)}));
-                }
-                Ok(
-                    json!({"instances":instances,"issues":if resident.is_none(){json!(jobs.connectors.issues)}else{json!([])}}),
-                )
-            }
+            "list" => Ok(list_instances(jobs, owner, Some(owner), resident)),
             "inbox" => {
                 let a = if let Some(r) = resident {
                     Address::Resident { id: r.into() }
@@ -1873,7 +1869,17 @@ pub(crate) fn local_runner_operation(
         if action != "get" && guest_chat != action.starts_with("guest_chat_") {
             return Err("guest chat runner control accepts only its chat operations".into());
         }
-        crate::protocol::operation(jobs, &i.owner, request)
+        operation(
+            jobs,
+            &i.owner,
+            None,
+            request["args"].clone(),
+            format!(
+                "client-messaging:{}:{}",
+                i.owner,
+                request["args"]["id"].as_str().unwrap_or("")
+            ),
+        )
     })();
     event(
         "",
@@ -1882,4 +1888,27 @@ pub(crate) fn local_runner_operation(
         || json!({"action":request["args"]["action"],"accepted":result.is_ok()}),
     );
     result
+}
+
+fn list_instances(
+    jobs: &std::sync::Arc<Jobs>,
+    account: &str,
+    owner: Option<&str>,
+    resident: Option<&str>,
+) -> Value {
+    let mut instances = vec![
+        json!({"id":"boxen","provider":"boxen","capabilities":["receive","send","replies","subjects"],"account":account}),
+    ];
+    let connectors = match owner {
+        Some(o) => jobs.connectors.list(o, resident),
+        None => jobs.connectors.list_all(),
+    };
+    for i in connectors {
+        instances.push(json!({"id":i.definition.id,"name":i.definition.name,"provider":i.definition.provider,"account":i.definition.account,"enabled":i.definition.enabled,"health":jobs.connectors.health(&i.definition.id),"bindings":i.definition.bindings.iter().filter(|b|resident.is_none_or(|r|b.resident==r)).collect::<Vec<_>>(),"capabilities":i.definition.capabilities,"tools":crate::message_service::tools(&i)}));
+    }
+    json!({"instances":instances,"issues":if resident.is_none(){json!(jobs.connectors.issues)}else{json!([])}})
+}
+
+pub(crate) fn operator_list(jobs: &std::sync::Arc<Jobs>, actor: &str) -> Value {
+    list_instances(jobs, actor, None, None)
 }

@@ -120,15 +120,16 @@ pub(crate) fn context(runs: &[Arc<Run>]) -> Result<String> {
     ))
 }
 impl Jobs {
-    pub fn inference_health(&self, owner: &str, offset: usize) -> Result<Value> {
-        let runs: Vec<_> = self
-            .runs
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|run| run.inner.lock().unwrap().snapshot.record.owner == owner)
-            .cloned()
-            .collect();
+    pub fn inference_health(&self, actor: &str, offset: usize) -> Result<Value> {
+        let mut runs = Vec::new();
+        let mut thread_owners = BTreeMap::new();
+        for run in self.runs.lock().unwrap().values() {
+            let record = &run.inner.lock().unwrap().snapshot.record;
+            thread_owners
+                .entry(record.spec.thread_id.clone())
+                .or_insert_with(|| record.owner.clone());
+            runs.push(Arc::clone(run));
+        }
         let mut rows = project(&runs)?;
         rows.sort_by_key(|v| {
             (
@@ -145,6 +146,9 @@ impl Jobs {
                 continue;
             }
             let id = row["thread_id"].as_str().unwrap_or_default().to_owned();
+            let Some(owner) = thread_owners.get(&id).map(String::as_str) else {
+                continue;
+            };
             use crate::scheduler::Handler;
             let target = if row["resident_id"].is_string() {
                 Handler::Resident { id }
@@ -160,7 +164,7 @@ impl Jobs {
             Level::Debug,
             Target::Workload,
             "inference.health_read",
-            Context::peer(owner),
+            Context::peer(actor),
             || json!({"total":total,"offset":offset,"returned":page.len()}),
             || Value::Null,
         );

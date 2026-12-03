@@ -314,6 +314,13 @@ impl Residents {
             .collect()
     }
 
+    pub fn owner_of(&self, id: &str) -> Option<String> {
+        self.entries
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|s| s.resident.owner.clone())
+    }
     pub fn all(&self) -> Vec<Resident> {
         self.entries
             .lock()

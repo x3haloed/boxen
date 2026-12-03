@@ -217,19 +217,30 @@ impl Definitions {
         validate(&r.spec, owner, &self.machine)?;
         Ok(r)
     }
-    pub fn owners(&self) -> Vec<String> {
+    pub fn owner_of(&self, id: &str) -> Option<String> {
         self.latest
             .lock()
             .unwrap()
-            .values()
+            .get(id)
             .map(|r| r.owner.clone())
-            .collect()
     }
-    pub fn list(&self, owner: &str) -> Value {
+    fn list_scoped(&self, owner: Option<&str>) -> Value {
         let latest = self.latest.lock().unwrap();
-        let mut items:Vec<_>=latest.values().filter(|r|r.owner==owner).map(|r|json!({"id":r.spec.id,"name":r.spec.name,"revision":r.revision,"created_at":r.created_at,"machine_id":r.machine_id})).collect();
+        let mut items: Vec<_> = latest
+            .values()
+            .filter(|r| owner.is_none_or(|o| r.owner == o))
+            .map(|r| {
+                json!({"id":r.spec.id,"name":r.spec.name,"revision":r.revision,"created_at":r.created_at,"machine_id":r.machine_id})
+            })
+            .collect();
         items.sort_by_key(|v| v["id"].as_str().unwrap().to_owned());
         json!({"definitions":items,"issues":self.issues})
+    }
+    pub fn list(&self, owner: &str) -> Value {
+        self.list_scoped(Some(owner))
+    }
+    pub fn list_all(&self) -> Value {
+        self.list_scoped(None)
     }
     pub fn create(&self, owner: &str, spec: Create) -> Result<Revision> {
         if self.unavailable {

@@ -579,14 +579,13 @@ impl Mailboxes {
         );
         Ok(message)
     }
-    pub fn owners(&self) -> Vec<String> {
-        self.inner
-            .lock()
-            .unwrap()
-            .messages
-            .iter()
+    pub fn owner_of(&self, id: &str) -> Option<String> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .ids
+            .get(id)
+            .and_then(|i| inner.messages.get(*i))
             .map(|m| m.owner.clone())
-            .collect()
     }
     pub fn outgoing_attachment_retry(
         &self,

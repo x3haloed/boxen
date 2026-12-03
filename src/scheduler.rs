@@ -343,30 +343,32 @@ impl Schedules {
         entry.job = job;
         Ok(())
     }
-    pub fn owners(&self) -> Vec<String> {
+    pub fn owner_of(&self, id: &str) -> Option<String> {
         self.entries
             .lock()
             .unwrap()
-            .values()
+            .get(id)
             .map(|s| s.job.owner.clone())
-            .collect()
     }
-    pub fn list(&self, owner: &str) -> Vec<Job> {
+    fn list_scoped(&self, owner: Option<&str>) -> Vec<Job> {
         let mut result: Vec<_> = self
             .entries
             .lock()
             .unwrap()
             .values()
-            .filter(|s| s.job.owner == owner)
+            .filter(|s| owner.is_none_or(|o| s.job.owner == o))
             .map(|s| {let mut j=s.job.clone();if self.failed.lock().unwrap().contains(&j.definition.id){j.unavailable=Some("Schedule storage failed; the original journal is preserved. Other schedules and workloads continue.".into());}j})
             .collect();
         result.sort_by_key(|j| (j.next_at_ms, j.definition.id.clone()));
         result
     }
-    pub fn page(&self, owner: &str, resident: Option<&str>, args: &Value) -> Value {
+    pub fn list(&self, owner: &str) -> Vec<Job> {
+        self.list_scoped(Some(owner))
+    }
+    fn page_scoped(&self, owner: Option<&str>, resident: Option<&str>, args: &Value) -> Value {
         let after = args["after_id"].as_str().unwrap_or("");
         let limit = args["limit"].as_u64().unwrap_or(20).clamp(1, 50) as usize;
-        let mut jobs = self.list(owner);
+        let mut jobs = self.list_scoped(owner);
         jobs.retain(|j| {
             j.definition.id.as_str() > after
                 && resident
@@ -389,6 +391,14 @@ impl Schedules {
             })
             .collect();
         json!({"jobs":jobs,"next_after_id":if more {cursor}else{None}})
+    }
+    pub fn page(&self, owner: &str, resident: Option<&str>, args: &Value) -> Value {
+        self.page_scoped(Some(owner), resident, args)
+    }
+    pub fn operator_page(&self, args: &Value) -> Value {
+        let mut page = self.page_scoped(None, None, args);
+        page["issues"] = json!(self.issues());
+        page
     }
     pub fn all(&self) -> Vec<Job> {
         self.entries

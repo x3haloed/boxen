@@ -201,24 +201,19 @@ pub fn page(request: &Value) -> Result<Value> {
 
 fn identifier(value: Option<&str>) -> Option<String> {
     value
-        .filter(|id| {
-            id.len() == 64
-                && id
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-        })
+        .filter(|id| state::key(id).is_ok())
         .map(str::to_owned)
 }
 
 // Polling and streaming are high volume and have their own opt-in diagnostics.
 pub fn operation(request: &Value) -> Option<&'static str> {
     Some(match request["op"].as_str()? {
-        "start" => "start",
+        "start" | "start_checked" | "start_until_handoff" | "start_handoff" => "start",
         "control" | "respond_attempt" => "control",
         "held_followup" if matches!(request["action"].as_str(), Some("append" | "edit" | "release")) => {
             "held_followup"
         }
-        "resident_activate" => "resident_activate",
+        "resident_activate" | "resident_activate_checked" => "resident_activate",
         "inference_resume" => "inference_resume",
         "thread_move" => "thread_move",
         "thread_move_receive" => match request["action"].as_str() {
@@ -383,5 +378,25 @@ pub fn reason(error: &(dyn std::error::Error + 'static)) -> &'static str {
         Some(io::ErrorKind::PermissionDenied) => "permission_denied",
         Some(_) => "io_error",
         None => "operation_error",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn operation_tracks_checked_and_handoff_start_and_activation_variants() {
+        for op in ["start", "start_checked", "start_until_handoff", "start_handoff"] {
+            assert_eq!(operation(&json!({"op": op})), Some("start"), "op={op}");
+        }
+        for op in ["resident_activate", "resident_activate_checked"] {
+            assert_eq!(
+                operation(&json!({"op": op})),
+                Some("resident_activate"),
+                "op={op}"
+            );
+        }
+        assert_eq!(operation(&json!({"op": "list"})), None);
     }
 }

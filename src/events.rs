@@ -509,18 +509,23 @@ impl Events {
         self.save(&mut g, next)?;
         Ok(value)
     }
-    pub fn owners(&self) -> Vec<String> {
+    pub fn owner_of(&self, id: &str) -> Option<String> {
         let g = self.inner.lock().unwrap();
         g.data
             .sources
-            .values()
+            .get(id)
             .map(|s| s.owner.clone())
-            .chain(g.data.subscriptions.values().map(|s| s.owner.clone()))
-            .collect()
+            .or_else(|| g.data.subscriptions.get(id).map(|s| s.owner.clone()))
+    }
+    fn list_scoped(&self, owner: Option<&str>) -> Value {
+        let g = self.inner.lock().unwrap();
+        json!({"sources":g.data.sources.values().filter(|s|owner.is_none_or(|o|s.owner==o)).map(|s|json!({"id":s.spec.id,"name":s.spec.name,"audience":s.spec.audience,"generation":s.generation,"enabled":s.enabled,"mode":s.spec.mode,"seq":s.seq,"retained":s.items.len(),"dropped":s.dropped,"health":s.health,"tools":s.spec.tools})).collect::<Vec<_>>(),"subscriptions":g.data.subscriptions.values().filter(|s|owner.is_none_or(|o|s.owner==o)).collect::<Vec<_>>(),"unavailable":g.unavailable})
     }
     pub fn list(&self, owner: &str) -> Value {
-        let g = self.inner.lock().unwrap();
-        json!({"sources":g.data.sources.values().filter(|s|s.owner==owner).map(|s|json!({"id":s.spec.id,"name":s.spec.name,"audience":s.spec.audience,"generation":s.generation,"enabled":s.enabled,"mode":s.spec.mode,"seq":s.seq,"retained":s.items.len(),"dropped":s.dropped,"health":s.health,"tools":s.spec.tools})).collect::<Vec<_>>(),"subscriptions":g.data.subscriptions.values().filter(|s|s.owner==owner).collect::<Vec<_>>(),"unavailable":g.unavailable})
+        self.list_scoped(Some(owner))
+    }
+    pub fn list_all(&self) -> Value {
+        self.list_scoped(None)
     }
     fn active(s: &Subscription) -> bool {
         s.enabled && !s.ended && s.spec.expires_at_ms.is_none_or(|t| t > jobs::now())
