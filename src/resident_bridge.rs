@@ -22,7 +22,7 @@ use std::{
 pub const TOKEN_ENV: &str = "BOXEN_RESIDENT_BRIDGE_TOKEN";
 
 enum BridgeScope {
-    Resident(Resident),
+    Resident(Box<Resident>),
     Anonymous,
     CodexWork { is_resident: bool },
 }
@@ -74,7 +74,7 @@ impl Bridge {
         {
             return Err("resident bridge scope does not match the accepted activation".into());
         }
-        Self::start_scoped(jobs, run, BridgeScope::Resident(resident))
+        Self::start_scoped(jobs, run, BridgeScope::Resident(Box::new(resident)))
     }
     pub fn start_work(jobs: Arc<Jobs>, run: Arc<Run>) -> Result<Self> {
         Self::start_scoped(jobs, run, BridgeScope::Anonymous)

@@ -13,7 +13,6 @@ use std::{
 
 const FRAME_LIMIT: usize = 1024 * 1024;
 const JOURNAL_LIMIT: u64 = 16 * 1024 * 1024;
-const ENDPOINT: &str = "https://openrouter.ai/api/v1/chat/completions";
 
 pub fn run(command: &str, mut args: Vec<String>) -> Result<()> {
     let journal = take_option(&mut args, "--journal")?.ok_or("--journal PATH is required")?;
@@ -25,7 +24,8 @@ pub fn run(command: &str, mut args: Vec<String>) -> Result<()> {
         return Ok(());
     }
     let request = take_option(&mut args, "--request")?.ok_or("--request PATH is required")?;
-    let endpoint = take_option(&mut args, "--endpoint")?.unwrap_or_else(|| ENDPOINT.into());
+    let endpoint =
+        take_option(&mut args, "--endpoint")?.unwrap_or_else(|| crate::chat::ENDPOINT.into());
     let key_file = take_option(&mut args, "--key-file")?;
     let seconds: u64 = take_option(&mut args, "--timeout-seconds")?
         .unwrap_or_else(|| "120".into())
@@ -34,28 +34,12 @@ pub fn run(command: &str, mut args: Vec<String>) -> Result<()> {
         return Err("unexpected arguments or timeout outside 1–300 seconds".into());
     }
     // Test overrides cannot receive a real credential. No redirects or arbitrary remote endpoints.
-    let local = endpoint
-        .strip_prefix("http://127.0.0.1:")
-        .or_else(|| endpoint.strip_prefix("https://127.0.0.1:"))
-        .is_some_and(|s| {
-            s.split_once('/')
-                .is_some_and(|(port, _)| port.parse::<u16>().is_ok())
-        });
-    if endpoint != ENDPOINT && (!local || key_file.is_some()) {
+    let local = crate::inference::is_loopback_endpoint(&endpoint, true);
+    if endpoint != crate::chat::ENDPOINT && (!local || key_file.is_some()) {
         return Err("endpoint override accepts only unauthenticated IPv4 loopback fixtures".into());
     }
     let key = match key_file {
-        Some(path) => {
-            let bytes = fs::read(path)?;
-            if bytes.len() > 4096 {
-                return Err("credential file exceeds 4096 bytes".into());
-            }
-            let value = String::from_utf8(bytes)?.trim().to_string();
-            if value.is_empty() || value.contains(['\r', '\n']) {
-                return Err("credential file contains no key or multiple lines".into());
-            }
-            Some(value)
-        }
+        Some(path) => Some(crate::inference::read_credential_file(Path::new(&path))?),
         None if !local => return Err("--key-file PATH is required for OpenRouter".into()),
         None => None,
     };

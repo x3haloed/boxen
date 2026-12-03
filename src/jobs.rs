@@ -1773,9 +1773,20 @@ struct ModelCatalogCache {
     models: Value,
 }
 
+struct CatalogMeta {
+    event: &'static str,
+    busy_error: &'static str,
+    desktop_error: &'static str,
+    dir_name: &'static str,
+    label: &'static str,
+}
+
+type OrderedRun = ((u64, String), Arc<Run>);
+type AssignedMail = HashMap<String, (String, Option<u64>)>;
+
 pub(super) struct RunCatalog {
     by_id: HashMap<String, Arc<Run>>,
-    by_thread: HashMap<String, Vec<((u64, String), Arc<Run>)>>,
+    by_thread: HashMap<String, Vec<OrderedRun>>,
     max_created_at: u64,
 }
 
@@ -2672,20 +2683,16 @@ impl Jobs {
         &self,
         owner: &str,
         cache: &Mutex<Option<ModelCatalogCache>>,
-        event: &str,
-        busy_error: &str,
-        desktop_error: &str,
-        dir_name: &str,
-        label: &str,
+        meta: CatalogMeta,
         resolve_binary: impl FnOnce(&crate::execution::Execution) -> Result<PathBuf>,
         fetch: impl FnOnce(std::process::Command, &Path) -> Result<Value>,
     ) -> Result<Value> {
         let result = (|| -> Result<Value> {
-            let mut cached = cache.try_lock().map_err(|_| busy_error)?;
+            let mut cached = cache.try_lock().map_err(|_| meta.busy_error)?;
             let home = self.runtime_home().ok_or("run directory has no home")?;
             let execution = crate::execution::Execution::capture(home)?;
             let binary = resolve_binary(&execution)?;
-            execution.require_desktop_session(desktop_error)?;
+            execution.require_desktop_session(meta.desktop_error)?;
             if let Some(catalog) = &*cached
                 && catalog.execution == execution
                 && catalog.binary == binary
@@ -2693,11 +2700,13 @@ impl Jobs {
             {
                 return Ok(catalog.models.clone());
             }
-            let cwd = home.canonicalize()?.join(dir_name);
+            let cwd = home.canonicalize()?.join(meta.dir_name);
             if fs::symlink_metadata(&cwd).is_ok_and(|m| m.file_type().is_symlink()) {
-                return Err(
-                    format!("{label} model catalog directory cannot be a symbolic link").into(),
-                );
+                return Err(format!(
+                    "{} model catalog directory cannot be a symbolic link",
+                    meta.label
+                )
+                .into());
             }
             state::private_dir(&cwd)?;
             execution.own_managed_path(&cwd)?;
@@ -2710,7 +2719,7 @@ impl Jobs {
             });
             Ok(models)
         })();
-        Self::log_model_catalog(owner, event, &result);
+        Self::log_model_catalog(owner, meta.event, &result);
         result
     }
 
@@ -2737,11 +2746,13 @@ impl Jobs {
         self.cached_model_catalog(
             owner,
             &self.antigravity_catalog,
-            "antigravity_models.lookup",
-            "An Antigravity model lookup is already running on this machine",
-            "Antigravity model lookup becomes available when the configured account has a macOS login session",
-            "antigravity-model-catalog",
-            "Antigravity",
+            CatalogMeta {
+                event: "antigravity_models.lookup",
+                busy_error: "An Antigravity model lookup is already running on this machine",
+                desktop_error: "Antigravity model lookup becomes available when the configured account has a macOS login session",
+                dir_name: "antigravity-model-catalog",
+                label: "Antigravity",
+            },
             |execution| {
                 let binary = crate::antigravity::executable(&self.antigravity_path, Some(execution));
                 logging::record(
@@ -2762,11 +2773,13 @@ impl Jobs {
         self.cached_model_catalog(
             owner,
             &self.claude_catalog,
-            "claude_models.lookup",
-            "A Claude Code model lookup is already running on this machine",
-            "Claude Code model lookup becomes available when the configured account has a macOS login session",
-            "claude-model-catalog",
-            "Claude Code",
+            CatalogMeta {
+                event: "claude_models.lookup",
+                busy_error: "A Claude Code model lookup is already running on this machine",
+                desktop_error: "Claude Code model lookup becomes available when the configured account has a macOS login session",
+                dir_name: "claude-model-catalog",
+                label: "Claude Code",
+            },
             |_| {
                 self.claude_path
                     .as_ref()
@@ -3310,7 +3323,7 @@ impl Jobs {
             .unwrap_or(crate::mailbox::Route::Local);
         self.accept_routed_mail(&recipient_owner, sender, spec, source, route)
     }
-    fn assigned_mail(&self, owner: &str, resident: &str) -> HashMap<String, (String, Option<u64>)> {
+    fn assigned_mail(&self, owner: &str, resident: &str) -> AssignedMail {
         self.thread_runs(resident)
             .into_iter()
             .filter_map(|run| {
@@ -3338,7 +3351,7 @@ impl Jobs {
         owner: &str,
         address: &Address,
         after: u64,
-    ) -> Result<(Vec<Message>, HashMap<String, (String, Option<u64>)>, u64)> {
+    ) -> Result<(Vec<Message>, AssignedMail, u64)> {
         self.mailboxes.check()?;
         self.validate_address(owner, address)?;
         let assigned = match address {
