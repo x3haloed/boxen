@@ -491,8 +491,13 @@ impl Turn {
             }
             self.answer.push_str(&text);
         }
-        self.run.append(if reasoning {"reasoning_delta"} else {"assistant_delta"},
-            json!({"id":if reasoning {"acp-thinking"} else {"acp-answer"},"text":text,"backend":"antigravity"}))?;
+        let id = if reasoning {
+            "acp-thinking"
+        } else {
+            "acp-answer"
+        };
+        self.run
+            .append_stream_delta(id, &text, reasoning, "antigravity", self.resident)?;
         Ok(())
     }
 
@@ -1080,10 +1085,11 @@ fn finish(jobs: &Jobs, run: &Run, outcome: RunOutcome) {
 
 fn finish_turn(jobs: &Jobs, turn: &Turn, mut outcome: RunOutcome) {
     if matches!(outcome, RunOutcome::Completed(_))
-        && let Err(error) = turn.run.append(
-            "assistant_message",
-            json!({"id":"acp-answer","text":turn.answer,
-            "private":turn.resident,"backend":"antigravity"}),
+        && let Err(error) = turn.run.append_assistant_message(
+            "acp-answer",
+            &turn.answer,
+            Some("antigravity"),
+            turn.resident,
         )
     {
         outcome = RunOutcome::Interrupted(error.to_string());

@@ -338,15 +338,13 @@ impl Turn<'_> {
             }
             self.answer.push_str(&text);
         }
-        let (kind, id) = if reasoning {
-            ("reasoning_delta", "claude-thinking")
+        let id = if reasoning {
+            "claude-thinking"
         } else {
-            ("assistant_delta", "claude-answer")
+            "claude-answer"
         };
-        self.run.append(
-            kind,
-            json!({"id":id,"text":text,"backend":"claude","private":self.private}),
-        )?;
+        self.run
+            .append_stream_delta(id, &text, reasoning, "claude", self.private)?;
         Ok(())
     }
 
@@ -527,11 +525,8 @@ impl Turn<'_> {
         } else {
             self.answer.clone()
         };
-        self.run.append(
-            "assistant_message",
-            json!({"id":"claude-answer","text":answer,
-            "backend":"claude","private":self.private}),
-        )?;
+        self.run
+            .append_assistant_message("claude-answer", &answer, Some("claude"), self.private)?;
         Ok(RunOutcome::Completed(
             "Claude Code completed the prompt and its reported work".into(),
         ))

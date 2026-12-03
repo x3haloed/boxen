@@ -127,11 +127,64 @@ struct ExtractedTurn {
     tools: Vec<ExtractedTool>,
 }
 
+fn extract_codex_command(item: &Value) -> ExtractedTool {
+    ExtractedTool {
+        name: "commandExecution".into(),
+        command: item["command"].as_str().map(str::to_owned),
+        status: item["status"].as_str().map(str::to_owned),
+        output: item["aggregatedOutput"].as_str().unwrap_or("").to_owned(),
+    }
+}
+
+fn extract_tool_command(data: &Value) -> Option<String> {
+    if let Some(cmd) = data["arguments"]["command"].as_str() {
+        return Some(cmd.to_owned());
+    }
+    if let Some(raw) = data["arguments"].as_str()
+        && let Ok(parsed) = serde_json::from_str::<Value>(raw)
+        && let Some(cmd) = parsed["command"].as_str()
+    {
+        return Some(cmd.to_owned());
+    }
+    data["input"]["command"]
+        .as_str()
+        .or_else(|| data["command"].as_str())
+        .map(str::to_owned)
+}
+
+fn extract_tool_output(data: &Value) -> String {
+    match &data["result"] {
+        Value::String(s) => return s.clone(),
+        Value::Object(map) => {
+            if let Some(out) = map.get("output").and_then(Value::as_str) {
+                return out.to_owned();
+            }
+            return data["result"].to_string();
+        }
+        Value::Array(_) | Value::Bool(_) | Value::Number(_) => {
+            return data["result"].to_string();
+        }
+        Value::Null => {}
+    }
+    data["text"]
+        .as_str()
+        .or_else(|| data["output"].as_str())
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn extract_tool_status(data: &Value) -> Option<String> {
+    data["status"].as_str().map(str::to_owned).or_else(|| {
+        data["success"]
+            .as_bool()
+            .map(|ok| if ok { "completed" } else { "failed" }.into())
+    })
+}
+
 fn extract_run_turns(run: &Arc<Run>, start_index: usize) -> Result<Vec<ExtractedTurn>> {
-    let snapshot = run.snapshot();
+    let (snapshot, events) = run.turn_events()?;
     let record = &snapshot.record;
     let spec = &record.spec;
-    let (events, _) = run.batch(0, false)?;
 
     // Imported native threads store multiple historical turns inside a single run.
     if record.imported.is_some() {
@@ -178,28 +231,16 @@ fn extract_run_turns(run: &Arc<Run>, start_index: usize) -> Result<Vec<Extracted
                 if let Some(t) = ev.data["text"].as_str() {
                     cur_user = t.to_owned();
                 }
-            } else if ev.kind == "assistant_message" && ev.data["historical"] == true {
-                if let Some(text) = ev.data["text"].as_str().filter(|s| !s.trim().is_empty()) {
-                    cur_assistant.push(text.to_owned());
-                }
-            } else if ev.kind == "backend" && ev.data["method"] == "item/completed" {
-                let item = &ev.data["params"]["item"];
-                match item["type"].as_str() {
-                    Some("agentMessage") => {
-                        if let Some(t) = item["text"].as_str().filter(|s| !s.trim().is_empty()) {
-                            cur_assistant.push(t.to_owned());
-                        }
-                    }
-                    Some("commandExecution") => {
-                        cur_tools.push(ExtractedTool {
-                            name: "commandExecution".into(),
-                            command: item["command"].as_str().map(str::to_owned),
-                            status: item["status"].as_str().map(str::to_owned),
-                            output: item["aggregatedOutput"].as_str().unwrap_or("").to_owned(),
-                        });
-                    }
-                    _ => {}
-                }
+            } else if (ev.kind != "assistant_message" || ev.data["historical"] == true)
+                && let Some(crate::jobs::AssistantText::Final(t)) = crate::jobs::assistant_text(ev)
+                && !t.trim().is_empty()
+            {
+                cur_assistant.push(t.to_owned());
+            } else if ev.kind == "backend"
+                && ev.data["method"] == "item/completed"
+                && ev.data["params"]["item"]["type"] == "commandExecution"
+            {
+                cur_tools.push(extract_codex_command(&ev.data["params"]["item"]));
             }
         }
         flush(
@@ -214,6 +255,7 @@ fn extract_run_turns(run: &Arc<Run>, start_index: usize) -> Result<Vec<Extracted
     }
 
     let mut steers = Vec::new();
+    let mut seen_steer_ids = HashSet::new();
     let mut final_answers = Vec::new();
     let mut commentary = Vec::new();
     let mut tools = Vec::new();
@@ -221,39 +263,66 @@ fn extract_run_turns(run: &Arc<Run>, start_index: usize) -> Result<Vec<Extracted
     let mut status_detail = None;
 
     for ev in &events {
+        if let Some(text) = crate::jobs::assistant_text(ev) {
+            match text {
+                crate::jobs::AssistantText::Final(t) if !t.trim().is_empty() => {
+                    final_answers.push(t.to_owned());
+                }
+                crate::jobs::AssistantText::Commentary(t) if !t.trim().is_empty() => {
+                    commentary.push(t.to_owned());
+                }
+                _ => {}
+            }
+            continue;
+        }
         match ev.kind.as_str() {
             "status" => {
                 if let Some(detail) = ev.data["detail"].as_str() {
                     status_detail = Some(detail.to_owned());
                 }
             }
+            "user_message" if ev.data["steering"] == true => {
+                if let Some(t) = ev.data["text"].as_str().filter(|s| !s.trim().is_empty()) {
+                    let fresh = ev.data["update_id"]
+                        .as_str()
+                        .is_none_or(|id| seen_steer_ids.insert(id.to_owned()));
+                    if fresh {
+                        steers.push(t.to_owned());
+                    }
+                }
+            }
             "control" => {
                 let kind = ev.data["type"].as_str().unwrap_or("");
-                if matches!(kind, "steer" | "steer_queued")
-                    && let Some(t) = ev.data["text"]
+                if matches!(kind, "steer" | "steer_queued" | "steer_requested")
+                    && let Some(t) = ev.data["message"]["text"]
                         .as_str()
+                        .or_else(|| ev.data["text"].as_str())
                         .or_else(|| ev.data["message"].as_str())
                         .filter(|s| !s.trim().is_empty())
                 {
-                    steers.push(t.to_owned());
-                }
-            }
-            "assistant_message" => {
-                if let Some(t) = ev.data["text"].as_str().filter(|s| !s.trim().is_empty()) {
-                    final_answers.push(t.to_owned());
+                    let fresh = ev.data["message"]["update_id"]
+                        .as_str()
+                        .is_none_or(|id| seen_steer_ids.insert(id.to_owned()));
+                    if fresh {
+                        steers.push(t.to_owned());
+                    }
                 }
             }
             "tool_started" => {
-                let name = ev.data["name"].as_str().unwrap_or("tool").to_owned();
-                let command = ev.data["input"]["command"]
+                let name = ev.data["tool"]
                     .as_str()
-                    .or_else(|| ev.data["command"].as_str())
-                    .map(str::to_owned);
+                    .or_else(|| ev.data["name"].as_str())
+                    .unwrap_or("tool")
+                    .to_owned();
+                if name == "boxen_threads" {
+                    continue;
+                }
+                let command = extract_tool_command(&ev.data);
                 let idx = tools.len();
                 tools.push(ExtractedTool {
                     name,
                     command,
-                    status: None,
+                    status: extract_tool_status(&ev.data),
                     output: String::new(),
                 });
                 if let Some(cid) = ev.data["call_id"].as_str() {
@@ -261,21 +330,27 @@ fn extract_run_turns(run: &Arc<Run>, start_index: usize) -> Result<Vec<Extracted
                 }
             }
             "tool_result" => {
-                let text = ev.data["text"]
+                let name = ev.data["tool"]
                     .as_str()
-                    .or_else(|| ev.data["output"].as_str())
-                    .unwrap_or("")
-                    .to_owned();
+                    .or_else(|| ev.data["name"].as_str())
+                    .unwrap_or("tool");
+                if name == "boxen_threads" {
+                    continue;
+                }
+                let text = extract_tool_output(&ev.data);
+                let status = extract_tool_status(&ev.data);
                 if let Some(cid) = ev.data["call_id"].as_str()
                     && let Some(&idx) = pending_tools.get(cid)
                 {
                     tools[idx].output = text;
-                    tools[idx].status = ev.data["status"].as_str().map(str::to_owned);
+                    if status.is_some() {
+                        tools[idx].status = status;
+                    }
                 } else {
                     tools.push(ExtractedTool {
-                        name: ev.data["name"].as_str().unwrap_or("tool").to_owned(),
+                        name: name.to_owned(),
                         command: None,
-                        status: ev.data["status"].as_str().map(str::to_owned),
+                        status,
                         output: text,
                     });
                 }
@@ -283,23 +358,8 @@ fn extract_run_turns(run: &Arc<Run>, start_index: usize) -> Result<Vec<Extracted
             "backend" if ev.data["method"] == "item/completed" => {
                 let item = &ev.data["params"]["item"];
                 match item["type"].as_str() {
-                    Some("agentMessage") => {
-                        if let Some(t) = item["text"].as_str().filter(|s| !s.trim().is_empty()) {
-                            let phase = item["phase"].as_str();
-                            if phase.is_none() || phase == Some("final_answer") {
-                                final_answers.push(t.to_owned());
-                            } else {
-                                commentary.push(t.to_owned());
-                            }
-                        }
-                    }
                     Some("commandExecution") => {
-                        tools.push(ExtractedTool {
-                            name: "commandExecution".into(),
-                            command: item["command"].as_str().map(str::to_owned),
-                            status: item["status"].as_str().map(str::to_owned),
-                            output: item["aggregatedOutput"].as_str().unwrap_or("").to_owned(),
-                        });
+                        tools.push(extract_codex_command(item));
                     }
                     Some("fileChange") => {
                         let summary = item["changes"]
@@ -1546,6 +1606,93 @@ mod tests {
                 .unwrap()
                 .contains("uncertain")
         );
+
+        drop(jobs);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn extract_turns_reads_past_128_events_and_projects_canonical_tools_and_steers() {
+        let root = std::env::temp_dir().join(format!(
+            "boxen-thread-history-c3-{}",
+            crate::state::random_hex().unwrap()
+        ));
+        let owner = hex_id(9);
+        let thread = hex_id(10);
+        let run_dir = root.join("runs").join(&thread);
+        fs::create_dir_all(&run_dir).unwrap();
+        let now = crate::jobs::now();
+        let record = json!({
+            "spec": {
+                "id": thread,
+                "thread_id": thread,
+                "backend": "openrouter",
+                "cwd": "/tmp/example",
+                "model": "example/model",
+                "prompt": "Check deployment status",
+            },
+            "owner": owner,
+            "created_at": now - 1000,
+            "resident": null,
+        });
+        fs::write(
+            run_dir.join("record.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+
+        let mut events = Vec::new();
+        let mut seq = 0u64;
+        let mut push = |kind: &str, data: Value| {
+            seq += 1;
+            events.push(json!({"seq":seq,"at":now - 1000 + seq,"kind":kind,"data":data}));
+        };
+        push("status", json!({"status":"starting","detail":"Accepted"}));
+        push("user_message", json!({"text":"Check deployment status","attachments":[]}));
+        // 160 streaming deltas push all subsequent events well past Run::batch's 128-event page limit.
+        for _ in 0..160 {
+            push("assistant_delta", json!({"id":"step-1","text":"."}));
+        }
+        // Inference-style stringified JSON arguments + object tool result.
+        push("tool_started", json!({"call_id":"c1","tool":"boxen_shell","arguments":"{\"command\":\"git status\"}"}));
+        push("tool_result", json!({"call_id":"c1","tool":"boxen_shell","success":true,"result":{"exit_code":0,"output":"clean tree"}}));
+        // Claude-style object arguments + string tool result.
+        push("tool_started", json!({"call_id":"c2","tool":"Bash","backend":"claude","arguments":{"command":"uname -a"},"status":"running"}));
+        push("tool_result", json!({"call_id":"c2","backend":"claude","status":"completed","result":"Darwin arm64","success":true}));
+        // Steer requested + accepted with same update_id must appear once, plus an unapplied steer.
+        push("control", json!({"type":"steer_requested","request_id":"r1","message":{"text":"Also check disk","steering":true,"update_id":"u1"}}));
+        push("user_message", json!({"text":"Also check disk","steering":true,"update_id":"u1"}));
+        push("control", json!({"type":"steer_queued","message":{"text":"And memory","steering":true,"update_id":"u2"}}));
+        push("assistant_message", json!({"id":"step-2","text":"Deployment healthy after 160 deltas.","private":false}));
+        push("status", json!({"status":"completed","detail":"Done"}));
+
+        let mut body = String::new();
+        for ev in events {
+            body.push_str(&serde_json::to_string(&ev).unwrap());
+            body.push('\n');
+        }
+        fs::write(run_dir.join("events.jsonl"), body).unwrap();
+
+        let jobs = Jobs::open(root.join("runs"), "missing-codex".into(), owner.clone()).unwrap();
+        let read = operation(
+            &jobs,
+            &owner,
+            &json!({"action":"read","thread_id":thread,"include_tool_output":true}),
+        )
+        .unwrap();
+        let turn = &read["turns"][0];
+        assert_eq!(turn["assistant"], "Deployment healthy after 160 deltas.");
+        assert_eq!(turn["steering"], json!(["Also check disk", "And memory"]));
+        let tools = turn["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["name"], "boxen_shell");
+        assert_eq!(tools[0]["command"], "git status");
+        assert_eq!(tools[0]["status"], "completed");
+        assert_eq!(tools[0]["output"], "clean tree");
+        assert_eq!(tools[1]["name"], "Bash");
+        assert_eq!(tools[1]["command"], "uname -a");
+        assert_eq!(tools[1]["status"], "completed");
+        assert_eq!(tools[1]["output"], "Darwin arm64");
 
         drop(jobs);
         let _ = fs::remove_dir_all(root);

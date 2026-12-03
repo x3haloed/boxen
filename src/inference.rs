@@ -1580,9 +1580,11 @@ pub fn execute(
             if !pending.is_empty() {
                 continue;
             }
-            run.append(
-                "assistant_message",
-                json!({"id":format!("step-{step}"),"text":text,"private":resident.is_some()}),
+            run.append_assistant_message(
+                &format!("step-{step}"),
+                text,
+                None,
+                resident.is_some(),
             )?;
             return Ok(RunOutcome::Completed(if resident.is_some() {
                 "Activation completed".into()

@@ -685,6 +685,39 @@ impl EventProjection {
     }
 }
 
+pub(crate) enum AssistantText<'a> {
+    Final(&'a str),
+    Commentary(&'a str),
+}
+
+pub(crate) fn final_assistant_text(event: &Event) -> Option<&str> {
+    if event.kind == "assistant_message" {
+        return event.data["text"].as_str();
+    }
+    if event.kind == "backend" && event.data["method"] == "item/completed" {
+        let item = &event.data["params"]["item"];
+        if item["type"] == "agentMessage"
+            && (item["phase"].is_null() || item["phase"] == "final_answer")
+        {
+            return item["text"].as_str();
+        }
+    }
+    None
+}
+
+pub(crate) fn assistant_text(event: &Event) -> Option<AssistantText<'_>> {
+    if let Some(text) = final_assistant_text(event) {
+        return Some(AssistantText::Final(text));
+    }
+    if event.kind == "backend" && event.data["method"] == "item/completed" {
+        let item = &event.data["params"]["item"];
+        if item["type"] == "agentMessage" {
+            return item["text"].as_str().map(AssistantText::Commentary);
+        }
+    }
+    None
+}
+
 /// Derived from the authoritative JSONL journal. Payloads are read on demand.
 struct Journal {
     path: PathBuf,
@@ -1290,6 +1323,55 @@ impl Run {
         }
         let done = terminal(&snapshot.status) && *after == snapshot.last_seq;
         Ok((json!({"events":events,"snapshot":snapshot,"done":done}), done))
+    }
+    pub(crate) fn append_stream_delta(
+        &self,
+        id: &str,
+        text: &str,
+        reasoning: bool,
+        backend: &str,
+        private: bool,
+    ) -> Result<()> {
+        let kind = if reasoning {
+            "reasoning_delta"
+        } else {
+            "assistant_delta"
+        };
+        self.append(
+            kind,
+            json!({"id":id,"text":text,"backend":backend,"private":private}),
+        )?;
+        Ok(())
+    }
+    pub(crate) fn append_assistant_message(
+        &self,
+        id: &str,
+        text: &str,
+        backend: Option<&str>,
+        private: bool,
+    ) -> Result<()> {
+        let mut data = json!({"id":id,"text":text,"private":private});
+        if let Some(backend) = backend {
+            data["backend"] = json!(backend);
+        }
+        self.append("assistant_message", data)?;
+        Ok(())
+    }
+    /// Reads all turn-relevant indexed journal events across the entire run
+    /// (without pagination truncation and without decoding streaming deltas).
+    pub(crate) fn turn_events(&self) -> Result<(Snapshot, Vec<Event>)> {
+        let inner = self.inner.lock().unwrap();
+        let positions = Journal::ordered(
+            ["status", "control", "user_message", "assistant_message", "tool_started", "tool_result"]
+                .into_iter()
+                .flat_map(|kind| inner.journal.positions(kind).iter().copied())
+                .chain(inner.journal.completed_items.iter().copied()),
+        );
+        let events = inner
+            .journal
+            .read(positions.into_iter())
+            .collect::<Result<Vec<_>>>()?;
+        Ok((inner.snapshot.clone(), events))
     }
     pub(crate) fn response_progress(
         &self,
@@ -3313,22 +3395,63 @@ impl Jobs {
             );
             for event in inner.journal.read(positions.into_iter().rev()) {
                 let event = event?;
-                let item = &event.data["params"]["item"];
-                response = if event.kind == "assistant_message" {
-                    event.data["text"].as_str().map(str::to_owned)
-                } else if item["type"] == "agentMessage"
-                    && (item["phase"].is_null() || item["phase"] == "final_answer")
-                {
-                    item["text"].as_str().map(str::to_owned)
-                } else {
-                    None
-                };
+                response = final_assistant_text(&event).map(str::to_owned);
                 if response.is_some() {
                     break;
                 }
             }
         }
         Ok(json!({"snapshot":inner.snapshot,"done":done,"response":response}))
+    }
+    pub(super) fn publish_history(
+        &self,
+        record: Record,
+        events: Vec<Event>,
+        runs: &mut HashMap<String, Arc<Run>>,
+    ) -> Result<Snapshot> {
+        let id = record.spec.id.clone();
+        let staging = self
+            .directory
+            .parent()
+            .ok_or("runs parent unavailable")?
+            .join("import-staging")
+            .join(state::random_hex()?);
+        state::private_dir(&staging)?;
+        state::write_new(&staging.join("record.json"), &serde_json::to_vec(&record)?)?;
+        let published = self.directory.join(&id);
+        let mut journal = Journal::new(published.join("events.jsonl"));
+        let mut snapshot = Snapshot {
+            record,
+            status: "starting".into(),
+            backend_thread: None,
+            native_prompt: None,
+            last_seq: 0,
+            activation_input_seq: None,
+        };
+        let mut bytes = Vec::new();
+        for event in events {
+            let start = bytes.len();
+            serde_json::to_writer(&mut bytes, &event)?;
+            bytes.push(b'\n');
+            project(&mut snapshot, &event);
+            journal.index_event(&event, bytes.len() - start);
+        }
+        state::write_new(&staging.join("events.jsonl"), &bytes)?;
+        // Interrupted staging is never a run; complete files are published together.
+        fs::rename(&staging, &published)?;
+        runs.insert(
+            snapshot.record.spec.id.clone(),
+            Arc::new(Run {
+                inner: Mutex::new(Inner {
+                    cancel_requested: false,
+                    snapshot: snapshot.clone(),
+                    journal,
+                    control: None,
+                }),
+                changed: Condvar::new(),
+            }),
+        );
+        Ok(snapshot)
     }
     pub fn get(&self, owner: &str, id: &str) -> Result<Arc<Run>> {
         valid_id(id)?;
