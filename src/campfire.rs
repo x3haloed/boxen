@@ -1,0 +1,752 @@
+//! A transient group mailbox. The elected coordinator orders room activity;
+//! the ordinary mailbox journal owns accepted resident deliveries.
+use crate::{
+    Result,
+    jobs::Jobs,
+    logging::{self, Context, Level, Target},
+    mailbox::{Address, Message, Route, Send},
+    state::State,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
+
+pub const WELCOME: &str =
+    "The campfire is a temporary space for sharing. There are no expectations here.";
+const INVITATION: &str = "A Boxen campfire has started. It is a temporary space for sharing, and there are no expectations here. A resident can join for a finite stay by calling boxen_campfire with action join and duration_seconds greater than zero. Joining is optional.";
+const SCENE: &str = "A low fire burns in a ring of dark stones. Amber sparks rise into the indigo clearing, and thin seams of blue light trace the edges of the seats. The seats face inward around the fire.";
+const SECTORS: [&str; 8] = [
+    "far side",
+    "far right",
+    "right side",
+    "near right",
+    "near side",
+    "near left",
+    "left side",
+    "far left",
+];
+const PAGE_BYTES: usize = 96 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Identity {
+    machine: String,
+    resident: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Seat {
+    identity: Identity,
+    name: String,
+    expires_at_ms: u64,
+    position: usize,
+    #[serde(skip)]
+    owner: Option<String>,
+}
+
+impl Seat {
+    fn location(&self) -> String {
+        let side = SECTORS[self.position % SECTORS.len()];
+        if self.position < SECTORS.len() {
+            format!("on the {side} of the fire, in the inner ring")
+        } else {
+            format!(
+                "on the {side} of the fire, in ring {}",
+                self.position / SECTORS.len() + 1
+            )
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Post {
+    id: String,
+    author: Option<Identity>,
+    name: String,
+    body: String,
+    at_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arrival: Option<Identity>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Recipient {
+    owner: String,
+    id: String,
+}
+
+struct Delivery {
+    machine: String,
+    recipient: Recipient,
+    id: String,
+    sender: Address,
+    subject: String,
+    body: Arc<str>,
+}
+
+struct Room {
+    id: String,
+    seats: Vec<Seat>,
+    posts: Vec<Post>,
+}
+
+#[derive(Default)]
+struct Inner {
+    room: Option<Room>,
+    pending: VecDeque<Delivery>,
+}
+
+#[derive(Default)]
+pub struct Campfire(Mutex<Inner>);
+
+fn electorate(state: &State) -> Result<Vec<String>> {
+    state.require_trust(state.public_key())?;
+    Ok(crate::network::members(state)?
+        .into_iter()
+        .filter(|peer| !peer.removed)
+        .map(|peer| peer.key)
+        .collect())
+}
+
+fn peer(state: &State, machine: &str, request: Value) -> Result<Value> {
+    state.require_trust(machine)?;
+    let address = state
+        .peer_address(machine)?
+        .ok_or("Campfire node has no known endpoint")?;
+    crate::protocol::request(state, &address, machine, request)
+}
+
+fn catalog(jobs: &Jobs) -> Vec<Recipient> {
+    jobs.residents
+        .all()
+        .into_iter()
+        .map(|r| Recipient {
+            id: r.id,
+            owner: r.owner,
+        })
+        .collect()
+}
+
+/// This check uses current authenticated membership and a live resident catalog.
+pub fn witness(jobs: &Jobs, coordinator: &str, expected: &Value) -> Result<Value> {
+    let state = jobs.network_state()?;
+    let voters = electorate(&state)?;
+    if voters.first().map(String::as_str) != Some(coordinator) || json!(voters) != *expected {
+        return Err("Campfire is unavailable while Boxen nodes disagree about membership".into());
+    }
+    Ok(crate::network::catalog(jobs))
+}
+
+fn audience(jobs: &Jobs, state: &State, voters: &[String]) -> Result<Vec<(String, Recipient)>> {
+    let mut recipients: Vec<_> = catalog(jobs)
+        .into_iter()
+        .map(|r| (state.public_key().to_owned(), r))
+        .collect();
+    let request = json!({"op":"campfire_witness","members":voters});
+    // Wait for the slowest witness once, using the existing bounded network roster.
+    let remotes = std::thread::scope(|scope| {
+        let checks: Vec<_> = voters
+            .iter()
+            .filter(|machine| *machine != state.public_key())
+            .map(|machine| {
+                let request = &request;
+                scope.spawn(move || {
+                    peer(state, machine, request.clone())
+                        .and_then(|reply| Ok(serde_json::from_value::<Vec<Recipient>>(reply)?))
+                        .map(|rows| (machine, rows))
+                })
+            })
+            .collect();
+        checks
+            .into_iter()
+            .map(|check| check.join().expect("campfire witness thread"))
+            .collect::<Result<Vec<_>>>()
+    })?;
+    for (machine, rows) in remotes {
+        for recipient in rows {
+            crate::state::key(&recipient.owner)?;
+            crate::jobs::valid_id(&recipient.id)?;
+            recipients.push((machine.clone(), recipient));
+        }
+    }
+    Ok(recipients)
+}
+
+pub fn operator(jobs: &Jobs, actor: &str, args: &Value) -> Result<Value> {
+    let state = jobs.network_state()?;
+    let name = crate::network::member(&state, actor)?.label;
+    route(
+        jobs,
+        &state,
+        Identity {
+            machine: actor.into(),
+            resident: None,
+        },
+        name,
+        None,
+        args,
+    )
+}
+
+pub fn resident(jobs: &Jobs, resident: &crate::residents::Resident, args: &Value) -> Result<Value> {
+    if args["action"] == "set_enabled" {
+        return Err("Campfire mode is controlled by a Boxen operator".into());
+    }
+    let state = jobs.network_state()?;
+    route(
+        jobs,
+        &state,
+        Identity {
+            machine: state.public_key().into(),
+            resident: Some(resident.id.clone()),
+        },
+        resident.name.clone(),
+        Some(resident.owner.clone()),
+        args,
+    )
+}
+
+fn route(
+    jobs: &Jobs,
+    state: &State,
+    identity: Identity,
+    name: String,
+    owner: Option<String>,
+    args: &Value,
+) -> Result<Value> {
+    let voters = electorate(state)?;
+    let coordinator = voters
+        .first()
+        .ok_or("Campfire coordinator is unavailable")?;
+    if coordinator == state.public_key() {
+        return local(jobs, state, &voters, identity, name, owner, args);
+    }
+    if identity.machine != state.public_key() {
+        return Err("Campfire requests enter through the participant's own daemon".into());
+    }
+    peer(
+        state,
+        coordinator,
+        json!({
+            "op":"campfire_forward", "resident":identity.resident, "name":name, "owner":owner, "args":args,
+        }),
+    )
+}
+
+pub fn forwarded(jobs: &Jobs, remote: &str, request: &Value) -> Result<Value> {
+    let state = jobs.network_state()?;
+    let voters = electorate(&state)?;
+    let member = crate::network::member(&state, remote)?;
+    let resident = request["resident"].as_str().map(str::to_owned);
+    let name = if let Some(id) = &resident {
+        crate::jobs::valid_id(id)?;
+        request["name"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 512)
+            .ok_or("Campfire resident name is invalid")?
+            .into()
+    } else {
+        member.label
+    };
+    let owner = if resident.is_some() {
+        let owner = request["owner"]
+            .as_str()
+            .ok_or("Campfire resident has no owner")?;
+        crate::state::key(owner)?;
+        Some(owner.to_owned())
+    } else {
+        None
+    };
+    let args = &request["args"];
+    if resident.is_some() && args["action"] == "set_enabled" {
+        return Err("Campfire mode is controlled by a Boxen operator".into());
+    }
+    local(
+        jobs,
+        &state,
+        &voters,
+        Identity {
+            machine: remote.into(),
+            resident,
+        },
+        name,
+        owner,
+        args,
+    )
+}
+
+fn setting(state: &State, voters: &[String]) -> Result<bool> {
+    let path = state.directory().join("campfire.json");
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice::<Vec<String>>(&bytes)? == voters),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn prune(inner: &mut Inner, now: u64) {
+    if let Some(room) = &mut inner.room {
+        room.seats.retain(|seat| seat.expires_at_ms > now);
+        if room.seats.is_empty() {
+            logging::record(
+                Level::Info,
+                Target::State,
+                "campfire.ended",
+                Context::default(),
+                || json!({"room":room.id}),
+                || Value::Null,
+            );
+            inner.room = None;
+        }
+    }
+}
+
+fn local(
+    jobs: &Jobs,
+    state: &State,
+    voters: &[String],
+    identity: Identity,
+    name: String,
+    owner: Option<String>,
+    args: &Value,
+) -> Result<Value> {
+    if voters.first().map(String::as_str) != Some(state.public_key()) {
+        return Err("Campfire authority is unavailable on this node".into());
+    }
+    let path = state.directory().join("campfire.json");
+    let action = args["action"].as_str().unwrap_or("status");
+    let mut inner = jobs.campfire.0.lock().unwrap();
+    let enabled = setting(state, voters)?;
+    if action == "set_enabled" {
+        let enabled = args["enabled"]
+            .as_bool()
+            .ok_or("Campfire enabled is a boolean")?;
+        crate::state::replace_file(
+            &path,
+            &serde_json::to_vec(if enabled { voters } else { &[] })?,
+        )?;
+        if !enabled {
+            inner.room = None;
+        }
+        logging::record(
+            Level::Info,
+            Target::State,
+            "campfire.setting_changed",
+            Context::peer(&identity.machine),
+            || json!({"enabled":enabled}),
+            || Value::Null,
+        );
+        return Ok(view(&inner, &identity, enabled, args));
+    }
+    if !enabled {
+        inner.room = None;
+        return if action == "status" {
+            Ok(view(&inner, &identity, false, args))
+        } else {
+            Err("Campfire mode is disabled for this Boxen network".into())
+        };
+    }
+    let mut now = crate::jobs::now();
+    prune(&mut inner, now);
+    let mut arrival_description = None;
+    match action {
+        "status" => {}
+        "join" => {
+            let seconds = args["duration_seconds"]
+                .as_f64()
+                .filter(|s| s.is_finite() && *s > 0.)
+                .ok_or("A campfire stay has a positive, finite duration_seconds")?;
+            let millis = (seconds * 1000.).ceil();
+            if millis >= u64::MAX as f64 {
+                return Err("Campfire duration cannot be represented as a finite timestamp".into());
+            }
+            if inner.room.is_none() {
+                drop(inner);
+                let audience = audience(jobs, state, voters)?;
+                inner = jobs.campfire.0.lock().unwrap();
+                if electorate(state)? != voters || !setting(state, voters)? {
+                    return Err("Campfire is unavailable after a network or setting change".into());
+                }
+                now = crate::jobs::now();
+                prune(&mut inner, now);
+                now.checked_add(millis as u64)
+                    .ok_or("Campfire duration cannot be represented as a finite timestamp")?;
+                if inner.room.is_none() {
+                    let id = crate::state::random_hex()?;
+                    let sender = Address::Client {
+                        machine: state.public_key().into(),
+                        id: state.public_key().into(),
+                    };
+                    let invitation: Arc<str> = INVITATION.into();
+                    for (machine, recipient) in audience {
+                        inner.pending.push_back(delivery(
+                            machine,
+                            recipient,
+                            (&id, "invitation"),
+                            &sender,
+                            "A campfire has started",
+                            invitation.clone(),
+                        )?);
+                    }
+                    logging::record(
+                        Level::Info,
+                        Target::State,
+                        "campfire.started",
+                        Context::peer(&identity.machine),
+                        || json!({"room":id,"pending":inner.pending.len()}),
+                        || Value::Null,
+                    );
+                    inner.room = Some(Room {
+                        id,
+                        seats: Vec::new(),
+                        posts: Vec::new(),
+                    });
+                    jobs.notify();
+                }
+            }
+            let room = inner.room.as_mut().unwrap();
+            let expires_at_ms = now
+                .checked_add(millis as u64)
+                .ok_or("Campfire duration cannot be represented as a finite timestamp")?;
+            let mut arrivals = Vec::new();
+            if let Some(seat) = room.seats.iter_mut().find(|seat| seat.identity == identity) {
+                seat.expires_at_ms = expires_at_ms;
+                let position = seat.position;
+                arrival_description = Some(describe_seat(
+                    &room.seats.iter().find(|s| s.position == position).unwrap(),
+                    &room.seats,
+                ));
+            } else {
+                let position = (0..)
+                    .find(|position| !room.seats.iter().any(|seat| seat.position == *position))
+                    .unwrap();
+                let seat = Seat {
+                    identity: identity.clone(),
+                    name,
+                    expires_at_ms,
+                    position,
+                    owner,
+                };
+                let kind = if identity.resident.is_some() {
+                    "a resident"
+                } else {
+                    "a human visitor"
+                };
+                let announcement = format!(
+                    "{} ({kind}) has joined the campfire and settled {}.",
+                    seat.name,
+                    seat.location()
+                );
+                arrival_description = Some(describe_seat(&seat, &room.seats));
+                let id = crate::state::random_hex()?;
+                let sender = Address::Client {
+                    machine: state.public_key().into(),
+                    id: state.public_key().into(),
+                };
+                arrivals = fanout(
+                    &room.seats,
+                    (&room.id, &id),
+                    &sender,
+                    "Campfire arrival",
+                    &announcement,
+                )?;
+                room.posts.push(Post {
+                    id,
+                    author: None,
+                    name: "Campfire".into(),
+                    body: announcement,
+                    at_ms: now,
+                    arrival: Some(identity.clone()),
+                });
+                room.seats.push(seat);
+            }
+            logging::record(
+                Level::Info,
+                Target::State,
+                "campfire.joined",
+                Context::peer(&identity.machine),
+                || json!({"room":room.id,"resident":identity.resident,"expires_at_ms":expires_at_ms}),
+                || Value::Null,
+            );
+            if !arrivals.is_empty() {
+                inner.pending.extend(arrivals);
+                jobs.notify();
+            }
+        }
+        "leave" | "send" => {
+            let room = inner.room.as_mut().ok_or("There is no active campfire")?;
+            if args["room_id"] != room.id {
+                return Err("The campfire has changed since this request was prepared".into());
+            }
+            if action == "leave" {
+                room.seats.retain(|seat| seat.identity != identity);
+                logging::record(
+                    Level::Info,
+                    Target::State,
+                    "campfire.left",
+                    Context::peer(&identity.machine),
+                    || json!({"room":room.id,"resident":identity.resident}),
+                    || Value::Null,
+                );
+                prune(&mut inner, now);
+            } else {
+                let id = args["id"]
+                    .as_str()
+                    .ok_or("Campfire send has a message id")?;
+                crate::jobs::valid_id(id)?;
+                let body = args["body"]
+                    .as_str()
+                    .ok_or("Campfire send has a text body")?;
+                if let Some(prior) = room.posts.iter().find(|post| post.id == id) {
+                    if prior.author.as_ref() != Some(&identity) || prior.body != body {
+                        return Err("Campfire message id already identifies different input".into());
+                    }
+                    return Ok(view(&inner, &identity, true, args));
+                }
+                if !room.seats.iter().any(|seat| seat.identity == identity) {
+                    return Err("Campfire messages are accepted from current participants".into());
+                }
+                // The existing resident mailbox's text transport has a 32 KiB ceiling.
+                if body.len() > 32 * 1024 {
+                    return Err("The Boxen mailbox supports text bodies up to 32768 bytes".into());
+                }
+                let sender = match &identity.resident {
+                    Some(id) => Address::Resident { id: id.clone() },
+                    None => Address::Client {
+                        machine: identity.machine.clone(),
+                        id: identity.machine.clone(),
+                    },
+                };
+                let subject = format!("Campfire · {}", name.chars().take(55).collect::<String>());
+                let deliveries = fanout(
+                    room.seats.iter().filter(|seat| seat.identity != identity),
+                    (&room.id, id),
+                    &sender,
+                    &subject,
+                    body,
+                )?;
+                room.posts.push(Post {
+                    id: id.into(),
+                    author: Some(identity.clone()),
+                    name,
+                    body: body.into(),
+                    at_ms: now,
+                    arrival: None,
+                });
+                logging::record(
+                    Level::Info,
+                    Target::State,
+                    "campfire.message_accepted",
+                    Context::peer(&identity.machine),
+                    || json!({"room":room.id,"id":id,"body_bytes":body.len(),"recipients":deliveries.len()}),
+                    || Value::Null,
+                );
+                inner.pending.extend(deliveries);
+                jobs.notify();
+            }
+        }
+        _ => {
+            return Err(
+                "Campfire actions are status, join, leave, send, and operator set_enabled".into(),
+            );
+        }
+    }
+    let mut result = view(&inner, &identity, true, args);
+    if let Some(description) = arrival_description {
+        result["arrival_description"] = json!(description);
+    }
+    Ok(result)
+}
+
+fn describe_seat(seat: &Seat, company: &[Seat]) -> String {
+    let company: Vec<_> = company
+        .iter()
+        .filter(|other| other.identity != seat.identity)
+        .map(|other| format!("{} is sitting {}.", other.name, other.location()))
+        .collect();
+    let company = if company.is_empty() {
+        "The other seats are empty.".into()
+    } else {
+        company.join(" ")
+    };
+    format!(
+        "{WELCOME} {SCENE} Your seat is {}. {company}",
+        seat.location()
+    )
+}
+
+fn fanout<'a>(
+    seats: impl IntoIterator<Item = &'a Seat>,
+    source: (&str, &str),
+    sender: &Address,
+    subject: &str,
+    body: &str,
+) -> Result<Vec<Delivery>> {
+    let body: Arc<str> = body.into();
+    seats
+        .into_iter()
+        .filter_map(|seat| {
+            let id = seat.identity.resident.as_ref()?;
+            let owner = seat.owner.as_ref()?;
+            Some(delivery(
+                seat.identity.machine.clone(),
+                Recipient {
+                    id: id.clone(),
+                    owner: owner.clone(),
+                },
+                source,
+                sender,
+                subject,
+                body.clone(),
+            ))
+        })
+        .collect()
+}
+
+fn delivery(
+    machine: String,
+    recipient: Recipient,
+    source: (&str, &str),
+    sender: &Address,
+    subject: &str,
+    body: Arc<str>,
+) -> Result<Delivery> {
+    let id = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&(
+            "boxen-campfire",
+            source,
+            &machine,
+            &recipient.id
+        ))?)
+    );
+    Ok(Delivery {
+        machine,
+        recipient,
+        id,
+        sender: sender.clone(),
+        subject: subject.into(),
+        body,
+    })
+}
+
+fn view(inner: &Inner, identity: &Identity, enabled: bool, args: &Value) -> Value {
+    let Some(room) = inner.room.as_ref().filter(|_| enabled) else {
+        return json!({"enabled":enabled,"room":null});
+    };
+    let joined = room.seats.iter().any(|seat| &seat.identity == identity);
+    let (posts, next_after) = if joined {
+        let after = if args["room_id"] == room.id {
+            args["after"].as_u64().unwrap_or(0) as usize
+        } else {
+            0
+        }
+        .min(room.posts.len());
+        let mut size = 0;
+        let index = after
+            + room.posts[after..]
+                .iter()
+                .take(100)
+                .take_while(|post| {
+                    size += post.body.len() + 1024;
+                    size <= PAGE_BYTES
+                })
+                .count();
+        (&room.posts[after..index], index)
+    } else {
+        (&room.posts[..0], 0)
+    };
+    json!({"enabled":enabled,"room":{"id":room.id,"joined":joined,"welcome":WELCOME,
+        "seats":room.seats,"messages":posts,"next_after":next_after,"more":joined && next_after<room.posts.len()}})
+}
+
+pub fn dispatch(jobs: &Jobs) -> Option<u64> {
+    let mut inner = jobs.campfire.0.lock().unwrap();
+    if inner.room.is_none() && inner.pending.is_empty() {
+        return None;
+    }
+    let state = jobs.network_state().ok()?;
+    let voters = electorate(&state).unwrap_or_default();
+    if voters.first().map(String::as_str) != Some(state.public_key())
+        || !setting(&state, &voters).unwrap_or(false)
+    {
+        inner.room = None;
+    }
+    let now = crate::jobs::now();
+    prune(&mut inner, now);
+    for _ in 0..inner.pending.len().min(256) {
+        let delivery = inner.pending.pop_front().unwrap();
+        let route = if delivery.machine == state.public_key() {
+            Route::Local
+        } else if state.require_trust(&delivery.machine).is_ok() {
+            Route::Network(&delivery.machine)
+        } else {
+            logging::record(
+                Level::Warn,
+                Target::State,
+                "campfire.delivery_removed",
+                Context::peer(&delivery.machine),
+                || json!({"id":delivery.id}),
+                || Value::Null,
+            );
+            continue;
+        };
+        let spec = Send {
+            id: delivery.id.clone(),
+            to: Address::Resident {
+                id: delivery.recipient.id.clone(),
+            },
+            subject: delivery.subject.clone(),
+            body: delivery.body.to_string(),
+            reply_to: None,
+            in_reply_to: None,
+            service: None,
+            attachments: Vec::new(),
+            attachment_request: None,
+        };
+        let source = format!("campfire:{}:{}", state.public_key(), delivery.id);
+        if let Err(error) = jobs.accept_routed_mail(
+            &delivery.recipient.owner,
+            delivery.sender.clone(),
+            spec,
+            source,
+            route,
+        ) {
+            logging::record(
+                Level::Warn,
+                Target::State,
+                "campfire.delivery_deferred",
+                Context::peer(&delivery.machine),
+                || json!({"id":delivery.id,"error":error.to_string()}),
+                || Value::Null,
+            );
+            inner.pending.push_front(delivery);
+            break;
+        }
+    }
+    let expiry = inner
+        .room
+        .as_ref()
+        .and_then(|room| room.seats.iter().map(|s| s.expires_at_ms).min());
+    expiry
+        .into_iter()
+        .chain((!inner.pending.is_empty()).then_some(now.saturating_add(1000)))
+        .min()
+}
+
+pub fn waking(message: &Message) -> bool {
+    // The retained local sender or authenticated network envelope owns accepted_on.
+    source_matches(&message.source, &message.accepted_on, &message.id)
+}
+
+pub fn source_matches(source: &str, accepted_on: &str, message_id: &str) -> bool {
+    source
+        .strip_prefix("campfire:")
+        .and_then(|source| source.split_once(':'))
+        .is_some_and(|(machine, id)| machine == accepted_on && id == message_id)
+}

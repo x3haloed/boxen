@@ -295,13 +295,18 @@ impl Residents {
     pub(crate) fn contains(&self, id: &str) -> bool {
         self.entries.lock().unwrap().contains_key(id)
     }
-    pub fn auto_activation_targets(&self) -> Vec<(String, String)> {
+    pub fn mail_activation_targets(&self) -> Vec<(String, String, bool)> {
         self.entries
             .lock()
             .unwrap()
             .values()
-            .filter(|stored| stored.resident.auto_activate)
-            .map(|stored| (stored.resident.owner.clone(), stored.resident.id.clone()))
+            .map(|stored| {
+                (
+                    stored.resident.owner.clone(),
+                    stored.resident.id.clone(),
+                    stored.resident.auto_activate,
+                )
+            })
             .collect()
     }
 

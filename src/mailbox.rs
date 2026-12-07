@@ -118,7 +118,7 @@ struct Inner {
     file: Option<File>,
     seq: u64,
     messages: Vec<Message>,
-    resident_mail_sequences: HashMap<String, HashMap<String, u64>>,
+    resident_mail_sequences: HashMap<String, HashMap<String, (u64, u64)>>,
     ids: HashMap<String, usize>,
     sources: HashMap<String, String>,
     residents: HashSet<String>,
@@ -271,11 +271,16 @@ impl Mailboxes {
                 }
                 inner.ids.insert(message.id.clone(), inner.messages.len());
                 if let Address::Resident { id } = &message.to {
-                    inner
+                    let sequences = inner
                         .resident_mail_sequences
                         .entry(message.owner.clone())
                         .or_default()
-                        .insert(id.clone(), inner.seq);
+                        .entry(id.clone())
+                        .or_default();
+                    sequences.0 = inner.seq;
+                    if crate::campfire::waking(&message) {
+                        sequences.1 = inner.seq;
+                    }
                 }
                 inner.messages.push(message);
             }
@@ -398,7 +403,8 @@ impl Mailboxes {
             || (spec.body.is_empty()
                 && spec.attachments.is_empty()
                 && origin.is_none()
-                && spec.service.is_none())
+                && spec.service.is_none()
+                && !crate::campfire::source_matches(&source, &self.machine, &spec.id))
         {
             return Err("message body acceptance range is 1–32768 bytes".into());
         }
@@ -509,7 +515,7 @@ impl Mailboxes {
         }) || message.accepted_on != remote
             || message.subject.len() > 256
             || message.subject.trim().is_empty()
-            || (message.body.is_empty() && message.attachments.is_empty())
+            || (message.body.is_empty() && message.attachments.is_empty() && !crate::campfire::waking(&message))
             || message.body.len() > 32768
             || message.service.is_some()
             || message.origin.is_some()
@@ -1036,17 +1042,25 @@ impl Mailboxes {
         Ok((messages, next_after))
     }
     /// Sequence of the latest retained intake for this owner and resident.
-    pub fn resident_mail_sequence(&self, owner: &str, resident: &str) -> u64 {
+    pub fn activation_sequence(&self, owner: &str, resident: &str, waking_only: bool) -> u64 {
         let inner = self.inner.lock().unwrap();
         inner
             .resident_mail_sequences
             .get(owner)
             .and_then(|inboxes| inboxes.get(resident))
-            .copied()
-            .unwrap_or(0)
+            .map_or(0, |&(all, waking)| if waking_only { waking } else { all })
     }
 
     pub fn has_pending(&self, owner: &str, resident: &str, presented: &HashSet<String>) -> bool {
+        self.has_activation_pending(owner, resident, presented, false)
+    }
+    pub fn has_activation_pending(
+        &self,
+        owner: &str,
+        resident: &str,
+        presented: &HashSet<String>,
+        waking_only: bool,
+    ) -> bool {
         let target = Address::Resident {
             id: resident.into(),
         };
@@ -1055,13 +1069,27 @@ impl Mailboxes {
             .unwrap()
             .messages
             .iter()
-            .any(|m| m.owner == owner && m.to == target && !presented.contains(&m.id))
+            .any(|m| {
+                m.owner == owner
+                    && m.to == target
+                    && !presented.contains(&m.id)
+                    && (!waking_only || crate::campfire::waking(m))
+            })
     }
     pub fn pending(
         &self,
         owner: &str,
         resident: &str,
         presented: &HashSet<String>,
+    ) -> Vec<Message> {
+        self.activation_pending(owner, resident, presented, false)
+    }
+    pub fn activation_pending(
+        &self,
+        owner: &str,
+        resident: &str,
+        presented: &HashSet<String>,
+        waking_only: bool,
     ) -> Vec<Message> {
         let inner = self.inner.lock().unwrap();
         let mut bytes = 0;
@@ -1072,6 +1100,7 @@ impl Mailboxes {
                 m.owner == owner
                     && matches!(&m.to, Address::Resident { id } if id == resident)
                     && !presented.contains(&m.id)
+                    && (!waking_only || crate::campfire::waking(m))
             })
             .take(32)
             .take_while(|m| {

@@ -21,7 +21,7 @@ import tarfile
 import tempfile
 import time
 
-SUITES = ["platform", "smoke", "execution", "tool-approvals", "network", "workload", "antigravity", "claude", "agent-work", "thread-history", "transcript-import", "thread-import", "resident-promotion", "recovery", "resident", "resident-class", "mailbox",
+SUITES = ["platform", "smoke", "execution", "tool-approvals", "network", "workload", "antigravity", "claude", "agent-work", "thread-history", "transcript-import", "thread-import", "resident-promotion", "recovery", "resident", "resident-class", "mailbox", "campfire",
           "logging", "infrastructure", "scheduler", "events", "messaging", "guest-chat", "inference-runtime", "chat-completions", "inference-health", "compaction", "media", "attachments", "thread-move", "inference-probe", "knowledge", "knowledge-curation"]
 
 

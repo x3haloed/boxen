@@ -38,6 +38,7 @@ pub struct SubmitError {
 }
 
 pub enum Update {
+    Campfire(String, Result<Value, String>),
     Runtimes(Destination, u64, Result<crate::runtimes::Catalog, String>),
     RepoObserved(crate::model::ThreadKey, String, Result<Value, String>),
     ModelCatalog(

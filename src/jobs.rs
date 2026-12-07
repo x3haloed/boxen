@@ -1897,6 +1897,7 @@ pub struct Jobs {
     transitions: Mutex<()>,
     held_pending: Mutex<std::collections::HashSet<String>>,
     pub mailboxes: Arc<Mailboxes>,
+    pub campfire: crate::campfire::Campfire,
     pub connectors: crate::messaging::Connectors,
     pub schedules: crate::scheduler::Schedules,
     pub observations: Arc<crate::events::Events>,
@@ -2924,6 +2925,7 @@ impl Jobs {
             ),
             attachments: crate::attachments::Store::new(attachment_root),
             network: Mutex::new(None),
+            campfire: Default::default(),
             definitions,
             connectors,
             observations,
@@ -3019,7 +3021,11 @@ impl Jobs {
         wake.pending = true;
         self.wake.1.notify_one();
     }
-    fn dispatch_mail(self: &Arc<Self>, drained: &mut HashMap<String, u64>, retry_at: &mut u64) {
+    fn dispatch_mail(
+        self: &Arc<Self>,
+        drained: &mut HashMap<(String, bool), u64>,
+        retry_at: &mut u64,
+    ) {
         if let Err(error) = self.mailboxes.check() {
             logging::record(
                 Level::Warn,
@@ -3031,18 +3037,21 @@ impl Jobs {
             );
             return;
         }
-        for (owner, id) in self.residents.auto_activation_targets() {
+        for (owner, id, auto_activate) in self.residents.mail_activation_targets() {
             // Capture the intake sequence before checking pending mail. An intake
             // concurrent with the check either joins the batch or invalidates a
             // cached empty result on the next wake.
-            let sequence = self.mailboxes.resident_mail_sequence(&owner, &id);
-            if sequence == 0 || drained.get(&id) == Some(&sequence) {
+            let sequence = self.mailboxes.activation_sequence(&owner, &id, !auto_activate);
+            let drain_key = (id.clone(), auto_activate);
+            if sequence == 0 || drained.get(&drain_key) == Some(&sequence) {
                 continue;
             }
             let _transition = self.transitions.lock().unwrap();
             let result = (|| -> Result<()> {
                 let resident = self.residents.get(&owner, &id)?;
-                if !resident.auto_activate || self.thread_is_active(Some(&owner), &id) {
+                if resident.auto_activate != auto_activate
+                    || self.thread_is_active(Some(&owner), &id)
+                {
                     return Ok(());
                 }
                 if let Some(until) =
@@ -3053,10 +3062,11 @@ impl Jobs {
                     return Ok(());
                 }
                 let presented = self.assigned_mail(&owner, &id).into_keys().collect();
-                let batch = self.mailboxes.pending(&owner, &id, &presented);
+                let batch = self.mailboxes.activation_pending(&owner, &id, &presented, !auto_activate);
                 if batch.is_empty() {
-                    if !self.mailboxes.has_pending(&owner, &id, &presented) {
-                        drained.insert(id.clone(), sequence);
+                    if !self.mailboxes.has_activation_pending(&owner, &id, &presented, !auto_activate)
+                    {
+                        drained.insert(drain_key, sequence);
                         logging::record(
                             Level::Debug,
                             Target::Workload,
@@ -3144,7 +3154,7 @@ impl Jobs {
                 }
                 jobs.dispatch_holds();
                 jobs.dispatch_schedules();
-                let mut retry_at = u64::MAX;
+                let mut retry_at = crate::campfire::dispatch(&jobs).unwrap_or(u64::MAX);
                 jobs.dispatch_observations(&mut retry_at);
                 jobs.dispatch_mail(&mut drained_mailboxes, &mut retry_at);
                 let time = now();
@@ -3383,6 +3393,9 @@ impl Jobs {
         };
         let build_prompt = |batch: &Vec<Message>| {
             let system_messages: Vec<_> = batch.iter().filter_map(|message| {
+                if crate::campfire::waking(message) && matches!(message.subject.as_str(), "A campfire has started" | "Campfire arrival") {
+                    return Some(json!({"id":message.id,"source":"boxen_campfire_notice"}));
+                }
                 let Address::Client { machine, .. } = &message.sender else { return None; };
                 (message.source == format!("knowledge:{machine}:{}", message.id))
                     .then(|| json!({"id":message.id,"source":"boxen_knowledge_wake"}))

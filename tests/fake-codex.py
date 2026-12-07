@@ -56,7 +56,7 @@ def bridge_rejection_checks():
     probe('POST','/mcp',False,b'x'*64,delayed=True,stalled=True)
 
 def invoke(tool, arguments, number, dynamic=False, discard_receipt=False):
-    if not dynamic and (promoted_bridge or (work_bridge and tool in ('boxen_machines','boxen_work','boxen_thread_files','boxen_threads','boxen_knowledge'))):
+    if not dynamic and (promoted_bridge or (work_bridge and tool in ('boxen_machines','boxen_work','boxen_thread_files','boxen_threads','boxen_knowledge','boxen_campfire'))):
         response=mcp_call('tools/call',{'name':tool,'arguments':arguments},ident=number)
         assert 'result' in response,response
         repeated=mcp_call('tools/call',{'name':tool,'arguments':arguments},ident=number)
@@ -292,6 +292,10 @@ def work(prompt):
                 assert response['success'] and any(m['id']==incoming['id'] for m in page['messages'])
                 response,result=invoke('boxen_messages',json.loads(incoming['body'].split(':',1)[1]),252)
                 answer=json.dumps({'success':response['success'],'result':result})
+        if activation["directions"].startswith("CAMPFIRE:"):
+            args = json.loads(activation["directions"].split(":", 1)[1])
+            response, result = invoke("boxen_campfire", args, 300, dynamic=args["action"] == "join")
+            answer = json.dumps({"success": response["success"], "result": result})
         eligible = [m for m in activation["messages"] if m["body"].startswith("REPLY")]
         if eligible:
             incoming=eligible[0]

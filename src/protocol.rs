@@ -638,6 +638,14 @@ fn handle_inner(
             let jobs = jobs.ok_or("workload service not available")?;
             crate::network::retain_catalog(state, &remote, request["residents"].clone())?;
             session.send(&json!({"members":crate::network::members(state)?,"residents":crate::network::catalog(jobs)}))?;
+        } else if request["op"] == "campfire_witness" || request["op"] == "campfire_forward" {
+            let jobs = jobs.ok_or("workload service not available")?;
+            let result = if request["op"] == "campfire_witness" {
+                crate::campfire::witness(jobs, &remote, &request["members"])?
+            } else {
+                crate::campfire::forwarded(jobs, &remote, &request)?
+            };
+            send_operation_reply(&mut session, &mut attempt, &result, None)?;
         } else if request["op"] == "network_mail" {
             let jobs = jobs.ok_or("workload service not available")?;
             let message: crate::mailbox::Message =

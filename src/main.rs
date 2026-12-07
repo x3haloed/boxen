@@ -10,6 +10,7 @@ mod attachments;
 #[path = "../shared/browser_assignment.rs"]
 mod browser_assignment;
 mod browser_tools;
+mod campfire;
 mod chat;
 mod claude;
 mod codex;

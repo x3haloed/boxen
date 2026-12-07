@@ -323,6 +323,7 @@ pub fn operation(jobs: &Arc<Jobs>, actor: &str, request: &Value) -> Result<Value
                     ),
                 )
             }
+            "campfire" => crate::campfire::operator(jobs, actor, &request["args"]),
             "mailbox_status" => Ok(jobs.mailboxes.status()),
             "mailbox_send" => {
                 let client = request["client_id"].as_str().ok_or("client_id required")?;

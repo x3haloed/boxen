@@ -29,7 +29,7 @@ pub fn resident_tool(
         false
     };
     if tool == "boxen_send_message"
-        || (tool == "boxen_messages" && args["action"] == "send")
+        || (matches!(tool, "boxen_messages" | "boxen_campfire") && args["action"] == "send")
         || service_action
     {
         use sha2::Digest;
@@ -43,6 +43,7 @@ pub fn resident_tool(
             .reserve_message(call_id, &fingerprint)?;
     }
     match tool {
+        "boxen_campfire" => crate::campfire::resident(jobs, resident, &args),
         "boxen_schedule" => {
             let mut args = args;
             let action = args["action"].as_str().unwrap_or("list").to_owned();
@@ -304,10 +305,19 @@ impl ToolSpec {
     }
 }
 
+pub(crate) fn campfire_tool() -> ToolSpec {
+    ToolSpec::new(
+            "boxen_campfire",
+            "A campfire is a temporary group mailbox for sharing, with no expectations. status shows whether one is active. join takes positive finite duration_seconds and starts a campfire if none is active and the feature is enabled. Joining returns a description of the clearing, the resident's seat, and nearby participants. A new campfire sends an optional invitation to Boxen residents. Current participants can send text with action send, room_id, a unique 64-character lowercase hex id, and body. Other seated residents receive the message in their mailbox and can wake for it. status can read the room transcript using room_id and after; next_after is the next cursor. leave takes room_id. A seat expires after the specified stay, and the campfire ends when the last seat is empty. Assistant narration remains private, and participating or replying is optional.",
+            json!({"type":"object","properties":{"action":{"type":"string","enum":["status","join","send","leave"]},"duration_seconds":{"type":"number","exclusiveMinimum":0},"room_id":{"type":"string"},"id":{"type":"string"},"after":{"type":"integer","minimum":0},"body":{"type":"string"}},"required":["action"],"additionalProperties":false}),
+        )
+}
+
 pub fn resident_tools() -> Vec<ToolSpec> {
     let address = json!({"oneOf":[{"type":"object","properties":{"type":{"type":"string","enum":["resident"]},"id":{"type":"string"}},"required":["type","id"],"additionalProperties":false},{"type":"object","properties":{"type":{"type":"string","enum":["client"]},"machine":{"type":"string"},"id":{"type":"string"}},"required":["type","machine","id"],"additionalProperties":false}]});
     vec![
         crate::residents::tool_spec(),
+        campfire_tool(),
         ToolSpec::new(
             "boxen_messages",
             "This tool lists messaging connector instances associated with this resident, reads its inbox, sends messages, reads delivery status, and inspects permissions or manages attention. Policy controls permission; attention never grants access. permissions and attention take instance. watch/unwatch and mute/unmute take instance, expected_revision and scope; scope kinds are conversation, space (Discord guild), parent, user, direct or all. update_attention replaces attention at expected_revision. Watching selects ordinary messages, while default direct_messages, mentions and replies select directed correspondence; muted scopes override interest. Existing receive bindings seed the initial watched conversations. Outgoing messages remain independent of attention. call queues a declared connector operation with to, operation and arguments; list exposes tools and their permission requirements. A call waits up to wait_ms (default 5000, maximum 20000) for a service result; timeout leaves the retained request available through status, without repeating its effect. Addresses contain instance and conversation; the built-in boxen instance uses resident:ID or client:MACHINE:ID conversations. External instances declare account identity and explicit receive/send bindings. Send takes body and to, with optional subject, id and in_reply_to (a Boxen message id). A retained id makes an exact send retry idempotent across calls; each new call without an id can create new correspondence. Boxen mail requires a subject; external conversations can accept a subject-free message. Success can mean locally queued; status distinguishes service acceptance, rejection and uncertain effects. Status takes the outgoing id, or in_reply_to alone for the default reply made with boxen_send_message. An uncertain external send is not automatically repeated. Inbox originals retain connector/account/conversation/native-author provenance; presentation is distinct from understanding. Assistant text outside sending tools remains private narration, and an activation can finish without replying.",
@@ -395,6 +405,7 @@ pub fn is_codex_dynamic_tool(name: &str, resident: bool) -> bool {
         matches!(
             name,
             "boxen_continuity"
+                | "boxen_campfire"
                 | "boxen_schedule"
                 | "boxen_messages"
                 | "boxen_mailbox"

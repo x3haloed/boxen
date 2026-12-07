@@ -1,6 +1,7 @@
 mod activity;
 mod agents;
 mod attachments;
+mod campfire;
 mod client;
 mod console_style;
 mod conversation;
@@ -103,6 +104,7 @@ struct Observing {
 }
 #[derive(Default)]
 struct Data {
+    campfire: campfire::Campfire,
     model_catalogs: model_catalogs::Catalogs,
     runtimes: runtimes::Catalogs,
     tool_approvals: tool_approvals::State,
@@ -141,6 +143,7 @@ struct Data {
     sending: HashSet<String>,
 }
 enum Action {
+    Campfire(campfire::Event),
     LoadModelCatalog(model_catalogs::Runtime, Destination),
     LoadRuntimes(Destination),
     NewConversation,
@@ -563,6 +566,7 @@ impl Desktop {
                 Update::ToolApprovals(machine, result) => {
                     self.data.tool_approvals.received(machine, result)
                 }
+                Update::Campfire(send, result) => self.campfire_received(send, result),
                 Update::Mail(update) => self.mail_update(update),
                 Update::MachineRenamed(edit, result) => {
                     self.machine_connection_saved(edit, result.map(Some));
@@ -1137,6 +1141,7 @@ impl Desktop {
     }
     fn action(&mut self, action: Action) {
         match action {
+            Action::Campfire(event) => self.campfire_event(event),
             Action::LoadModelCatalog(runtime, destination) => {
                 self.load_model_catalog(runtime, destination)
             }
@@ -1337,6 +1342,9 @@ impl Desktop {
             ("New message…".into(), None),
             ("Show agents".into(), None),
             ("Show work".into(), None),
+            ("Show campfire".into(), None),
+            (if self.data.campfire.active() { "Join campfire" } else { "Start campfire" }.into(), None),
+            (if self.data.campfire.enabled() { "Turn off campfire mode" } else { "Turn on campfire mode" }.into(), None),
         ];
         for dest in &self.data.saved.destinations {
             for thread in self.data.catalogs.get(&dest.key).into_iter().flatten() {
@@ -1428,6 +1436,9 @@ impl Desktop {
                     5 => self.mail_action(correspondence::MailAction::New),
                     6 => self.data.saved.workspace.show_agents(),
                     7 => self.data.saved.workspace.show_work(),
+                    8 => self.campfire_event(campfire::Event::Open),
+                    9 => self.campfire_event(campfire::Event::Join),
+                    10 => self.campfire_event(campfire::Event::Toggle),
                     0 => self.action(Action::NewConversation),
                     1 => self.data.saved.workspace.show_list(),
                     2 => {
@@ -1602,6 +1613,7 @@ impl TabViewer for Viewer<'_> {
                     name.into()
                 }
             }
+            Pane::Campfire => "Campfire".into(),
             Pane::Agents => "Agents".into(),
             Pane::Work => "Work".into(),
             Pane::LivePulse => "Live pulse".into(),
@@ -1638,6 +1650,7 @@ impl TabViewer for Viewer<'_> {
             Pane::Thread(k) => egui::Id::new((&k.peer, &k.id)),
             Pane::Message(k) => egui::Id::new(("mail", &k.peer, &k.id)),
             Pane::Compose(id) => egui::Id::new(("compose", id)),
+            Pane::Campfire => egui::Id::new("campfire"),
             Pane::Agents => egui::Id::new("agents"),
             Pane::Work => egui::Id::new("work"),
             Pane::LivePulse => egui::Id::new("live-pulse"),
@@ -1695,6 +1708,7 @@ impl TabViewer for Viewer<'_> {
     }
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Pane) {
         match tab {
+            Pane::Campfire => campfire::panel(ui, self.data, self.actions),
             Pane::Agents => agents::panel(ui, self.data, self.actions),
             Pane::LivePulse => pulse::panel(ui, self.data, self.actions),
             Pane::Work => {
@@ -1883,6 +1897,7 @@ impl eframe::App for Desktop {
         }
         self.poll();
         self.observe();
+        self.campfire_poll();
     }
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -1922,6 +1937,14 @@ impl eframe::App for Desktop {
             });
         }
         let mut actions = vec![];
+        if self.data.campfire.active() {
+            egui::Panel::top("campfire-available").show(ui, |ui| {
+                let joined = self.data.campfire.joined();
+                if ui.button(if joined { "Campfire" } else { "Join campfire" }).clicked() {
+                    actions.push(Action::Campfire(if joined { campfire::Event::Open } else { campfire::Event::Join }));
+                }
+            });
+        }
         self.grid_workspace(ui, &mut actions);
         for action in actions {
             self.action(action)

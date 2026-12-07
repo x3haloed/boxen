@@ -545,3 +545,7 @@ mail. Codex and the built-in runtime receive filenames, sizes, and paths on the
 executing host. A model only receives the contents through an explicit file read;
 Boxen does not automatically inject text, pixels, or archive contents. See
 [the attachment protocol](attachments.md).
+
+## Campfire
+
+The [campfire](campfire.md) is an optional dockable scene with shared and participant scrollback. The command palette controls the mode and opens the scene. An active fire also offers a join button above the workspace.

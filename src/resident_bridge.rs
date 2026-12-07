@@ -24,7 +24,7 @@ pub const TOKEN_ENV: &str = "BOXEN_RESIDENT_BRIDGE_TOKEN";
 enum BridgeScope {
     Resident(Box<Resident>),
     Anonymous,
-    CodexWork { is_resident: bool },
+    CodexWork { resident: Option<Box<Resident>> },
 }
 
 impl BridgeScope {
@@ -37,20 +37,29 @@ impl BridgeScope {
     fn resident(&self) -> Option<&Resident> {
         match self {
             Self::Resident(resident) => Some(resident),
-            Self::Anonymous | Self::CodexWork { .. } => None,
+            Self::CodexWork { resident } => resident.as_deref(),
+            Self::Anonymous => None,
         }
     }
     fn tools(&self, jobs: &Jobs) -> Vec<Value> {
         let specs = match self {
             Self::Resident(_) => agent_tools::daemon_tools(jobs, true),
             Self::Anonymous => agent_tools::daemon_tools(jobs, false),
-            Self::CodexWork { is_resident } => crate::work_tools::tools_for(jobs, *is_resident),
+            Self::CodexWork { resident } => {
+                let mut specs = crate::work_tools::tools_for(jobs, resident.is_some());
+                if resident.is_some() {
+                    specs.push(agent_tools::campfire_tool());
+                }
+                specs
+            }
         };
         specs.iter().map(agent_tools::ToolSpec::to_mcp).collect()
     }
     fn allows(&self, tool: &str) -> bool {
         match self {
-            Self::CodexWork { .. } => crate::work_tools::is_tool(tool),
+            Self::CodexWork { resident } => {
+                crate::work_tools::is_tool(tool) || (resident.is_some() && tool == "boxen_campfire")
+            }
             Self::Anonymous => {
                 crate::work_tools::is_tool(tool) || agent_tools::is_observation_tool(tool)
             }
@@ -80,8 +89,8 @@ impl Bridge {
         Self::start_scoped(jobs, run, BridgeScope::Anonymous)
     }
     pub fn start_codex_work(jobs: Arc<Jobs>, run: Arc<Run>) -> Result<Self> {
-        let is_resident = run.snapshot().record.resident.is_some();
-        Self::start_scoped(jobs, run, BridgeScope::CodexWork { is_resident })
+        let resident = run.snapshot().record.resident.map(Box::new);
+        Self::start_scoped(jobs, run, BridgeScope::CodexWork { resident })
     }
     fn start_scoped(jobs: Arc<Jobs>, run: Arc<Run>, scope: BridgeScope) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -427,7 +436,20 @@ mod tests {
         assert!(anon.allows("boxen_adapter"));
         assert!(!anon.allows("boxen_continuity"));
 
-        let codex_resident_work = BridgeScope::CodexWork { is_resident: true };
+        let resident = jobs
+            .create_resident(
+                &"0".repeat(64),
+                serde_json::from_value(json!({
+                    "id":"1".repeat(64),
+                    "name":"Fixture resident",
+                    "cwd":std::env::temp_dir(),
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let codex_resident_work = BridgeScope::CodexWork {
+            resident: Some(Box::new(resident)),
+        };
         let crw_names: Vec<_> = codex_resident_work
             .tools(&jobs)
             .into_iter()
@@ -437,8 +459,10 @@ mod tests {
         assert!(!crw_names.iter().any(|n| n == "boxen_threads"));
         assert!(!crw_names.iter().any(|n| n == "boxen_observations"));
         assert!(!codex_resident_work.allows("boxen_observations"));
+        assert!(codex_resident_work.allows("boxen_campfire"));
+        assert!(crw_names.iter().any(|n| n == "boxen_campfire"));
 
-        let codex_anon_work = BridgeScope::CodexWork { is_resident: false };
+        let codex_anon_work = BridgeScope::CodexWork { resident: None };
         let caw_names: Vec<_> = codex_anon_work
             .tools(&jobs)
             .into_iter()
@@ -448,6 +472,9 @@ mod tests {
             caw_names.iter().any(|n| n == "boxen_threads"),
             crate::thread_history::agent_continuity_enabled()
         );
+
+        assert!(!codex_anon_work.allows("boxen_campfire"));
+        assert!(!caw_names.iter().any(|n| n == "boxen_campfire"));
 
         std::fs::remove_dir_all(dir).unwrap();
     }
