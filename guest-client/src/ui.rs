@@ -533,15 +533,15 @@ impl Chat {
             }
             return false;
         }
-        let Some(view) = self
-            .session
-            .as_ref()
-            .and_then(|session| session.view_since(self.revision))
-        else {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        let Some(view) = session.view_since(self.revision) else {
             return false;
         };
         self.revision = view.revision;
         self.history = view.history;
+        session.mark_presented(self.history.len());
         if let Some(resident) = view.resident {
             self.resident = resident;
         }

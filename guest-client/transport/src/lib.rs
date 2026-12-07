@@ -245,7 +245,7 @@ pub fn fresh_presence(sent_at: u64) -> bool {
 pub struct PendingMessages(std::collections::VecDeque<(String, Message)>);
 
 impl PendingMessages {
-    pub fn insert(&mut self, ack_id: String, message: Message) -> Result<()> {
+    pub fn insert(&mut self, ack_id: String, message: Message) -> Result<bool> {
         if let Some((receipt, prior)) = self.0.iter_mut().find(|(_, prior)| prior.id == message.id)
         {
             if *prior != message {
@@ -254,8 +254,10 @@ impl PendingMessages {
             *receipt = ack_id;
         } else if self.0.len() < 128 {
             self.0.push_back((ack_id, message));
+        } else {
+            return Ok(false);
         }
-        Ok(())
+        Ok(true)
     }
 
     pub fn deliver(
@@ -263,25 +265,25 @@ impl PendingMessages {
         connection: &mut Connection,
         mut accept: impl FnMut(&Message) -> Result<bool>,
     ) -> Result<()> {
+        let mut first_error = None;
         for _ in 0..self.0.len() {
             let (receipt, message) = self.0.front().expect("pending message");
-            match accept(message).and_then(|ready| {
-                if ready {
-                    connection.ack(std::slice::from_ref(receipt))?;
-                }
-                Ok(ready)
-            }) {
+            match accept(message) {
                 Ok(true) => {
+                    if let Err(error) = connection.ack(std::slice::from_ref(receipt)) {
+                        self.0.rotate_left(1);
+                        return Err(error);
+                    }
                     self.0.pop_front();
                 }
                 Ok(false) => self.0.rotate_left(1),
                 Err(error) => {
                     self.0.rotate_left(1);
-                    return Err(error);
+                    first_error.get_or_insert(error);
                 }
             }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 }
 
@@ -290,6 +292,42 @@ impl PendingMessages {
 pub struct Delivery {
     pub ack_id: String,
     message: PubSubMessage,
+}
+
+pub struct PullBatch {
+    pub deliveries: Vec<Delivery>,
+    pub reduced_batch: bool,
+    pub wait_elapsed: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PullResponse {
+    #[serde(default)]
+    received_messages: Vec<Delivery>,
+}
+
+fn decode_pull(bytes: &[u8]) -> Result<PullResponse> {
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(PullResponse::default());
+    }
+    serde_json::from_slice(bytes).map_err(|_| InvalidResponse("pull").into())
+}
+
+#[cfg(test)]
+#[test]
+fn pull_accepts_empty_responses_and_rejects_malformed_responses() {
+    for bytes in [
+        b"".as_slice(),
+        b"  \n",
+        b"{}",
+        br#"{"receivedMessages":[]}"#,
+    ] {
+        assert!(decode_pull(bytes).unwrap().received_messages.is_empty());
+    }
+    assert!(decode_pull(b"{").is_err());
+    let response = decode_pull(br#"{"receivedMessages":[{"ackId":"test","message":{}}]}"#).unwrap();
+    assert_eq!(response.received_messages[0].ack_id, "test");
 }
 
 #[derive(Deserialize)]
@@ -525,34 +563,57 @@ impl Connection {
     }
 
     pub fn pull(&mut self) -> Result<Vec<Delivery>> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Batch {
-            #[serde(default)]
-            received_messages: Vec<Delivery>,
-        }
-        let url = format!("{}:pull", self.subscription);
-        // This bounded, single-worker loop also publishes queued chat and presence.
-        // Immediate pulls avoid repeatedly abandoning long polls at the HTTP timeout;
-        // both callers pace empty polls, so waiting never stalls those other duties.
-        let batch = self.post::<Batch>(
-            "pull",
-            url.clone(),
-            json!({"maxMessages":6,"returnImmediately":true}),
-        );
-        let batch = match batch {
-            Err(error) if error.is::<InvalidResponse>() => self.post::<Batch>(
-                "pull",
-                url,
-                json!({"maxMessages":1,"returnImmediately":true}),
-            ),
-            result => result,
-        };
-        match batch {
-            Ok(response) => Ok(response.received_messages),
+        match self.pull_batch(false) {
+            Ok(batch) => Ok(batch.deliveries),
             Err(error) if error.is::<PullTimeout>() => Ok(Vec::new()),
             Err(error) => Err(error),
         }
+    }
+
+    pub fn pull_batch(&mut self, wait: bool) -> Result<PullBatch> {
+        let url = format!("{}:pull", self.subscription);
+        let request = |max| {
+            if wait {
+                json!({"maxMessages":max})
+            } else {
+                json!({"maxMessages":max,"returnImmediately":true})
+            }
+        };
+        let batch = self.pull_response(&url, request(6));
+        let reduced_batch = batch
+            .as_ref()
+            .is_err_and(|error| error.is::<InvalidResponse>());
+        let batch = match batch {
+            Err(_) if reduced_batch => self.pull_response(&url, request(1)),
+            result => result,
+        };
+        match batch {
+            Ok(response) => Ok(PullBatch {
+                deliveries: response.received_messages,
+                reduced_batch,
+                wait_elapsed: false,
+            }),
+            Err(error) if wait && error.is::<PullTimeout>() => Ok(PullBatch {
+                deliveries: Vec::new(),
+                reduced_batch,
+                wait_elapsed: true,
+            }),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn pull_response(&mut self, url: &str, body: Value) -> Result<PullResponse> {
+        let bytes = self
+            .post_response("pull", url, body)?
+            .into_body()
+            .with_config()
+            .limit(RESPONSE_LIMIT)
+            .read_to_vec()
+            .map_err(|error| match error {
+                ureq::Error::BodyExceedsLimit(_) => InvalidResponse("pull").into(),
+                _ => request_failure("read pull response", &error),
+            })?;
+        decode_pull(&bytes)
     }
 
     pub fn ack(&mut self, ids: &[String]) -> Result<()> {
@@ -572,6 +633,20 @@ impl Connection {
         url: String,
         body: Value,
     ) -> Result<T> {
+        self.post_response(operation, &url, body)?
+            .into_body()
+            .with_config()
+            .limit(RESPONSE_LIMIT)
+            .read_json()
+            .map_err(|_| InvalidResponse(operation).into())
+    }
+
+    fn post_response(
+        &mut self,
+        operation: &'static str,
+        url: &str,
+        body: Value,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
         self.authenticate()?;
         let token = &self
             .token
@@ -586,22 +661,22 @@ impl Connection {
             request = request
                 .config()
                 .timeout_global(Some(Duration::from_secs(5)))
+                .timeout_recv_response(Some(Duration::from_secs(4)))
                 .build();
         }
         let response = request.send_json(body);
         if matches!(response, Err(ureq::Error::StatusCode(401))) {
             self.token = None;
         }
-        if operation == "pull" && matches!(response, Err(ureq::Error::Timeout(_))) {
+        if operation == "pull"
+            && matches!(
+                response,
+                Err(ureq::Error::Timeout(ureq::Timeout::RecvResponse))
+            )
+        {
             return Err(PullTimeout.into());
         }
-        response
-            .map_err(|error| request_failure(operation, &error))?
-            .into_body()
-            .with_config()
-            .limit(RESPONSE_LIMIT)
-            .read_json()
-            .map_err(|_| InvalidResponse(operation).into())
+        response.map_err(|error| request_failure(operation, &error))
     }
 }
 
@@ -627,12 +702,43 @@ impl std::fmt::Display for InvalidResponse {
 
 impl Error for InvalidResponse {}
 
-fn request_failure(operation: &str, error: &ureq::Error) -> Box<dyn Error + Send + Sync> {
-    match error {
-        ureq::Error::StatusCode(code) => format!("{operation} failed (HTTP {code})").into(),
-        ureq::Error::Timeout(_) => format!("{operation} timed out").into(),
-        _ => format!("{operation} network request failed").into(),
+#[derive(Debug)]
+struct RequestFailure(String);
+
+impl std::fmt::Display for RequestFailure {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.write_str(&self.0)
     }
+}
+
+impl Error for RequestFailure {}
+
+/// Only returns descriptions composed by this transport from operation names,
+/// fixed error categories and HTTP status codes.
+pub fn diagnostic_error(error: &(dyn Error + 'static)) -> Option<String> {
+    if let Some(error) = error.downcast_ref::<RequestFailure>() {
+        return Some(error.to_string());
+    }
+    if error.is::<InvalidResponse>() || error.is::<PullTimeout>() {
+        return Some(error.to_string());
+    }
+    if error.is::<base64::DecodeError>() {
+        return Some("invalid_base64".into());
+    }
+    if error.is::<serde_json::Error>() {
+        return Some("invalid_envelope_json".into());
+    }
+    None
+}
+
+fn request_failure(operation: &str, error: &ureq::Error) -> Box<dyn Error + Send + Sync> {
+    let description = match error {
+        ureq::Error::StatusCode(code) => format!("{operation} failed (HTTP {code})"),
+        ureq::Error::Timeout(_) => format!("{operation} timed out"),
+        ureq::Error::HostNotFound => format!("{operation} DNS lookup failed"),
+        _ => format!("{operation} network request failed"),
+    };
+    RequestFailure(description).into()
 }
 
 fn resource_id(id: &str) -> bool {

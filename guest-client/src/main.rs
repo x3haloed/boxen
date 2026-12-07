@@ -1,5 +1,6 @@
 //! Portable native client for a Boxen guest conversation.
 mod attachments;
+mod diagnostics;
 #[cfg(all(target_os = "macos", not(cosmo)))]
 mod mac_ui;
 #[cfg(all(target_os = "macos", not(cosmo)))]

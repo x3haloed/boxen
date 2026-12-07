@@ -49,3 +49,13 @@ Replacing or removing the app
 Quit the app before replacing it with a newer copy. To uninstall the program,
 move Boxen Guest Chat from Applications to Trash. Local settings and history
 remain available for a later installation.
+
+Missing replies or stale presence
+---------------------------------
+Reproduce the issue and note the time. Paste this in Terminal to collect the
+sync logs into Boxen-Guest-Chat-sync.txt on your Desktop:
+
+find "$HOME/.boxen-guest/history" -type f \( -name sync.log -o -name sync.log.1 \) -exec cat {} + > "$HOME/Desktop/Boxen-Guest-Chat-sync.txt"
+
+Share that text file with the person helping you. The logs include delivery,
+presence, and error information and omit chat text, files, and credentials.

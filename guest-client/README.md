@@ -111,11 +111,35 @@ Each part is retained before acknowledgment. Boxen and the client assemble and
 verify the original bytes before accepting the associated message. Incomplete
 staging expires after 31 days and completed originals remain in local storage.
 
-The client and host runner use immediate Pub/Sub pulls, with a one-second
-pause between successful sync passes. This keeps outgoing messages and presence
-probes moving while the incoming subscription is empty. Offline still means no
-fresh resident presence has arrived within 45 seconds; a cloud connection alone
-does not establish resident availability.
+The client normally waits briefly for incoming Pub/Sub deliveries and checks
+with an immediate pull after a quiet wait. It drains available batches
+without an added pause. Outgoing publication and presence probe errors are
+retried independently of receiving. The host runner continues to use
+immediate pulls.
+
+The client probes more frequently while the resident is offline. Ready and
+Working expire 30 seconds after the last fresh resident heartbeat. Out-of-order
+and expired updates cannot revive the indicator. Connected reflects the
+guest's cloud receive connection, separately from resident presence.
+
+### Collecting sync diagnostics
+
+The client writes metadata-only JSON lines to `sync.log` in the conversation's
+history folder, along with one rotated file named `sync.log.1`. Each file is
+limited to 512 KiB. The default history folder is `~/.boxen-guest/history`.
+Reproduce the issue, then use Terminal to find and combine those files on the
+Desktop:
+
+```sh
+find "$HOME/.boxen-guest/history" -type f \( -name sync.log -o -name sync.log.1 \) \
+  -exec cat {} + > "$HOME/Desktop/Boxen-Guest-Chat-sync.txt"
+```
+
+Send the resulting text file with the approximate time of the missing reply.
+It includes connection failures and HTTP status codes, delivery counts, invalid
+envelopes, attachment waits, journal and acknowledgment outcomes, and history
+updates. It omits message text, attachment names and contents, account and
+subscription names, credentials, and acknowledgment IDs.
 
 Use updated builds of the host runner and native client together for file
 transfer. A text-only client can consume a Pub/Sub delivery it cannot display.

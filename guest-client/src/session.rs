@@ -1,23 +1,30 @@
+use crate::diagnostics::Diagnostics;
 use boxen_guest_transport::{
     Attachment, BlobStore, Connection, Control, Message, Packet, PendingMessages, Presence, Result,
     fresh_presence, hash_id, lock_channel, new_id, now_seconds,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::{
     collections::{HashMap, VecDeque},
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Seek, SeekFrom, Write},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
 
 const PENDING_LIMIT: usize = 256;
+const PRESENCE_LEASE: Duration = Duration::from_secs(30);
 
 pub struct Session {
     state: Arc<Mutex<Store>>,
     files: Arc<Mutex<BlobStore>>,
+    presented: Arc<AtomicUsize>,
 }
 
 #[derive(Clone)]
@@ -60,37 +67,31 @@ impl Session {
         let files = Arc::new(Mutex::new(BlobStore::new(channel.join("files"))?));
         let worker_files = files.clone();
         let weak = Arc::downgrade(&state);
-        Ok((Self { state, files }, move || {
-            let mut connection = connection;
-            let mut permission_check = verified.then(Instant::now);
-            let mut last_probe: Option<Instant> = None;
-            let mut pending = PendingMessages::default();
-            let mut retry = Duration::from_secs(1);
-            while let Some(state) = weak.upgrade() {
-                let result = synchronize(
-                    &mut connection,
-                    &state,
-                    &worker_files,
-                    &mut permission_check,
-                    &mut last_probe,
-                    &mut pending,
-                );
-                state.lock().unwrap().set_status(if result.is_ok() {
-                    "Connected"
-                } else {
-                    "Sync paused; retrying"
-                });
-                drop(state);
-                if result.is_ok() {
-                    retry = Duration::from_secs(1);
-                    thread::sleep(Duration::from_secs(1));
-                } else {
-                    permission_check = None;
-                    thread::sleep(retry);
-                    retry = (retry * 2).min(Duration::from_secs(15));
+        let presented = Arc::new(AtomicUsize::new(0));
+        let worker_presented = presented.clone();
+        Ok((
+            Self {
+                state,
+                files,
+                presented,
+            },
+            move || {
+                let mut sync = SyncWorker::new(connection, Diagnostics::new(&channel));
+                while let Some(state) = weak.upgrade() {
+                    let delay = sync.pass(
+                        &state,
+                        &worker_files,
+                        worker_presented.load(Ordering::Relaxed),
+                    );
+                    drop(state);
+                    thread::sleep(delay);
                 }
-            }
-        }))
+            },
+        ))
+    }
+
+    pub fn mark_presented(&self, entries: usize) {
+        self.presented.store(entries, Ordering::Relaxed);
     }
 
     pub fn send(
@@ -124,10 +125,7 @@ impl Session {
 
     pub fn view_since(&self, revision: u64) -> Option<View> {
         let mut state = self.state.lock().unwrap();
-        if state.presence != Presence::Offline && !fresh_presence(state.presence_at) {
-            state.presence = Presence::Offline;
-            state.revision += 1;
-        }
+        state.expire_presence(Instant::now());
         (revision != state.revision).then(|| View {
             revision: state.revision,
             status: state.status,
@@ -139,88 +137,286 @@ impl Session {
     }
 }
 
-fn synchronize(
-    connection: &mut Connection,
-    state: &Mutex<Store>,
-    files: &Mutex<BlobStore>,
-    checked: &mut Option<Instant>,
-    last_probe: &mut Option<Instant>,
-    pending: &mut PendingMessages,
-) -> Result<()> {
-    if checked.is_none_or(|time| time.elapsed() >= Duration::from_secs(60)) {
-        connection.check_permissions()?;
-        *checked = Some(Instant::now());
-    }
-    let outgoing = state.lock().unwrap().pending.front().cloned();
-    if let Some(packet) = outgoing {
-        for file in &packet.files {
-            let bytes = files.lock().unwrap().read(file)?;
-            connection.publish_file(file, &bytes)?;
+struct SyncWorker {
+    connection: Connection,
+    log: Diagnostics,
+    next_probe: Option<Instant>,
+    next_send: Option<Instant>,
+    next_summary: Option<Instant>,
+    pending: PendingMessages,
+    wait: bool,
+    retry: Duration,
+    presented: usize,
+    presence: Presence,
+}
+
+impl SyncWorker {
+    fn new(connection: Connection, mut log: Diagnostics) -> Self {
+        log.event(
+            "sync_started",
+            json!({"version": env!("CARGO_PKG_VERSION")}),
+        );
+        Self {
+            connection,
+            log,
+            next_probe: None,
+            next_send: None,
+            next_summary: None,
+            pending: PendingMessages::default(),
+            wait: true,
+            retry: Duration::from_secs(1),
+            presented: 0,
+            presence: Presence::Offline,
         }
-        connection.publish(&packet)?;
-        state
-            .lock()
-            .unwrap()
-            .append(Record::Published { id: packet.id })?;
     }
-    let probe_delay = if state.lock().unwrap().presence == Presence::Offline {
-        30
-    } else {
-        12
-    };
-    if last_probe.is_none_or(|time| time.elapsed() >= Duration::from_secs(probe_delay)) {
-        connection.control(&Control::PresenceProbe {
-            sent_at: now_seconds(),
-        })?;
-        *last_probe = Some(Instant::now());
-    }
-    let mut acknowledged = Vec::new();
-    for delivery in connection.pull()? {
-        match delivery.decode() {
-            Ok(Packet::Message(message)) => {
-                pending.insert(delivery.ack_id, message)?;
-                continue;
+
+    fn pass(
+        &mut self,
+        state: &Mutex<Store>,
+        files: &Mutex<BlobStore>,
+        presented: usize,
+    ) -> Duration {
+        if self.presented != presented {
+            self.presented = presented;
+            self.log
+                .event("view_updated", json!({"history_entries": presented}));
+        }
+        let presence = {
+            let mut store = state.lock().unwrap();
+            store.expire_presence(Instant::now());
+            store.presence
+        };
+        if presence != self.presence {
+            self.presence = presence;
+            self.log
+                .event("presence_changed", json!({"state": presence}));
+        }
+        if self.next_probe.is_none_or(|at| Instant::now() >= at) {
+            let result = self.connection.control(&Control::PresenceProbe {
+                sent_at: now_seconds(),
+            });
+            let delay = if presence == Presence::Offline || result.is_err() {
+                6
+            } else {
+                12
+            };
+            self.next_probe = Some(Instant::now() + Duration::from_secs(delay));
+            match result {
+                Ok(()) => self.log.event("presence_probe_sent", json!({})),
+                Err(error) => self.log.failure("presence_probe", error.as_ref()),
             }
-            Ok(Packet::Control(Control::File(chunk))) => match chunk.bytes() {
-                Ok(bytes) => files.lock().unwrap().insert(&chunk, &bytes)?,
-                Err(_) => eprintln!("Guest Pub/Sub discarded an invalid attachment chunk."),
-            },
-            Ok(Packet::Control(Control::Presence {
-                sent_at,
-                name,
-                state: presence,
-            })) => {
-                let mut store = state.lock().unwrap();
-                if fresh_presence(sent_at)
-                    && sent_at >= store.presence_at
-                    && !name.is_empty()
-                    && name.len() <= 1024
-                {
-                    store.presence_at = sent_at;
-                    if store.presence != presence || store.resident.as_ref() != Some(&name) {
-                        store.presence = presence;
-                        store.resident = Some(name);
-                        store.revision += 1;
+        }
+
+        let send_paused = if self.next_send.is_none_or(|at| Instant::now() >= at) {
+            self.next_send = None;
+            if let Err(error) = self.publish_outgoing(state, files) {
+                self.log.failure("publish_outgoing", error.as_ref());
+                self.next_send = Some(Instant::now() + Duration::from_secs(5));
+            }
+            self.next_send.is_some()
+        } else {
+            true
+        };
+
+        // A failed publish or presence probe cannot skip the receive pass.
+        let batch = match self.connection.pull_batch(self.wait) {
+            Ok(batch) => batch,
+            Err(error) => {
+                self.log.failure("pull", error.as_ref());
+                state.lock().unwrap().set_status("Sync paused; retrying");
+                self.wait = true;
+                let delay = self.retry;
+                self.retry = (delay * 2).min(Duration::from_secs(8));
+                return delay;
+            }
+        };
+        let received = batch.deliveries.len();
+        let waited = self.wait;
+        // Check an immediate pull after a quiet wait. Its result independently
+        // distinguishes a healthy idle subscription from a stalled endpoint.
+        self.wait = !batch.wait_elapsed;
+        if received != 0
+            || batch.reduced_batch
+            || self.next_summary.is_none_or(|at| Instant::now() >= at)
+        {
+            self.log.event(
+                "pull_result",
+                json!({
+                    "deliveries": received,
+                    "wait": waited,
+                    "wait_elapsed": batch.wait_elapsed,
+                    "reduced_batch": batch.reduced_batch,
+                }),
+            );
+            self.next_summary = Some(Instant::now() + Duration::from_secs(30));
+        }
+        if !batch.wait_elapsed {
+            self.retry = Duration::from_secs(1);
+            let status = if self.receive(state, files, batch.deliveries) {
+                if send_paused {
+                    "Receiving; send retrying"
+                } else {
+                    "Connected"
+                }
+            } else {
+                "Receive retrying"
+            };
+            state.lock().unwrap().set_status(status);
+        }
+        if received > 0 || batch.wait_elapsed {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(250)
+        }
+    }
+
+    fn publish_outgoing(&mut self, state: &Mutex<Store>, files: &Mutex<BlobStore>) -> Result<()> {
+        let outgoing = state.lock().unwrap().pending.front().cloned();
+        if let Some(packet) = outgoing {
+            for file in &packet.files {
+                let bytes = files.lock().unwrap().read(file)?;
+                self.connection.publish_file(file, &bytes)?;
+            }
+            self.connection.publish(&packet)?;
+            state
+                .lock()
+                .unwrap()
+                .append(Record::Published { id: packet.id })?;
+            self.log.event("outgoing_published", json!({}));
+        }
+        Ok(())
+    }
+
+    fn receive(
+        &mut self,
+        state: &Mutex<Store>,
+        files: &Mutex<BlobStore>,
+        deliveries: Vec<boxen_guest_transport::Delivery>,
+    ) -> bool {
+        let mut healthy = true;
+        let mut acknowledged = Vec::new();
+        for delivery in deliveries {
+            match delivery.decode() {
+                Ok(Packet::Message(message)) => {
+                    let attachments = message.files.len();
+                    match self.pending.insert(delivery.ack_id, message) {
+                        Ok(true) => self
+                            .log
+                            .event("reply_received", json!({"attachments": attachments})),
+                        Ok(false) => self.log.event("reply_buffer_full", json!({})),
+                        Err(error) => {
+                            healthy = false;
+                            self.log.failure("reply_buffer", error.as_ref());
+                        }
                     }
+                    continue;
+                }
+                Ok(Packet::Control(Control::File(chunk))) => match chunk.bytes() {
+                    Ok(bytes) => {
+                        let result = files.lock().unwrap().insert(&chunk, &bytes);
+                        if let Err(error) = result {
+                            healthy = false;
+                            self.log.failure("attachment_store", error.as_ref());
+                            continue;
+                        }
+                        self.log.event("attachment_part_saved", json!({}));
+                    }
+                    Err(_) => self
+                        .log
+                        .event("invalid_delivery", json!({"kind": "attachment_part"})),
+                },
+                Ok(Packet::Control(Control::Presence {
+                    sent_at,
+                    name,
+                    state: presence,
+                })) => {
+                    let accepted = state
+                        .lock()
+                        .unwrap()
+                        .observe_presence(sent_at, name, presence);
+                    self.log.event(
+                        "presence_received",
+                        json!({"accepted": accepted, "state": presence}),
+                    );
+                }
+                Ok(Packet::Control(Control::PresenceProbe { .. })) => {
+                    self.log
+                        .event("unexpected_delivery", json!({"kind": "presence_probe"}));
+                }
+                Err(error) => {
+                    self.log.event(
+                        "invalid_delivery",
+                        json!({
+                            "kind": boxen_guest_transport::diagnostic_error(error.as_ref())
+                                .as_deref().unwrap_or("envelope")
+                        }),
+                    );
                 }
             }
-            _ => eprintln!("Guest Pub/Sub discarded an invalid message envelope."),
+            acknowledged.push(delivery.ack_id);
         }
-        acknowledged.push(delivery.ack_id);
-    }
-    connection.ack(&acknowledged)?;
-    pending.deliver(connection, |message| {
-        {
-            let store = files.lock().unwrap();
-            for file in &message.files {
-                if store.complete(file)?.is_none() {
+        let mut waiting = 0;
+        let mut ready = 0;
+        let result = self.pending.deliver(&mut self.connection, |message| {
+            let completed = {
+                let store = files.lock().unwrap();
+                message
+                    .files
+                    .iter()
+                    .try_fold(true, |ready, file| -> Result<bool> {
+                        Ok(store.complete(file)?.is_some() && ready)
+                    })
+            };
+            match completed {
+                Ok(false) => {
+                    waiting += 1;
                     return Ok(false);
                 }
+                Err(error) => {
+                    self.log.failure("attachment_assemble", error.as_ref());
+                    return Err(error);
+                }
+                Ok(true) => {}
+            }
+            let saved = {
+                let mut store = state.lock().unwrap();
+                store.receive(message).map(|new| (new, store.history.len()))
+            };
+            match saved {
+                Ok((new, entries)) => self.log.event(
+                    "reply_retained",
+                    json!({
+                        "duplicate": !new, "history_entries": entries,
+                    }),
+                ),
+                Err(error) => {
+                    self.log.failure("reply_journal", error.as_ref());
+                    return Err(error);
+                }
+            }
+            ready += 1;
+            Ok(true)
+        });
+        match result {
+            Ok(()) if ready != 0 => self
+                .log
+                .event("replies_acknowledged", json!({"count": ready})),
+            Ok(()) => {}
+            Err(error) => {
+                healthy = false;
+                self.log.failure("deliver_replies", error.as_ref());
             }
         }
-        state.lock().unwrap().receive(message.clone())?;
-        Ok(true)
-    })
+        if waiting != 0 && (ready != 0 || !acknowledged.is_empty()) {
+            self.log
+                .event("replies_waiting_for_attachments", json!({"count": waiting}));
+        }
+        if let Err(error) = self.connection.ack(&acknowledged) {
+            healthy = false;
+            self.log.failure("acknowledge_control", error.as_ref());
+        }
+        healthy
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -240,6 +436,7 @@ struct Store {
     resident: Option<String>,
     presence: Presence,
     presence_at: u64,
+    presence_until: Option<Instant>,
     revision: u64,
     status: &'static str,
     healthy: bool,
@@ -275,6 +472,7 @@ impl Store {
             resident: None,
             presence: Presence::Offline,
             presence_at: 0,
+            presence_until: None,
             revision: 1,
             status: "Connecting",
             healthy: true,
@@ -296,15 +494,51 @@ impl Store {
         Ok(store)
     }
 
-    fn receive(&mut self, message: Message) -> Result<()> {
-        let digest = hash_id(&serde_json::to_vec(&message)?);
+    fn observe_presence(&mut self, sent_at: u64, name: String, presence: Presence) -> bool {
+        if !fresh_presence(sent_at)
+            || sent_at < self.presence_at
+            || name.is_empty()
+            || name.len() > 1024
+        {
+            return false;
+        }
+        let age = Duration::from_secs(now_seconds().saturating_sub(sent_at));
+        let Some(remaining) = PRESENCE_LEASE.checked_sub(age) else {
+            return false;
+        };
+        if remaining.is_zero() {
+            return false;
+        }
+        self.presence_until = Some(Instant::now() + remaining);
+        self.presence_at = sent_at;
+        if self.presence != presence || self.resident.as_ref() != Some(&name) {
+            self.presence = presence;
+            self.resident = Some(name);
+            self.revision += 1;
+        }
+        true
+    }
+
+    fn expire_presence(&mut self, now: Instant) {
+        if self.presence_until.is_some_and(|deadline| now >= deadline) {
+            self.presence_until = None;
+            if self.presence != Presence::Offline {
+                self.presence = Presence::Offline;
+                self.revision += 1;
+            }
+        }
+    }
+
+    fn receive(&mut self, message: &Message) -> Result<bool> {
+        let digest = hash_id(&serde_json::to_vec(message)?);
         if let Some(prior) = self.received.get(&message.id) {
             if prior != &digest {
                 return Err("conflicting guest reply under an existing message ID".into());
             }
-            return Ok(());
+            return Ok(false);
         }
-        self.append(Record::Received(message))
+        self.append(Record::Received(message.clone()))?;
+        Ok(true)
     }
 
     fn append(&mut self, event: Record) -> Result<()> {
@@ -372,6 +606,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn delayed_heartbeats_do_not_extend_presence_or_override_newer_state() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("boxen-presence-test-{}", new_id()?));
+        {
+            let mut store = Store::open(&path)?;
+            let now = now_seconds();
+            assert!(store.observe_presence(now - 10, "Resident".into(), Presence::Working));
+            let deadline = store.presence_until.unwrap();
+            assert!(deadline <= Instant::now() + Duration::from_secs(20));
+            assert!(!store.observe_presence(now - 11, "Resident".into(), Presence::Ready));
+            assert!(!store.observe_presence(now + 16, "Resident".into(), Presence::Ready));
+            assert_eq!(store.presence, Presence::Working);
+            assert_eq!(store.presence_until, Some(deadline));
+            store.expire_presence(deadline);
+            assert_eq!(store.presence, Presence::Offline);
+            assert!(store.observe_presence(now, "Resident".into(), Presence::Ready));
+            assert_eq!(store.presence, Presence::Ready);
+        }
+        fs::remove_dir_all(&path)?;
+        Ok(())
+    }
+
+    #[test]
     fn restart_recovers_queued_messages_and_deduplicates_replies() -> Result<()> {
         let path = std::env::temp_dir().join(format!("boxen-guest-test-{}", new_id()?));
         let outgoing = Message::new("a".repeat(64), "Queued while offline".into(), Vec::new());
@@ -384,7 +640,7 @@ mod tests {
             let mut store = Store::open(&path)?;
             assert!(Store::open(&path).is_err());
             store.append(Record::Queued(outgoing.clone()))?;
-            store.receive(incoming.clone())?;
+            store.receive(&incoming)?;
         }
         // An interrupted append must not prevent recovery of earlier receipts.
         OpenOptions::new()
@@ -394,10 +650,10 @@ mod tests {
         {
             let mut store = Store::open(&path)?;
             assert_eq!(store.pending.front(), Some(&outgoing));
-            store.receive(incoming.clone())?;
+            store.receive(&incoming)?;
             assert_eq!(store.history.len(), 2);
             let conflict = Message::new(incoming.id, "Different reply".into(), Vec::new());
-            assert!(store.receive(conflict).is_err());
+            assert!(store.receive(&conflict).is_err());
             store.append(Record::Published { id: outgoing.id })?;
         }
         {

@@ -3,6 +3,7 @@
 
 extern char *guest_chat_request(void *state, const char *request);
 extern void guest_chat_free(char *response);
+extern void guest_chat_presented(void *state, size_t entries);
 
 static NSString *String(id value) {
     return [value isKindOfClass:NSString.class] ? value : @"";
@@ -369,6 +370,7 @@ static void LayoutBubbles(NSMutableAttributedString *text, NSRange range, CGFloa
     if (width != self.bubbleLayoutWidth) [self updateBubbleLayout];
     LayoutBubbles(added, NSMakeRange(0, added.length), width);
     [self.history.textStorage appendAttributedString:added];
+    guest_chat_presented(self.state, self.messageCount);
     self.history.selectedRanges = selection;
     if (atBottom) [self jumpToLatest];
     [self updateBubbleLayout];

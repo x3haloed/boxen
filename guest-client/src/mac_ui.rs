@@ -293,6 +293,14 @@ unsafe extern "C" fn guest_chat_request(state: *mut c_void, request: *const c_ch
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn guest_chat_presented(state: *const c_void, entries: usize) {
+    let state = unsafe { &*state.cast::<State>() };
+    if let Some(session) = &state.session {
+        session.mark_presented(entries);
+    }
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn guest_chat_free(response: *mut c_char) {
     drop(unsafe { CString::from_raw(response) });
 }
