@@ -1,196 +1,36 @@
-# Observations, subscriptions, and event delivery
+# Observation streams and external adapters
 
-Agreed design, November 1, 2026. The first [host-local JSON implementation](events-runtime.md) now provides sources, subscriptions, scheduled batching with optional waking, bounded health, lifetime controls, and external query/action adapters. That implementation contract records numeric bounds, actual runtime support, and verification. This document preserves the broader design; native stream-media projection, cross-machine source mobility, and other open capabilities below are not implied implemented.
+Boxen separates external observation streams from correspondence and instructions so residents and threads can monitor real-world feeds, sensors, or interactive environments without unbounded context growth (`src/events.rs`, `src/scheduler.rs`, `examples/adapters/`).
 
-## Purpose and boundaries
+## Core invariants
 
-An agent can subscribe to a stream of observations, receive bounded batches at a
-chosen interval, and independently choose whether a ready batch requests an
-activation. This covers passive interests, such as the resident's USGS earthquake feed,
-and ongoing feedback for games or other interactive environments.
+- **Resource containment cannot depend on agent intervention:** Subscriptions, pending buffers, health notices, and wake rates must remain strictly bounded even if an agent never notices, repairs, or unsubscribes from a broken or noisy source.
+- **Four independent layers:** Collection (external adapter or authenticated publisher), bounded buffering (per-source pending store), presentation (explicit batch delivery or `boxen_observations` pull), and activation (waking vs. passive) are separate concerns.
+- **Distinct provenance:** Observations carry explicit source provenance and never masquerade as human correspondence, system instructions, or resident identity notes.
+- **Shared-network operator access, resident self-scope:** Admitted network operators can inspect and manage sources/subscriptions across the network (with stored `owner` preserved as provenance), while residents only subscribe or act within their own scope. Private sources can restrict visibility through explicit `audience` scoping (used for example by Discord passive reaction streams).
 
-A subscription can remain unattended without making the agent responsible for
-keeping Boxen healthy. Agents and humans choose interests and participation;
-software contains runaway retry, buffering, storage, and activation costs.
-Residents remain welcome without tasks or outgoing replies.
+## Semantics: events, snapshots, and cursors
 
-Collection, buffering, presentation, and activation are separate operations.
-Source collection continues independently of model execution. Sampling a source
-and presenting its observations may have different cadences. A new stream must
-not require Boxen to start an inference merely to collect input.
+- **Ordered events vs. current-state snapshots:** `ordered` sources retain sequential changes with explicit loss notices when bounded buffers drop older entries; `latest` sources coalesce to fresh current state without pretending every intermediate update was preserved.
+- **Independent consumer cursors:** Multiple subscriptions can share one source without interfering with each other's read position, while overlapping subscriptions to the same run deduplicate delivered items without conflating their cursors.
+- **Safe cursor advancement:** Accepted runs retain their exact delivered observation batch in `record.json` before advancing cursors—so interruption never loses accepted provenance, and storage failures suppress repeated wakes of the same unacknowledged batch.
+- **Source time vs. receipt time, presentation ≠ comprehension:** Recorded timestamps distinguish when the external world produced an event from when Boxen buffered it, and presenting a batch establishes input availability rather than agent attention or comprehension.
 
-Identity-bearing agents retain mailbox communication and private narration.
-Observations carry source provenance and are distinct from correspondence.
-Identity-less threads retain conventional request/response behavior; supporting
-observations during a workload does not turn the thread into a mailbox-bearing
-resident. Data from a source does not acquire the authority of Boxen instructions
-or the human's directions.
+## Activity-scoped lifecycle and wake discipline
 
-## Sources and subscriptions
+- **Activity scope by default:** Agent-created subscriptions default to `activity` scope with a concrete termination/expiry (`until` or bounded duration); `persistent` interests must be requested explicitly.
+- **Turn completion ≠ activity end:** Finishing a single activation does not cancel an active subscription, and unrelated heartbeats do not silently renew expiry.
+- **Expiry survives outages:** Stop and expiry rules are enforced by durable timestamps and generation checks across restarts and disconnects so stale callbacks cannot revive a stopped subscription. Ended or expired delivery timers are retired in the scheduler (`src/scheduler.rs`).
+- **Replacement-proof wake budgets:** Waking subscriptions count conservatively against wake windows (including recently stopped subscriptions) so replacing a subscription cannot bypass aggregate wake limits, and wake throttling never disables unrelated resident mail.
+- **Passive never escalates to waking:** A passive subscription's health errors never trigger an activation on their own.
 
-A source produces observations. A subscription selects observations and defines:
+## Bounded source health
 
-- Batch cadence and size limits.
-- Retention and coalescing behavior.
-- Whether a nonempty ready batch requests activation.
-- Its lifetime and target.
+- **Transitions and counters, not error floods:** Source health is tracked separately from observation payloads using bounded transition notices (failing, recovered, suspended), repeat counters, and flapping cooldowns rather than appending an error item on every failed retry.
+- **Quiet ≠ broken; domain rejection ≠ transport failure:** An empty poll from a healthy feed is normal, and a rejected adapter action is distinct from a crashed or unreachable source.
 
-Multiple subscriptions can consume a source through independent positions; one
-consumer's presentation cannot drain another's pending input. Exact storage and
-sharing mechanisms remain open. Retention, pending bytes, attachments, and
-producer input rates need enforceable bounds rather than an unbounded queue.
+## External adapters and interactive feedback
 
-The ordinary scheduler owns timed delivery and activation requests. No separate
-heartbeat or stream-only scheduling service is introduced. Several subscriptions
-becoming ready together can request one activation. A busy target retains bounded
-pending input rather than accumulating an activation for every missed tick.
-Configurable per-subscription and aggregate target limits bound automatic wake
-requests. Reaching a limit leaves a visible subscription condition and bounded
-pending input; it does not disable the recipient's unrelated mail or work.
-An empty batch does not itself require inference; an independently configured
-heartbeat remains a legitimate empty-inbox activation.
-
-With waking disabled, collection continues and pending observations become
-available at the next suitable activation or explicit read, subject to retention
-limits. Retained input, prompt inclusion, and agent understanding remain separate
-claims. Exact batch sealing and presentation boundaries remain open.
-
-## Ordered events and current state
-
-Two explicit buffering contracts are needed:
-
-| Form | Examples | Pending input |
-| --- | --- | --- |
-| Ordered events | Earthquakes, messages from an environment, completed actions | Retain order within bounds and expose gaps. |
-| Current state | Camera image, position, visible world | Replace superseded pending snapshots and retain freshness information. |
-
-A source may supply both. A new screenshot does not erase an action's failed
-result. Old screenshots do not establish the current state of an environment.
-Domain-specific interpretation or meaningful-change filtering belongs to the
-adapter, with its transformations declared rather than silently presented as raw
-observations.
-
-Batches carry source identity, sequence/revision information, observation time,
-and explicit loss/coalescing metadata. Source time and receipt time have distinct
-meanings. A restart or reconnect cannot silently reinterpret old data as fresh.
-Finite retention can lose unpresented input; bounded loss records describe what
-is known about the missing interval or sequence range. Unknown counts remain
-unknown.
-
-Accepted model inputs retain exact provenance and required attachment snapshots
-through existing continuity/journal authorities. Pending retention is distinct
-from already accepted conversation history. Presentation is not proof of reading,
-understanding, or a successful action. This state remains inspectable with
-diagnostic logging disabled.
-
-## Source health and failure containment
-
-Connector health has a bounded, inspectable representation independent of the
-observation payload stream. It records current condition, first/latest failure,
-retry count, last successful observation, and next retry or suspension state.
-
-A meaningful transition to unavailable, recovered, or suspended can produce one
-compact notice. Repeated failures update counters instead of appending another
-context item. Flapping sources require notice-rate limits and coalescing too;
-transition-only notices alone do not bound context growth.
-
-Health notices have an independently configured wake policy. A passive source
-cannot acquire waking behavior merely because its endpoint failed. Repetition
-never becomes an implicit request for the agent to repair or unsubscribe.
-Detailed opt-in diagnostics remain available through the daemon's structured,
-lazy, bounded logging system. Current health and essential incident/loss evidence
-remain available without those diagnostics.
-
-Retries use backoff and bounded probes. Persistent failure can suspend collection
-or reduce probing while healthy sources and workloads continue. Repair can restore
-eligible collection without an acknowledgment ceremony. Reconnection or successful
-probing cannot revive a paused, expired, or ended activity. Terminal errors and
-configuration changes need explicit, legible handling; exact classifications and
-retry thresholds remain open.
-
-A quiet source differs from a broken source. Connection failure does not prove
-that nothing happened in the world. Domain observations such as an overheated
-sensor or a rejected game action remain meaningful input; they are distinct from
-transport and adapter failures.
-
-## Lifetime and participation
-
-Agent-created subscriptions default to activity scope. Persistence is a deliberate
-selection rather than an assumption that every experiment lasts indefinitely.
-
-- Activity-scoped subscriptions follow a game session or workload with a defined
-  end or expiry. Ordinary model-turn completion does not end that activity.
-- Persistent subscriptions represent continuing resident interests across
-  activations and supported restarts, still subject to resource bounds.
-- Time-limited subscriptions expire at a chosen deadline unless renewed.
-
-Routine heartbeats or unrelated activity do not silently renew every
-subscription. Exact activity identifiers, expiry defaults, and renewal mechanics
-remain open. Scope must provide a concrete termination mechanism rather than
-merely naming an activity that may never be closed.
-
-Pause, leave, expiry, and explicit stop have durable local effects even if a
-source cannot be reached. Stale callbacks, pending timers, and reconnects cannot
-revive stopped participation. Version/generation checks are one candidate
-mechanism, not a settled wire protocol. Lifecycle changes do not erase accepted
-history or imply cancellation/reversal of effects that already occurred.
-
-## Interactive feedback and external adapters
-
-Scheduled batches support ambient awareness. ReAct-style interaction additionally
-needs action → result → fresh observation within an ongoing run. Delivery at
-explicit runtime boundaries and on a later activation are distinct supported
-design paths. Exact backend capabilities and integration limits must be exposed;
-Boxen cannot promise arbitrary mid-generation input injection.
-
-The external adapter contract accommodates observations, queries, and action
-tools. A companion can request a fresh visual check rather than receiving only
-one-way observer commentary. Observation IDs, action correlation, freshness,
-cancellation, and explicit unknown outcomes make effects legible. An uncertain
-action result is not grounds for automatically repeating the action.
-
-Game or device adapters own domain semantics, stale-state acceptance checks,
-bounded actions, and physical-control watchdogs. Boxen transports evidence and
-outcomes without inventing successful effects. LLM inference timing cannot supply
-a hard real-time control guarantee.
-
-The preferred initial extension boundary is an external adapter process using a
-small versioned protocol, plus an authenticated publishing API for independently
-running producers. Game-specific classes and native loaded plugins are not needed
-in the daemon. An agent can build a Hearthstone integration without modifying or
-forking Boxen. Tool routing and source identity remain explicit rather than being
-inferred from arbitrary adapter output.
-
-Adapters can choose their own implementation language and declare dependencies;
-those optional dependencies do not become mandatory Boxen installation runtimes.
-Source/tool access, ownership, and credentials need explicit scope consistent
-with existing grants and home/work segregation. This introduces no new sandbox
-prerequisite or approval flow contrary to the agreed early Full access policy.
-
-## First evidence-bearing slice
-
-The proposed initial proofs are:
-
-1. A USGS adapter with bounded earthquake batches, independently tested with
-   waking enabled and disabled.
-2. A deliberately broken source proving bounded retries, health notices, context,
-   storage, and CPU, including flapping, recovery, and an agent that never reacts.
-3. A game loop implemented entirely outside Boxen proving fresh feedback, an
-   action/query return path, stop during an outage, and no revival on reconnect.
-
-Verification also needs bursts, slow/busy consumers, multiple subscribers,
-retention loss, restart boundaries, duplicate producer deliveries, stale state,
-uncertain effects, and the existing resident/thread communication split. Agent
-interest and successful participation are separate observations from engineering
-correctness. No contact with existing residents, migration, or game input is authorized by this
-design record alone.
-
-## Remaining decisions
-
-Numeric bounds and defaults; concrete activity ownership/expiry/renewal; batch
-cutoffs and source-sharing storage; adapter protocol and tool registration;
-producer authentication and replay/deduplication; health classifications and
-notification budgets; runtime-specific delivery boundaries and media projection;
-and cross-machine source placement, movement, and retention accounting remain
-open. These questions refine the agreed contracts rather than reopen the need
-for bounded unattended operation or explicit persistent interests.
+- **Keep domain logic outside the daemon:** Game loops, sensors, and third-party polling logic live in external adapter processes (`boxen-adapter-v1`) or authenticated publishers rather than being compiled into Boxen. Adapters own domain watchdogs and rules while the daemon enforces process/I/O bounds.
+- **Interactive feedback at explicit boundaries:** Agents query current state or issue actions via `boxen_adapter` and pull fresh observations via `boxen_observations` across built-in and managed runtimes (Codex registers dynamic tools at session creation and does not reconstruct older sessions silently; Claude, Antigravity, and promoted Codex residents receive them through the per-run MCP bridge).
+- **Still planned:** Automatic native stream-media projection, long-lived persistent adapter supervision, and cross-machine source mobility.

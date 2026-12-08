@@ -1,7 +1,7 @@
 # External observation adapters
 
-These optional Python 3 examples use the versioned process protocol documented in
-[the implementation contract](../../docs/events-runtime.md). Python is an example
+These optional Python 3 examples use the versioned process protocol (`boxen-adapter-v1`) described in
+[observation streams and external adapters](../../docs/events.md). Python is an example
 adapter dependency; the Boxen executable does not require it. Commands run on the
 source's host with its normal Full access and environment. No credentials or
 production subscriptions are installed by these examples.

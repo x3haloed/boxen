@@ -12,7 +12,7 @@ Conversation structure is configurable per agent: one canonical conversation con
 
 Coordinate agentic activity across authorized machines. Remote operation should work out of the box. A durable service or daemon owns execution; a GUI attaches and detaches without owning its lifetime.
 
-Target macOS, Windows, and Linux, with room for other platforms. Keep resource use tiny and interactions fast. The initial daemon uses Rust with a Cosmopolitan APE build path for an identical-file portable executable. Measurable performance budgets and broader platform verification remain open.
+Target macOS, Windows, and Linux, with room for other platforms. Keep resource use tiny and interactions fast. The daemon uses Rust with a Cosmopolitan APE build path for an identical-file portable executable alongside native platform builds. Formal performance budgets and full Windows APE parity remain open.
 
 Home and work agents must be segregable. A unified experience must respect the boundaries of granted access.
 
@@ -40,7 +40,7 @@ Accept a managed agent runtime when available. When only inference is available,
 
 The built-in runtime owns its tool loop, history, context management, and compaction. Compaction is not a second universal runtime layered over managed backends.
 
-Codex app-server, Antigravity ACP, Claude Code, and the built-in OpenRouter runtime use the authenticated Boxen workload and resident APIs. Broader provider and modality coverage remain compatibility goals.
+Codex app-server, Antigravity ACP, Claude Code, the built-in OpenRouter runtime, and named local Chat Completions endpoints use the authenticated Boxen workload and resident APIs. Broader provider and modality coverage remain compatibility goals.
 
 Early versions use full execution access, including Full access for Codex app-server threads. Sandboxing is not an early implementation prerequisite. Full access on a host does not automatically grant movement to other hosts or distribution of credentials. Execution access settings and a comfortable sandbox implementation may be revisited later.
 
@@ -54,4 +54,4 @@ Provide mailboxes and a coordination substrate. Support cross-machine mobility: 
 
 Make customization and extension possible without forking and with minimal destabilization risk. Broad compatibility should grow through clear contracts rather than a large mandatory installation.
 
-The first implementation proves remote anonymous workloads. Resident continuity, synchronization, configurable conversation structures, reintegration, and mobility remain requirements for beta even though they arrive later. See [agreed decisions](decisions.md) for the scope and acceptance criteria.
+Resident continuity, shared-network coordination, and anonymous thread movement are in place; synchronization of shared memory, configurable multi-conversation/branch reintegration, and resident mobility remain beta requirements. See [agreed decisions](decisions.md) for architectural commitments and [open problems](design-questions.md) for unresolved design work.

@@ -51,7 +51,7 @@ The capture and processing times are measured separately. The target interval in
 
 ## Connection to Boxen
 
-The local sensor owns capture, OCR, tracking, and short-lived evidence. JSON Lines is the process boundary. The bundled Python publisher forwards archive-free observations over Boxen's authenticated CLI. An operator creates a publishing-only `latest` source on the daemon hosting the consumer and optionally an `ordered` source for confirmed field changes. Use one publisher per source. Paired machine operators have the access described in [the network contract](../../docs/network.md). The [observations API](../../docs/events-runtime.md) covers registration, private audiences, and passive or waking subscriptions.
+The local sensor owns capture, OCR, tracking, and short-lived evidence. JSON Lines is the process boundary. The bundled Python publisher forwards archive-free observations over Boxen's authenticated CLI. An operator creates a publishing-only `latest` source on the daemon hosting the consumer and optionally an `ordered` source for confirmed field changes. Use one publisher per source. Paired machine operators have the access described in [the network contract](../../docs/network.md). The [observations contract](../../docs/events.md) covers registration, private audiences, and passive or waking subscriptions.
 
 ```sh
 visual-sensor capture-window addons/visual-sensor/wow.json 0 com.blizzard.worldofwarcraft |

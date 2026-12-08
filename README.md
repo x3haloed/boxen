@@ -6,7 +6,7 @@ Boxen brings agent runtimes, inference providers, and granted compute together s
 
 The spirit: **All your box are belong to us.**
 
-Boxen is in early development. Paired LAN machines can execute Codex threads and built-in OpenRouter text/tool and native media-reading workloads with live messages, backend-exposed thinking summaries, tool activity, and command output. Detaching the viewer leaves execution running; reconnecting replays missed events.
+Boxen is in early development. Paired LAN machines execute Codex, Claude Code, Antigravity, built-in OpenRouter, and named local Chat Completions workloads and residents with live messages, backend-exposed thinking summaries, tool activity, and command output. Detaching the viewer leaves execution running; reconnecting replays missed events.
 
 ## Try the desktop workspace
 
@@ -16,10 +16,8 @@ python3 scripts/build-desktop.py
 open work/Boxen.app
 ```
 
-The first native Rust client has interchangeable dockable panels, nested splits,
-a command palette, and anonymous conversations with VS Code-style preview and
-pinned tabs. It attaches to a running daemon and streams retained/live activity.
-See [desktop setup, controls and current scope](docs/desktop.md).
+The native Rust desktop client provides a tiled Grid workspace with a Watchlist sidebar, a command palette, Mail, Agents, Campfire, and shared preview/pin semantics. It attaches to a running daemon and streams retained/live activity.
+See [desktop invariants and boundaries](docs/desktop.md).
 
 For an existing local installation, see [building and replacing Boxen on each OS](docs/local-upgrades.md).
 
@@ -55,7 +53,7 @@ rediscovery in automatic mode; failures after spawn never replay work.
 
 For the identical-file portable build, run `bash scripts/build-ape.sh`, then use `bash target/cosmo/release/boxen.com` in place of `./target/release/boxen`. End users only need the resulting executable. The first developer build downloads a pinned Rust toolchain and Cosmopolitan compiler.
 
-See [LAN setup, protocol, and verification](docs/p2p.md), including the SSH development deployment helper and the current portability limits.
+See [shared machine network and LAN transport](docs/network.md) for trust, membership, cross-host delivery, and portability boundaries.
 
 ## Run a remote thread
 
@@ -72,12 +70,9 @@ boxen cancel other-machine.lan:42424 OTHER_PUBLIC_KEY RUN_ID
 
 Use `--thread THREAD_ID` on `start` for a follow-up, `--id RUN_ID` for a retry-safe submission, and `watch --after SEQUENCE` to replay only missed events. `-` selects the executing machine's configured model. `serve --codex PATH` selects its Codex executable explicitly. The selected managed backend must be installed separately; Boxen itself remains one binary.
 
-See [remote workloads and live streaming](docs/workloads.md) for ownership, recovery, and verification, and [the client API](docs/client-api.md) for building an alternative GUI. Shell watchers automatically reconnect after transport loss; `--once` disables retry.
+See [runtimes and inference](docs/inference.md) for execution, settlement, and recovery invariants, and [the client API contract](docs/client-api.md) for building an alternative GUI. Shell watchers automatically reconnect after transport loss; `--once` disables retry.
 
-Existing host-local Codex conversations can be [imported](docs/thread-import.md)
-through `boxen import-codex`. Import retains visible history and the original
-native thread binding without starting inference or creating a resident. [Resident promotion](docs/resident-promotion.md) attaches identity and a mailbox in
-a separate explicit operation. GUI import/promotion controls remain separate work.
+Existing host-local Codex and Claude Code conversations can be [imported](docs/residents.md#native-thread-import-and-text-history-import) through `boxen import-codex` or `boxen import-claude`. Import retains visible history and the original native thread binding without starting inference or creating a resident. [Resident promotion](docs/residents.md#resident-promotion) attaches identity and a mailbox in a separate explicit operation. GUI import/promotion controls remain separate work.
 
 ## Residents
 
@@ -85,21 +80,19 @@ a separate explicit operation. GUI import/promotion controls remain separate wor
 
 Create a named resident without assigning a job. It has one canonical conversation and a separate revisioned identity/memory store with an enforced configurable quota. It can maintain its own continuity through a daemon-serviced tool. Each resident has a durable mailbox with default automatic activation, batched input, and explicit sending. Final assistant text remains private activity; anonymous threads retain ordinary request/response. Interrupted work leaves a visible incident while the resident stays available for its next message.
 
-[Inference health and explicit continuation](docs/inference-health.md) expose coalesced provider failures without replaying earlier effects.
+[Inference health and explicit continuation](docs/inference.md#inference-health-and-automatic-payment-cooldown) expose coalesced provider failures and automatic 402 cooldowns without replaying earlier effects.
 
-An empty built-in resident conversation can also receive [source-attributed text history](docs/transcript-import.md) through `boxen import-transcript`, without inference or historical effect replay.
+An empty built-in resident conversation can also receive [source-attributed text history](docs/residents.md#native-thread-import-and-text-history-import) through `boxen import-transcript`, without inference or historical effect replay.
 
-[Resident definitions](docs/resident-definitions.md) provide reusable versioned templates and independent instances through the CLI/API. Changes apply to existing instances only through an explicit field-selected manual operation; workload completion leaves instances intact.
+[Resident definitions](docs/residents.md#resident-definitions) provide reusable versioned templates and independent instances through the CLI/API. Changes apply to existing instances only through an explicit field-selected manual operation; workload completion leaves instances intact.
 
-See [the first resident](docs/residents.md) for continuity and [mailboxes](docs/mailboxes.md) for communication, activation, tools, CLI/API, and current limits. This first implementation stays on one selected host; synchronization and movement come later.
+See [residents](docs/residents.md) for continuity, definitions, promotion, and runtime policy, [messaging](docs/messaging.md) for mailboxes, attachments, and connectors, and [campfire](docs/campfire.md) for opt-in shared rooms.
 
-The [host-local scheduler](docs/scheduling.md) wakes residents and existing anonymous threads once or on a recurring interval. The simple Schedules panel and `boxen schedule` command share the authenticated daemon API; jobs survive client disconnects and daemon restarts.
+The [host-local scheduler](docs/scheduling.md) wakes residents and existing anonymous threads once or on a recurring interval. Jobs survive client disconnects and daemon restarts.
 
-The [built-in inference runtime](docs/inference.md) now supports OpenRouter text/tool and native media-reading workloads and mailbox residents alongside Codex. Select OpenRouter in the GUI or pass `--backend openrouter` to `start` or `resident-create`. The executing daemon reads its own OpenRouter key from `~/.boxen/credentials/openrouter.key`; credentials are not automatically distributed to peers.
+The [built-in inference runtime](docs/inference.md) supports OpenRouter text/tool and native media-reading workloads alongside named local Chat Completions endpoints, Codex, Claude Code, and Antigravity. The executing daemon reads its own OpenRouter key from `~/.boxen/credentials/openrouter.key`; credentials are not automatically distributed to peers.
 
-The [compaction research](docs/research/compaction.md) investigates context reduction that preserves original voice, including a required optional mode without summarization. Policy and defaults remain under design.
-
-The [provider/runtime research](docs/research/inference-runtime.md) and [transport experiment](docs/research/inference-transport-experiment.md) explain the boundaries and evidence. [Managed-session portability](docs/research/managed-session-portability.md) remains distinct and unverified.
+[Context management and compaction](docs/compaction.md) supports selectable summary and summary-free (`verbatim`) modes that preserve original voice and provenance. [Managed-session portability](docs/research/managed-session-portability.md) remains distinct and unverified.
 
 ## Messaging connectors
 
@@ -132,7 +125,7 @@ boxen log-status other-machine.lan:42424 OTHER_PUBLIC_KEY
 boxen log-off other-machine.lan:42424 OTHER_PUBLIC_KEY
 ```
 
-See [structured logging and runtime controls](docs/logging.md). [AGENTS.md](AGENTS.md) makes ongoing daemon instrumentation a development requirement. Diagnostic logging is separate from the durable workload journal.
+[AGENTS.md](AGENTS.md) makes ongoing daemon diagnostic instrumentation a development requirement. Diagnostic logging is off by default and separate from the durable workload journal.
 
 ## Development checks
 
@@ -161,12 +154,10 @@ python3 scripts/platform-smoke.py target/cosmo/release/boxen.com
 Linux is part of the runtime testing rotation. After building with
 `--features ape,inference-probe`, run `python3 scripts/test-linux.py user@example-host` to test the
 same portable file on an explicitly configured Linux host, including isolated regression
-suites and a direct cross-host streaming check on Linux TCP port 42426. See [platform testing](docs/testing.md) for
-requirements, retained evidence, and verification limits.
+suites and a direct cross-host streaming check on Linux TCP port 42426. See [AGENTS.md](AGENTS.md#test-suite-discipline-and-verification) for rotation requirements.
 
 Codex also runs headlessly on Linux through the standalone CLI's `app-server`
-subcommand; the desktop app and a Node SDK are not required. See
-[Linux Codex setup and live checks](docs/workloads.md#headless-codex-on-linux).
+subcommand; the desktop app and a Node SDK are not required.
 
 ## Design
 
@@ -188,10 +179,9 @@ These are sources of experience and capabilities; their architectures are not bi
 
 Dual licensed under [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE).
 
-[Observation sources and external adapters](docs/events-runtime.md) provide bounded
+[Observation streams and external adapters](docs/events.md) provide bounded
 JSON batches with optional waking for residents and ordinary threads. USGS and a
 small external game are included as [optional adapter examples](examples/adapters/README.md).
 
-[Resident preparation](docs/resident-preparation.md) covers durable Linux services,
-operator provider/output settings, per-run outgoing message budgets and staged
-migration without starting inference.
+[Agent-facing work and non-resident thread history](docs/agent-work.md) project
+existing machine, run, attachment, and read-only thread authorities across peers.
