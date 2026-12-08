@@ -31,12 +31,15 @@ const SECTORS: [&str; 8] = [
     "far left",
 ];
 const PAGE_BYTES: usize = 96 * 1024;
+const GUEST_STAY_SECONDS: f64 = 3600.;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Identity {
     machine: String,
     resident: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guest_thread: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -213,6 +216,7 @@ pub fn operator(jobs: &Jobs, actor: &str, args: &Value) -> Result<Value> {
         Identity {
             machine: actor.into(),
             resident: None,
+            guest_thread: None,
         },
         name,
         None,
@@ -231,11 +235,39 @@ pub fn resident(jobs: &Jobs, resident: &crate::residents::Resident, args: &Value
         Identity {
             machine: state.public_key().into(),
             resident: Some(resident.id.clone()),
+            guest_thread: None,
         },
         resident.name.clone(),
         Some(resident.owner.clone()),
         args,
     )
+}
+
+pub(crate) fn guest(jobs: &Jobs, run: &crate::jobs::Run, args: &Value) -> Result<Value> {
+    let thread = run.snapshot().record.spec.thread_id;
+    if jobs.is_resident_thread(&thread) {
+        return Err("Resident seats use the resident identity".into());
+    }
+    let state = jobs.network_state()?;
+    let outcome = route(
+        jobs,
+        &state,
+        Identity {
+            machine: state.public_key().into(),
+            resident: None,
+            guest_thread: Some(thread),
+        },
+        "Guest thread".into(),
+        None,
+        args,
+    );
+    run.diagnostic(
+        Level::Info,
+        "campfire.guest_action",
+        || json!({"action":args["action"],"accepted":outcome.is_ok()}),
+        || Value::Null,
+    );
+    outcome
 }
 
 fn route(
@@ -260,7 +292,7 @@ fn route(
         state,
         coordinator,
         json!({
-            "op":"campfire_forward", "resident":identity.resident, "name":name, "owner":owner, "args":args,
+            "op":if identity.guest_thread.is_some() { "campfire_guest_forward" } else { "campfire_forward" }, "resident":identity.resident, "guest_thread":identity.guest_thread, "name":name, "owner":owner, "args":args,
         }),
     )
 }
@@ -270,6 +302,16 @@ pub fn forwarded(jobs: &Jobs, remote: &str, request: &Value) -> Result<Value> {
     let voters = electorate(&state)?;
     let member = crate::network::member(&state, remote)?;
     let resident = request["resident"].as_str().map(str::to_owned);
+    let guest_thread = request["guest_thread"].as_str().map(str::to_owned);
+    if (request["op"] == "campfire_guest_forward") != guest_thread.is_some() {
+        return Err("Campfire guest forwarding requires a guest thread identity".into());
+    }
+    if let Some(id) = &guest_thread {
+        crate::jobs::valid_id(id)?;
+        if resident.is_some() {
+            return Err("A guest thread seat has no resident identity".into());
+        }
+    }
     let name = if let Some(id) = &resident {
         crate::jobs::valid_id(id)?;
         request["name"]
@@ -277,6 +319,8 @@ pub fn forwarded(jobs: &Jobs, remote: &str, request: &Value) -> Result<Value> {
             .filter(|s| !s.is_empty() && s.len() <= 512)
             .ok_or("Campfire resident name is invalid")?
             .into()
+    } else if guest_thread.is_some() {
+        "Guest thread".into()
     } else {
         member.label
     };
@@ -300,6 +344,7 @@ pub fn forwarded(jobs: &Jobs, remote: &str, request: &Value) -> Result<Value> {
         Identity {
             machine: remote.into(),
             resident,
+            guest_thread,
         },
         name,
         owner,
@@ -360,7 +405,11 @@ fn drop_stale_pending(inner: &mut Inner, reason: &str) {
 fn prune(inner: &mut Inner, now: u64) {
     if let Some(room) = &mut inner.room {
         room.seats.retain(|seat| seat.expires_at_ms > now);
-        if room.seats.is_empty() {
+        if !room
+            .seats
+            .iter()
+            .any(|seat| seat.identity.guest_thread.is_none())
+        {
             logging::record(
                 Level::Info,
                 Target::State,
@@ -392,6 +441,9 @@ fn local(
     let mut inner = jobs.campfire.0.lock().unwrap();
     let enabled = setting(&mut inner, state, voters)?;
     if action == "set_enabled" {
+        if identity.guest_thread.is_some() {
+            return Err("Campfire mode is controlled by a Boxen operator".into());
+        }
         let enabled = args["enabled"]
             .as_bool()
             .ok_or("Campfire enabled is a boolean")?;
@@ -422,7 +474,7 @@ fn local(
     if !enabled {
         inner.room = None;
         drop_stale_pending(&mut inner, "disabled");
-        return if action == "status" {
+        return if action == "status" || (action == "join" && identity.guest_thread.is_some()) {
             Ok(view(&inner, &identity, false, args))
         } else {
             Err("Campfire mode is disabled for this Boxen network".into())
@@ -434,10 +486,16 @@ fn local(
     match action {
         "status" => {}
         "join" => {
+            if identity.guest_thread.is_some() && inner.room.is_none() {
+                return Ok(view(&inner, &identity, true, args));
+            }
             let seconds = args["duration_seconds"]
                 .as_f64()
                 .filter(|s| s.is_finite() && *s > 0.)
                 .ok_or("A campfire stay has a positive, finite duration_seconds")?;
+            if identity.guest_thread.is_some() && seconds > GUEST_STAY_SECONDS {
+                return Err("A guest thread can join for up to one hour at a time".into());
+            }
             let millis = (seconds * 1000.).ceil();
             if millis >= u64::MAX as f64 {
                 return Err("Campfire duration cannot be represented as a finite timestamp".into());
@@ -511,6 +569,8 @@ fn local(
                 };
                 let kind = if identity.resident.is_some() {
                     "a resident"
+                } else if identity.guest_thread.is_some() {
+                    "an anonymous guest"
                 } else {
                     "a human visitor"
                 };
@@ -547,7 +607,7 @@ fn local(
                 Target::State,
                 "campfire.joined",
                 Context::peer(&identity.machine),
-                || json!({"room":room.id,"resident":identity.resident,"expires_at_ms":expires_at_ms}),
+                || json!({"room":room.id,"resident":identity.resident,"guest_thread":identity.guest_thread,"expires_at_ms":expires_at_ms}),
                 || Value::Null,
             );
             if !arrivals.is_empty() {
@@ -567,7 +627,7 @@ fn local(
                     Target::State,
                     "campfire.left",
                     Context::peer(&identity.machine),
-                    || json!({"room":room.id,"resident":identity.resident}),
+                    || json!({"room":room.id,"resident":identity.resident,"guest_thread":identity.guest_thread}),
                     || Value::Null,
                 );
                 prune(&mut inner, now);
@@ -596,7 +656,11 @@ fn local(
                     Some(id) => Address::Resident { id: id.clone() },
                     None => Address::Client {
                         machine: identity.machine.clone(),
-                        id: identity.machine.clone(),
+                        id: identity
+                            .guest_thread
+                            .as_ref()
+                            .unwrap_or(&identity.machine)
+                            .clone(),
                     },
                 };
                 let subject = format!("Campfire · {}", name.chars().take(55).collect::<String>());
@@ -717,7 +781,11 @@ fn delivery(
 
 fn view(inner: &Inner, identity: &Identity, enabled: bool, args: &Value) -> Value {
     let Some(room) = inner.room.as_ref().filter(|_| enabled) else {
-        return json!({"enabled":enabled,"room":null});
+        let mut status = json!({"enabled":enabled,"room":null});
+        if identity.guest_thread.is_some() {
+            status["detail"] = json!("There is no active campfire.");
+        }
+        return status;
     };
     let joined = room.seats.iter().any(|seat| &seat.identity == identity);
     let (posts, next_after) = if joined {
@@ -905,6 +973,7 @@ mod tests {
                     identity: Identity {
                         machine: "m1".into(),
                         resident: None,
+                        guest_thread: None,
                     },
                     name: "Human".into(),
                     expires_at_ms: 100,

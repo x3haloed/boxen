@@ -127,6 +127,27 @@ with tempfile.TemporaryDirectory(prefix="boxen-campfire-") as temporary, ExitSta
         assert tool_result is not None, "Campfire tool result was not observed"
         return tool_result
 
+    guest_thread = ident()
+
+    def guest(i, action, **args):
+        run = guest_thread if not getattr(guest, 'started', False) else ident()
+        request = {"op":"start","spec":{"id":run,"thread_id":guest_thread,"backend":"codex",
+            "cwd":temporary,"model":"fixture","prompt":"CAMPFIRE_GUEST:" + json.dumps({"action":action, **args})}}
+        api(i, request)
+        guest.started = True
+        result = None
+        with api(i, {"id":run}, watch=True) as stream:
+            for line in stream:
+                batch = json.loads(line)
+                for event in batch["events"]:
+                    if event["kind"] == "resident_bridge_result" and event["data"]["tool"] == "boxen_campfire":
+                        result = json.loads(event["data"]["result"]["content"][0]["text"])
+                if batch["done"]:
+                    assert batch["snapshot"]["status"] == "completed", batch
+                    break
+        assert result is not None
+        return result
+
     def inbox(i, resident):
         return api(i, {"op":"resident_inbox", "id":resident})["messages"]
 
@@ -142,6 +163,9 @@ with tempfile.TemporaryDirectory(prefix="boxen-campfire-") as temporary, ExitSta
     reject(0, "join", "disabled", duration_seconds=10)
     assert camp(1, "set_enabled", enabled=True)["enabled"]
     reject(0, "join", "positive", duration_seconds=0)
+    guest_host = 1 - keys.index(min(keys))
+    assert guest(guest_host, "join", duration_seconds=5)["room"] is None
+    assert "operator" in guest(guest_host, "set_enabled", enabled=False)["error"]
 
     # Two concurrent human requests use the same coordinator and the same room.
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -193,6 +217,14 @@ with tempfile.TemporaryDirectory(prefix="boxen-campfire-") as temporary, ExitSta
     transcript = camp(0)["room"]
     assert [message["body"] for message in transcript["messages"] if message["body"] in (body, agent_body)] == [body, agent_body]
     assert not camp(0, room_id=room, after=transcript["next_after"])["room"]["messages"]
+    seated = guest(guest_host, "join", duration_seconds=60)["room"]
+    assert seated["joined"] and any(seat["identity"].get("guest_thread") == guest_thread for seat in seated["seats"])
+    assert any(post["body"] == agent_body for post in guest(guest_host, "status", room_id=room)["room"]["messages"])
+    guest_body = "Hello from a guest thread."
+    guest(guest_host, "send", room_id=room, id=ident(), body=guest_body)
+    presented(0, first, lambda m: m["body"] == guest_body)
+    assert not guest(guest_host, "leave", room_id=room)["room"]["joined"]
+
     camp(0, "set_enabled", enabled=False)
     assert camp(1) == {"enabled":False, "room":None}
 
@@ -208,7 +240,8 @@ with tempfile.TemporaryDirectory(prefix="boxen-campfire-") as temporary, ExitSta
         "A post with the same ID in a new campfire was lost")
     camp(0, "set_enabled", enabled=False)
     camp(0, "set_enabled", enabled=True)
-    camp(1, "join", duration_seconds=0.15)
+    camp(1, "join", duration_seconds=1.5)
+    assert guest(guest_host, "join", duration_seconds=60)["room"]["joined"]
     eventually(lambda: camp(0)["room"] is None, "Last seat did not expire")
     for i, target in enumerate(instances):
         presented(i, target, lambda m: m["body"] == body)

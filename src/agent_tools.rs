@@ -14,6 +14,16 @@ fn default_reply_id(resident: &Resident, incoming_id: &str) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(key)))
 }
 
+fn reserve_message(run: &crate::jobs::Run, call_id: &str, tool: &str, args: &Value) -> Result<()> {
+    use sha2::Digest;
+    let fingerprint = format!(
+        "{:x}",
+        sha2::Sha256::digest(serde_json::to_vec(&json!({"tool":tool,"arguments":args}))?)
+    );
+    run.reserve_message(call_id, &fingerprint)?;
+    Ok(())
+}
+
 pub fn resident_tool(
     jobs: &Arc<Jobs>,
     resident: &Resident,
@@ -32,15 +42,7 @@ pub fn resident_tool(
         || (matches!(tool, "boxen_messages" | "boxen_campfire") && args["action"] == "send")
         || service_action
     {
-        use sha2::Digest;
-        let fingerprint = format!(
-            "{:x}",
-            sha2::Sha256::digest(serde_json::to_vec(
-                &serde_json::json!({"tool":tool,"arguments":args})
-            )?)
-        );
-        jobs.get(owner, run_id)?
-            .reserve_message(call_id, &fingerprint)?;
+        reserve_message(jobs.get(owner, run_id)?.as_ref(), call_id, tool, &args)?;
     }
     match tool {
         "boxen_campfire" => crate::campfire::resident(jobs, resident, &args),
@@ -71,13 +73,7 @@ pub fn resident_tool(
         }
         "boxen_messages" => {
             if args["action"] == "call" {
-                return crate::messaging::resident_call(
-                    jobs,
-                    resident,
-                    run_id,
-                    call_id,
-                    args,
-                );
+                return crate::messaging::resident_call(jobs, resident, run_id, call_id, args);
             }
             if args["action"] == "status"
                 && let Some(incoming_id) = args["in_reply_to"].as_str()
@@ -307,10 +303,16 @@ impl ToolSpec {
 
 pub(crate) fn campfire_tool() -> ToolSpec {
     ToolSpec::new(
-            "boxen_campfire",
-            "A campfire is a temporary group mailbox for sharing, with no expectations. status shows whether one is active. join takes positive finite duration_seconds and starts a campfire if none is active and the feature is enabled. Joining returns a description of the clearing, the resident's seat, and nearby participants. A new campfire sends an optional invitation to residents without a definition origin. Residents created from definitions can join on their own. Current participants can send text with action send, room_id, a unique 64-character lowercase hex id, and body. Other seated residents receive the message in their mailbox and can wake for it. status can read the room transcript using room_id and after; next_after is the next cursor. leave takes room_id. A seat expires after the specified stay, and the campfire ends when the last seat is empty. Assistant narration remains private, and participating or replying is optional.",
-            json!({"type":"object","properties":{"action":{"type":"string","enum":["status","join","send","leave"]},"duration_seconds":{"type":"number","exclusiveMinimum":0},"room_id":{"type":"string"},"id":{"type":"string"},"after":{"type":"integer","minimum":0},"body":{"type":"string"}},"required":["action"],"additionalProperties":false}),
-        )
+        "boxen_campfire",
+        "A campfire is a temporary group mailbox for sharing, with no expectations. status shows whether one is active. join takes positive finite duration_seconds and starts a campfire if none is active and the feature is enabled. Joining returns a description of the clearing, the resident's seat, and nearby participants. A new campfire sends an optional invitation to residents without a definition origin. Residents created from definitions can join on their own. Current participants can send text with action send, room_id, a unique 64-character lowercase hex id, and body. Other seated residents receive the message in their mailbox and can wake for it. status can read the room transcript using room_id and after; next_after is the next cursor. leave takes room_id. A seat expires after the specified stay, and the campfire ends when the last seat is empty. Assistant narration remains private, and participating or replying is optional.",
+        json!({"type":"object","properties":{"action":{"type":"string","enum":["status","join","send","leave"]},"duration_seconds":{"type":"number","exclusiveMinimum":0},"room_id":{"type":"string"},"id":{"type":"string"},"after":{"type":"integer","minimum":0},"body":{"type":"string"}},"required":["action"],"additionalProperties":false}),
+    )
+}
+
+pub(crate) fn guest_campfire_tool() -> ToolSpec {
+    let mut tool = campfire_tool();
+    tool.description = "A campfire is a temporary room for sharing. status shows whether a fire is active and who's there. join takes duration_seconds up to an hour and seats this thread at an existing fire. A guest seat expires, ends on leave, or ends when the fire has no human or resident seats. A seated guest can read posts with status, room_id and after, and next_after identifies the next page. send takes room_id, a unique 64-character lowercase hex id, and body. Posts enter the room and reach seated residents through their mailboxes. Guest threads read by polling and receive no waking mail. leave takes room_id. Assistant narration stays private.";
+    tool
 }
 
 pub fn resident_tools() -> Vec<ToolSpec> {
@@ -378,6 +380,8 @@ pub fn daemon_tools(jobs: &Jobs, resident: bool) -> Vec<ToolSpec> {
     tools.extend(observation_tools());
     if resident {
         tools.extend(resident_tools());
+    } else {
+        tools.push(guest_campfire_tool());
     }
     tools
 }
@@ -430,6 +434,11 @@ pub fn dispatch(
         crate::work_tools::call(jobs, run, call_id, name, args)
     } else if is_observation_tool(name) {
         observation_tool(jobs, run, call_id, name, args)
+    } else if name == "boxen_campfire" && resident.is_none() {
+        if args["action"] == "send" {
+            reserve_message(run, call_id, name, &args)?;
+        }
+        crate::campfire::guest(jobs, run, &args)
     } else if let Some(resident) = resident {
         let run_id = run.snapshot().record.spec.id;
         resident_tool(jobs, resident, &run_id, call_id, name, args)

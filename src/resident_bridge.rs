@@ -47,9 +47,11 @@ impl BridgeScope {
             Self::Anonymous => agent_tools::daemon_tools(jobs, false),
             Self::CodexWork { resident } => {
                 let mut specs = crate::work_tools::tools_for(jobs, resident.is_some());
-                if resident.is_some() {
-                    specs.push(agent_tools::campfire_tool());
-                }
+                specs.push(if resident.is_some() {
+                    agent_tools::campfire_tool()
+                } else {
+                    agent_tools::guest_campfire_tool()
+                });
                 specs
             }
         };
@@ -57,11 +59,11 @@ impl BridgeScope {
     }
     fn allows(&self, tool: &str) -> bool {
         match self {
-            Self::CodexWork { resident } => {
-                crate::work_tools::is_tool(tool) || (resident.is_some() && tool == "boxen_campfire")
-            }
+            Self::CodexWork { .. } => crate::work_tools::is_tool(tool) || tool == "boxen_campfire",
             Self::Anonymous => {
-                crate::work_tools::is_tool(tool) || agent_tools::is_observation_tool(tool)
+                crate::work_tools::is_tool(tool)
+                    || agent_tools::is_observation_tool(tool)
+                    || tool == "boxen_campfire"
             }
             Self::Resident(_) => true,
         }
@@ -473,8 +475,8 @@ mod tests {
             crate::thread_history::agent_continuity_enabled()
         );
 
-        assert!(!codex_anon_work.allows("boxen_campfire"));
-        assert!(!caw_names.iter().any(|n| n == "boxen_campfire"));
+        assert!(codex_anon_work.allows("boxen_campfire"));
+        assert!(caw_names.iter().any(|n| n == "boxen_campfire"));
 
         std::fs::remove_dir_all(dir).unwrap();
     }

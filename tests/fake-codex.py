@@ -97,6 +97,10 @@ def work(prompt):
     notification("item/started", {"item": {"id": "thought", "type": "reasoning", "summary": []}})
     notification("item/reasoning/summaryTextDelta", {"itemId": "thought", "delta": "Checking the remote workspace."})
     notification("item/started", {"item": {"id": "command", "type": "commandExecution", "command": "fixture command", "status": "inProgress"}})
+    if prompt.startswith('CAMPFIRE_GUEST:'):
+        args = json.loads(prompt.split(':', 1)[1])
+        reply = mcp_call('tools/call', {'name':'boxen_campfire','arguments':args})['result']
+        assert reply['isError'] == (args['action'] == 'set_enabled')
     if prompt == "SLOW desktop transport proof":
         notification("thread/tokenUsage/updated", {"tokenUsage": {
             "last": {"totalTokens": 88}, "total": {"totalTokens": 880},
