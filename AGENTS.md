@@ -56,6 +56,14 @@ Durable workload journals are authoritative execution records, not opt-in diagno
 - Early execution uses Full access as agreed. Movement authority and credential distribution remain separate concerns. Do not add a sandbox requirement or approval flow contrary to the agreed scope.
 - Verify real behavior before claiming completion. Distinguish backend fixtures from actual model/runtime evidence and preserve explicit uncertain outcomes after interrupted execution.
 
+## Test suite discipline
+
+- Test live production code on real invariants, boundaries, recovery, and tricky logic—not `#[cfg(test)]` clones of production functions, third-party crate internals, derived serde round-trips, cosmetic checks, or literal/match-arm mirrors. When replacing a subsystem or UI path, retire or retarget its old tests in the same slice.
+- Keep `cargo test` fast and deterministic: avoid real wall-clock sleeps or slow subprocesses when a deterministic boundary test or smoke script already covers them, and set `autotests = false` on crates whose `tests/*.rs` files are standalone fixture binaries rather than integration tests.
+- Reuse `scripts/smoke_helpers.py` (`DaemonCluster`, `fake_codex`, `process_cpu`, `until`) in Python smoke scripts instead of copying daemon bootstrap, pairing, HTTP/watch wrappers, or cleanup. Pass only the runtime flags a script actually uses, and explicitly disable auto-discovery (`--claude ''`, `--antigravity ''`) when asserting a runtime is unavailable on a host that may have it installed.
+- Avoid redundant smoke runtime: do not re-run another smoke script's full test body just for setup, batch independent post-restart checks behind one restart rather than restarting inside a loop, and expose bounded overrides for multi-minute production timeouts/cooldowns so controlled suites exercise the real timer/dispatcher path without burning wall-clock minutes.
+- Keep `scripts/test-linux.py` synchronized: add new toolchain-free daemon smoke scripts to `SUITES` and include any new fixture or addon files they invoke in its tar bundle.
+
 ## Recover and keep incidents legible
 
 Prefer useful uptime with an honest record of what went wrong over aborting on uncertainty. Recover where possible, isolate the affected component, retain incident evidence, and explain the recovered state to both humans and agents. Do not make receipts, verification ceremonies, or manual acknowledgment a default prerequisite for a resident to accept its next message. An uncertain prior outcome stays uncertain; availability must not depend on relabeling it successful. Continue with new work rather than automatically repeating potentially completed tool effects. If a backend session is unavailable, preserve the canonical Boxen conversation and make any reconstruction limits explicit.
