@@ -1162,7 +1162,7 @@ pub fn execute(
     history: History,
 ) -> Result<RunOutcome> {
     let record = run.snapshot().record;
-    let trigger_context = record.trigger_context();
+    let trigger_context = record.trigger_context() + &jobs.message_time_context(&run, &record)?;
     let observation_context = record.observation_context();
     let mut execution_context = run.runtime_context()?;
     execution_context.push_str(&jobs.continuity_context(&record));
@@ -1176,8 +1176,10 @@ pub fn execute(
     run.diagnostic(
         Level::Debug,
         "inference.context.loaded",
-        || json!({"elapsed_ms":context_started.elapsed().as_millis(),
-            "source_entries":source.entries.len(),"audit_records_indexed":source.audit_records()}),
+        || {
+            json!({"elapsed_ms":context_started.elapsed().as_millis(),
+            "source_entries":source.entries.len(),"audit_records_indexed":source.audit_records()})
+        },
         || Value::Null,
     );
     let mut system = format!(
@@ -1549,12 +1551,7 @@ pub fn execute(
             if !pending.is_empty() {
                 continue;
             }
-            run.append_assistant_message(
-                &format!("step-{step}"),
-                text,
-                None,
-                resident.is_some(),
-            )?;
+            run.append_assistant_message(&format!("step-{step}"), text, None, resident.is_some())?;
             return Ok(RunOutcome::Completed(if resident.is_some() {
                 "Activation completed".into()
             } else {

@@ -696,7 +696,9 @@ pub fn execute(
         .resident
         .as_ref()
         .is_some_and(|r| r.promotion.is_some());
-    let mut trigger_context = record.trigger_context() + &record.observation_context();
+    let mut trigger_context = record.trigger_context()
+        + &jobs.message_time_context(&run, &record)?
+        + &record.observation_context();
     if let Some(browser) = &browser {
         run.append("browser_assignment_attached", browser.identity())?;
         run.diagnostic(

@@ -507,9 +507,18 @@ impl Record {
             )
         }
     }
+    fn is_person_request(&self) -> bool {
+        self.imported.is_none()
+            && self.transcript_import.is_none()
+            && self.scheduled.is_none()
+            && self.spec.resident_id.is_none()
+            && self.delegated_from.is_none()
+            && (!self.spec.prompt.is_empty() || !self.spec.attachments.is_empty())
+    }
+
     pub fn trigger_context(&self) -> String {
         let mut text = format!(
-            "\nThis is Boxen run {} in canonical Boxen thread {}. The current trigger is {}. This description concerns the current run; older trigger metadata describes historical runs.\n",
+            "\nBoxen run {} in thread {}. Trigger: {}.\n",
             self.spec.id,
             self.spec.thread_id,
             if self.scheduled.is_some() {
@@ -2095,6 +2104,66 @@ impl Jobs {
         Ok(if known { String::new() } else { account } + &record.changing_execution_context())
     }
 
+    pub(crate) fn message_time_context(&self, run: &Run, record: &Record) -> Result<String> {
+        if !record.is_person_request() {
+            return Ok(String::new());
+        }
+        let local = crate::platform::local_day_time(now());
+        let mut previous = None;
+        for prior in self.thread_runs(&record.spec.thread_id).into_iter().rev() {
+            let inner = prior.inner.lock().unwrap();
+            let old = &inner.snapshot.record;
+            if old.created_at >= record.created_at {
+                continue;
+            }
+            if old.imported.is_some() {
+                if let Some(event) = inner.journal.latest("user_message")? {
+                    previous = crate::thread_history::imported_timestamp(&event);
+                    if previous.is_none() && old.spec.backend == "codex" {
+                        let positions = inner.journal.positions("codex_import_turn");
+                        for turn in inner.journal.read(positions.iter().rev().copied()) {
+                            let turn = turn?;
+                            if event.data["native_turn_id"] == turn.data["turn"]["id"] {
+                                previous = crate::thread_history::codex_turn_timestamp(&turn);
+                                break;
+                            }
+                        }
+                    }
+                    break;
+                }
+            } else if old.is_person_request() {
+                previous = inner
+                    .journal
+                    .latest("user_message")?
+                    .filter(|event| event.data["steering"] == true)
+                    .map(|event| event.at)
+                    .or(Some(old.created_at));
+                break;
+            }
+        }
+        let elapsed = previous.and_then(|at| record.created_at.checked_sub(at));
+        run.diagnostic(
+            Level::Debug,
+            "managed_context.message_time",
+            || json!({"local_time_available":local.is_some(),"elapsed_ms":elapsed}),
+            || Value::Null,
+        );
+        let mut line = local.map_or_else(String::new, |time| format!("It is {time}."));
+        if let Some(elapsed) = elapsed {
+            let age = crate::thread_history::elapsed_words(elapsed);
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(&format!(
+                "The previous message from the request author in this conversation was {age} ago."
+            ));
+        }
+        if !line.is_empty() {
+            line.push('\n');
+        }
+        Ok(line)
+    }
+
     pub(crate) fn arrival_context(
         &self,
         run: &Run,
@@ -2152,6 +2221,7 @@ impl Jobs {
         session: Option<&str>,
     ) -> Result<String> {
         let mut context = record.trigger_context()
+            + &self.message_time_context(run, record)?
             + &record.observation_context()
             + &self.managed_execution_context(run, record, session)?
             + &self.continuity_context(record)

@@ -25,3 +25,5 @@ The daemon owns all execution, discovery, replay, and control through its authen
 Managed prompts put Boxen context before the request author's words, with a boundary that remains visible when native runtimes join text blocks. The canonical user message records the original request. Managed runtimes reuse the execution-account context while a completed run establishes it in the same native session. Observed compaction, rebuilds, and uncertain outcomes cause Boxen to supply it again. Resident instructions remain available on each managed activation.
 
 The first accepted continuation of a native import brings a brief arrival note about the source, what history came along, and the current machine and Boxen connection. The retained first continuation consumes that occasion even if its runtime fails before inference.
+
+A person-authored request receives the executing host's local day and time in its current-run context. Boxen uses prior accepted messages and known source timestamps from native imports to report elapsed time. Scheduled wakes do not count as messages from the person.

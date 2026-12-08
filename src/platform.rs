@@ -88,6 +88,34 @@ pub fn executable() -> Result<std::path::PathBuf> {
     }
 }
 
+/// Host-local civil time, with daylight-saving rules supplied by the host.
+pub(crate) fn local_day_time(ms: u64) -> Option<String> {
+    let seconds = libc::time_t::try_from(ms / 1000).ok()?;
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+    #[cfg(unix)]
+    let ok = unsafe { !libc::localtime_r(&seconds, tm.as_mut_ptr()).is_null() };
+    #[cfg(windows)]
+    let ok = unsafe { libc::localtime_s(tm.as_mut_ptr(), &seconds) == 0 };
+    if !ok {
+        return None;
+    }
+    // The host initializes tm on success.
+    let tm = unsafe { tm.assume_init() };
+    let day = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ]
+    .get(tm.tm_wday as usize)?;
+    let hour = (tm.tm_hour + 11) % 12 + 1;
+    let period = if tm.tm_hour < 12 { "AM" } else { "PM" };
+    Some(format!("{day}, {hour}:{:02} {period}", tm.tm_min))
+}
+
 pub fn check() -> Result<Value> {
     let pair = Arc::new((Mutex::new(false), Condvar::new()));
     let start = Instant::now();

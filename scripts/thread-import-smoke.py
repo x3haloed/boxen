@@ -4,6 +4,7 @@ import concurrent.futures
 import json
 import os
 import pathlib
+import re
 import secrets
 import sys
 import time
@@ -128,6 +129,7 @@ with DaemonCluster(extra_args=['--codex', str(fixture)], prefix='boxen-thread-im
     arrival = first_prompt[0]['text']
     assert 'This conversation was imported from Codex' in arrival and 'The public turn history came along.' in arrival
     assert 'through boxen_work: boxen_' in arrival and 'boxen_machines' in arrival
+    assert re.search(r'It is \w+, \d{1,2}:\d{2} [AP]M\. The previous message .* was \d+ days ago\.', arrival)
     slow_spec = {'id': secrets.token_hex(32), 'thread_id': ident, 'backend': 'codex', 'cwd': str(workspace), 'model': 'fixture', 'prompt': 'SLOW interrupted imported request'}
     operation(0, {'op': 'start', 'spec': slow_spec})
     for _ in range(100):

@@ -429,7 +429,7 @@ for line in sys.stdin:
         assert request['params']['threadId']==native_import_id and request['params']['itemsView']=='full'
         assert request['params']['sortDirection']=='asc'
         cursor=request['params'].get('cursor')
-        result={'data':[{'id':'old-turn-1' if cursor is None else 'old-turn-2','status':'completed','items':[{'type':'userMessage','id':'old-user-'+str(cursor),'content':[{'type':'text','text':'Original source question'}]},{'type':'commandExecution','id':'old-tool-'+str(cursor),'command':'historical tool, not executed by import','aggregatedOutput':'Original source output','status':'completed'},{'type':'agentMessage','id':'old-answer-'+str(cursor),'text':'Native historical answer 🐈'}]}],'nextCursor':'page-two' if cursor is None else None}
+        result={'data':[{'id':'old-turn-1' if cursor is None else 'old-turn-2','startedAt':1600000000,'status':'completed','items':[{'type':'userMessage','id':'old-user-'+str(cursor),'content':[{'type':'text','text':'Original source question'}]},{'type':'commandExecution','id':'old-tool-'+str(cursor),'command':'historical tool, not executed by import','aggregatedOutput':'Original source output','status':'completed'},{'type':'agentMessage','id':'old-answer-'+str(cursor),'text':'Native historical answer 🐈'}]}],'nextCursor':'page-two' if cursor is None else None}
         if (import_root/'fixture-in-progress').exists():result['data'][0]['status']='inProgress'
         if (import_root/'fixture-partial-items').exists():result['data'][0]['itemsView']='summary'
         if (import_root/'fixture-repeat-cursor').exists():result['data'][0]['id']='old-turn-'+str(len(list(import_root.glob('cursor-*'))));(import_root/('cursor-'+secrets.token_hex(4))).touch();result['nextCursor']='page-two'

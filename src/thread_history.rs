@@ -80,6 +80,103 @@ fn format_age(now_ms: u64, ts_ms: u64) -> String {
     format!("{weeks}w ago")
 }
 
+pub(crate) fn elapsed_words(ms: u64) -> String {
+    let seconds = ms / 1000;
+    for (unit, width) in [
+        ("day", 86400),
+        ("hour", 3600),
+        ("minute", 60),
+        ("second", 1),
+    ] {
+        let value = seconds / width;
+        if value > 0 {
+            let plural = if value == 1 { "" } else { "s" };
+            return format!("{value} {unit}{plural}");
+        }
+    }
+    "less than a second".into()
+}
+
+/// Codex exposes the start time for the turn, rather than the individual item.
+pub(crate) fn codex_turn_timestamp(event: &crate::jobs::Event) -> Option<u64> {
+    event.data["turn"]["startedAt"].as_u64()?.checked_mul(1000)
+}
+
+pub(crate) fn imported_timestamp(event: &crate::jobs::Event) -> Option<u64> {
+    parse_source_time(event.data["source_timestamp"].as_str()?)
+}
+
+#[test]
+fn native_time_uses_source_instant_and_elapsed_units() {
+    assert_eq!(
+        parse_source_time("2000-02-29T00:00:00.0123Z"),
+        Some(951_782_400_012)
+    );
+    assert_eq!(parse_source_time("2100-02-29T00:00:00Z"), None);
+    assert_eq!(parse_source_time("unknown"), None);
+    assert_eq!(elapsed_words(60_000), "1 minute");
+    assert_eq!(elapsed_words(10_800_000), "3 hours");
+}
+
+// Claude's native JSONL timestamps are ISO-8601 UTC instants. Only a known
+// source instant contributes to elapsed time, never the snapshot import time.
+fn parse_source_time(s: &str) -> Option<u64> {
+    let (date, clock) = s.strip_suffix('Z')?.split_once('T')?;
+    if date.len() != 10 || clock.len() < 8 {
+        return None;
+    }
+    let (year, rest) = date.split_once('-')?;
+    let (month, day) = rest.split_once('-')?;
+    let (hour, rest) = clock.split_once(':')?;
+    let (minute, seconds) = rest.split_once(':')?;
+    let (seconds, fraction) = seconds.split_once('.').unwrap_or((seconds, ""));
+    let year = year
+        .parse::<u64>()
+        .ok()
+        .filter(|year| (1970..=9999).contains(year))?;
+    let month = month
+        .parse::<usize>()
+        .ok()
+        .filter(|month| (1..=12).contains(month))?;
+    let leap = |y: u64| y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400));
+    let month_lengths = [
+        31,
+        28 + u64::from(leap(year)),
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    let day = day
+        .parse::<u64>()
+        .ok()
+        .filter(|day| (1..=month_lengths[month - 1]).contains(day))?;
+    let hour = hour.parse::<u64>().ok().filter(|h| *h < 24)?;
+    let minute = minute.parse::<u64>().ok().filter(|m| *m < 60)?;
+    let seconds = seconds.parse::<u64>().ok().filter(|s| *s < 60)?;
+    let mut ms = 0;
+    for (index, byte) in fraction.bytes().enumerate() {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        if index < 3 {
+            ms += u64::from(byte - b'0') * [100, 10, 1][index];
+        }
+    }
+    let leap_days_before = |y: u64| (y - 1) / 4 - (y - 1) / 100 + (y - 1) / 400;
+    let days = (year - 1970) * 365 + leap_days_before(year) - leap_days_before(1970)
+        + month_lengths[..month - 1].iter().sum::<u64>()
+        + day
+        - 1;
+    Some((((days * 24 + hour) * 60 + minute) * 60 + seconds) * 1000 + ms)
+}
+
 /// Returns true if `thread_id` is registered as a resident OR if any retained run
 /// in that thread carries a resident attachment or resident_id.
 pub fn is_resident_thread(jobs: &Jobs, thread_id: &str) -> bool {
@@ -201,7 +298,11 @@ fn extract_run_turns(run: &Arc<Run>, start_index: usize) -> Result<Vec<Extracted
                 created_at: record.created_at,
                 backend: spec.backend.clone(),
                 model: spec.model.clone(),
-                status: if spec.backend == "claude" { "historical".into() } else { snapshot.status.clone() },
+                status: if spec.backend == "claude" {
+                    "historical".into()
+                } else {
+                    snapshot.status.clone()
+                },
                 status_detail: None,
                 recovery: record.recovery.clone(),
                 user: std::mem::take(cur_user),
@@ -800,7 +901,10 @@ pub(crate) fn search_budget(args: &Value) -> usize {
 }
 
 pub(crate) fn search_limit(args: &Value) -> usize {
-    args["limit"].as_u64().unwrap_or(8).clamp(1, MAX_SEARCH_RESULTS as u64) as usize
+    args["limit"]
+        .as_u64()
+        .unwrap_or(8)
+        .clamp(1, MAX_SEARCH_RESULTS as u64) as usize
 }
 
 fn search_action(jobs: &Jobs, args: &Value, exclude_thread: Option<&str>) -> Result<Value> {
@@ -1641,22 +1745,49 @@ mod tests {
             events.push(json!({"seq":seq,"at":now - 1000 + seq,"kind":kind,"data":data}));
         };
         push("status", json!({"status":"starting","detail":"Accepted"}));
-        push("user_message", json!({"text":"Check deployment status","attachments":[]}));
+        push(
+            "user_message",
+            json!({"text":"Check deployment status","attachments":[]}),
+        );
         // 160 streaming deltas push all subsequent events well past Run::batch's 128-event page limit.
         for _ in 0..160 {
             push("assistant_delta", json!({"id":"step-1","text":"."}));
         }
         // Inference-style stringified JSON arguments + object tool result.
-        push("tool_started", json!({"call_id":"c1","tool":"boxen_shell","arguments":"{\"command\":\"git status\"}"}));
-        push("tool_result", json!({"call_id":"c1","tool":"boxen_shell","success":true,"result":{"exit_code":0,"output":"clean tree"}}));
+        push(
+            "tool_started",
+            json!({"call_id":"c1","tool":"boxen_shell","arguments":"{\"command\":\"git status\"}"}),
+        );
+        push(
+            "tool_result",
+            json!({"call_id":"c1","tool":"boxen_shell","success":true,"result":{"exit_code":0,"output":"clean tree"}}),
+        );
         // Claude-style object arguments + string tool result.
-        push("tool_started", json!({"call_id":"c2","tool":"Bash","backend":"claude","arguments":{"command":"uname -a"},"status":"running"}));
-        push("tool_result", json!({"call_id":"c2","backend":"claude","status":"completed","result":"Darwin arm64","success":true}));
+        push(
+            "tool_started",
+            json!({"call_id":"c2","tool":"Bash","backend":"claude","arguments":{"command":"uname -a"},"status":"running"}),
+        );
+        push(
+            "tool_result",
+            json!({"call_id":"c2","backend":"claude","status":"completed","result":"Darwin arm64","success":true}),
+        );
         // Steer requested + accepted with same update_id must appear once, plus an unapplied steer.
-        push("control", json!({"type":"steer_requested","request_id":"r1","message":{"text":"Also check disk","steering":true,"update_id":"u1"}}));
-        push("user_message", json!({"text":"Also check disk","steering":true,"update_id":"u1"}));
-        push("control", json!({"type":"steer_queued","message":{"text":"And memory","steering":true,"update_id":"u2"}}));
-        push("assistant_message", json!({"id":"step-2","text":"Deployment healthy after 160 deltas.","private":false}));
+        push(
+            "control",
+            json!({"type":"steer_requested","request_id":"r1","message":{"text":"Also check disk","steering":true,"update_id":"u1"}}),
+        );
+        push(
+            "user_message",
+            json!({"text":"Also check disk","steering":true,"update_id":"u1"}),
+        );
+        push(
+            "control",
+            json!({"type":"steer_queued","message":{"text":"And memory","steering":true,"update_id":"u2"}}),
+        );
+        push(
+            "assistant_message",
+            json!({"id":"step-2","text":"Deployment healthy after 160 deltas.","private":false}),
+        );
         push("status", json!({"status":"completed","detail":"Done"}));
 
         let mut body = String::new();
