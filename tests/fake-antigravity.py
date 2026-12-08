@@ -58,7 +58,7 @@ for line in sys.stdin:
         send(id=ident, result={'protocolVersion': 1, 'agentInfo': {'version': '1.5.13'},
              'agentCapabilities': {'sessionCapabilities': {'resume': {}, 'close': {}}, 'mcpCapabilities': {'http': True}}})
     elif method in ('session/new', 'session/resume'):
-        assert pathlib.Path(params['cwd']).resolve() == pathlib.Path.cwd().resolve()
+        assert pathlib.Path(params['cwd']).samefile(pathlib.Path.cwd())
         if not params['mcpServers']:
             assert method == 'session/new' and pathlib.Path.cwd().name == 'antigravity-model-catalog'
             with open('catalog-opened', 'a') as marker:

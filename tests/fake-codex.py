@@ -513,7 +513,7 @@ for line in sys.stdin:
         if request["params"]["input"][0]["text"] == "WORKSPACE_SETTINGS_FIXTURE":
             assert session_method == "thread/resume"
             assert session_params["model"] == "fixture-second-model"
-            assert pathlib.Path.cwd() == pathlib.Path(session_params["cwd"]).resolve()
+            assert pathlib.Path.cwd().samefile(pathlib.Path(session_params["cwd"]))
             metadata = request["params"]["input"][1]["text"]
             assert "changed this conversation's execution settings" in metadata
             assert session_params["cwd"] in metadata
