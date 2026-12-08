@@ -143,7 +143,8 @@ with tempfile.TemporaryDirectory(prefix='boxen-claude-smoke-') as directory:
 
         second = dict(first, id=secrets.token_hex(32), prompt='follow-up', model='fixture-default')
         call({'op': 'start', 'spec': second, 'after': first['id']})
-        _, snapshot = collect(second['id'])
+        resumed_context, snapshot = collect(second['id'])
+        assert next(e for e in resumed_context if e['kind'] == 'managed_execution_presented')['data']['included'] is False
         assert snapshot['status'] == 'completed' and snapshot['backend_thread'] == initial_session
         assert call({'op': 'runtime_info', 'run_id': second['id']})['observed']['session']['model'] == 'fixture-default'
 
@@ -152,6 +153,7 @@ with tempfile.TemporaryDirectory(prefix='boxen-claude-smoke-') as directory:
         recovered, snapshot = collect(rebuilt['id'])
         assert snapshot['status'] == 'completed' and snapshot['backend_thread'] != initial_session
         assert any(event['kind'] == 'backend_session_rebuilt' for event in recovered)
+        assert next(e for e in recovered if e['kind'] == 'managed_execution_presented')['data']['included'] is True
 
         ctx_run = start('CONTEXT_RECEIPT')
         context_rows, context_snapshot = collect(ctx_run['id'])

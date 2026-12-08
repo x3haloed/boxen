@@ -364,7 +364,7 @@ with tempfile.TemporaryDirectory(prefix='boxen-thread-history-') as temporary:
                       if r.get('context', {}).get('run_id') == run_id
                       and r.get('fields', {}).get('method') == 'turn/start']
             assert starts, f'missing turn/start for {run_id}'
-            return starts[-1]['payload']['params']['input'][1]['text']
+            return starts[-1]['payload']['params']['input'][0]['text']
 
         meta1 = turn_meta(caller_thread)
         assert 'Recent non-resident threads on this machine' in meta1, meta1

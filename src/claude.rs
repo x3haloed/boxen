@@ -427,7 +427,10 @@ impl Turn<'_> {
                         })
                 });
                 if let Some(input) = input {
-                    self.run.append("backend_usage", json!({"backend":"claude","input_tokens":input}))?;
+                    self.run.append(
+                        "backend_usage",
+                        json!({"backend":"claude","input_tokens":input}),
+                    )?;
                     self.run.diagnostic(
                         Level::Debug,
                         "claude.input_usage",
@@ -476,8 +479,12 @@ impl Turn<'_> {
         } else {
             self.answer.clone()
         };
-        self.run
-            .append_assistant_message("claude-answer", &answer, Some("claude"), self.private)?;
+        self.run.append_assistant_message(
+            "claude-answer",
+            &answer,
+            Some("claude"),
+            self.private,
+        )?;
         Ok(RunOutcome::Completed(
             "Claude Code completed the prompt and its reported work".into(),
         ))
@@ -540,7 +547,11 @@ pub fn execute(
         if let Some(session) = session {
             command.arg("--resume").arg(session);
         }
-        Stream::launch(command, Path::new(&spec.cwd), DiagnosticScope::Run(Arc::clone(&run)))
+        Stream::launch(
+            command,
+            Path::new(&spec.cwd),
+            DiagnosticScope::Run(Arc::clone(&run)),
+        )
     };
     let mut rebuild = history.rebuild_reason.clone();
     let native = resume.as_deref().filter(|_| rebuild.is_none());
@@ -595,7 +606,8 @@ pub fn execute(
         String::new()
     };
     let private = record.resident.is_some();
-    let context = jobs.managed_context(&run, &record, &reconstruction)?;
+    let session = native.filter(|_| reconstruction.is_empty());
+    let context = jobs.managed_context(&run, &record, &reconstruction, session)?;
     run.record_start_events(&record)?;
     if run.cancellation_requested() {
         return Ok(RunOutcome::Cancelled(
@@ -607,10 +619,9 @@ pub fn execute(
         "backend_prompt_started",
         json!({"backend":"claude","source":"request"}),
     )?;
-    stream.send(json!({"type":"user","message":{"role":"user","content":[
-        {"type":"text","text":spec.prompt},
-        {"type":"text","text":format!("Boxen-authored runtime context, separate from the request author:\n{context}")}
-    ]},"parent_tool_use_id":null,"session_id":""}))?;
+    stream.send(json!({"type":"user","message":{"role":"user","content":
+        crate::jobs::managed_prompt(&context, &spec.prompt)
+    },"parent_tool_use_id":null,"session_id":""}))?;
 
     let mut turn = Turn {
         run: &run,

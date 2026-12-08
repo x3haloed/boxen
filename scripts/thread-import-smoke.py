@@ -123,7 +123,7 @@ with DaemonCluster(extra_args=['--codex', str(fixture)], prefix='boxen-thread-im
     assert not any(e['kind'] == 'backend_session_rebuilt' for e in received)
     assert operation(0, {'op': 'thread_result', 'id': follow_id})['response'] == 'Fixture result'
     assert all(r['params'].get('excludeTurns') is True for r in log() if r.get('method') == 'thread/resume')
-    assert any(r.get('method') == 'turn/start' and r['params']['input'][0]['text'] == 'New request after import' for r in log())
+    assert any(r.get('method') == 'turn/start' and r['params']['input'][-1]['text'] == 'New request after import' for r in log())
     slow_spec = {'id': secrets.token_hex(32), 'thread_id': ident, 'backend': 'codex', 'cwd': str(workspace), 'model': 'fixture', 'prompt': 'SLOW interrupted imported request'}
     operation(0, {'op': 'start', 'spec': slow_spec})
     for _ in range(100):

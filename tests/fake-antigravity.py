@@ -90,7 +90,13 @@ for line in sys.stdin:
         send(id=ident, result={})
     elif method == 'session/prompt':
         assert mcp is not None
-        prompt, *additional = [part['text'] for part in params['prompt']]
+        parts = [part['text'] for part in params['prompt']]
+        if parts[0].startswith('Boxen-authored runtime context,'):
+            context, prompt = parts
+            assert context.endswith('\n\n--- Message from the request author ---\n')
+            additional = [context]
+        else:
+            prompt, *additional = parts
         if prompt == 'DROP_TRANSPORT':
             sys.exit(0)
         if prompt_id is not None:

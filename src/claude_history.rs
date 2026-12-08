@@ -264,7 +264,7 @@ impl Source {
                 && row["isCompactSummary"] != true
                 && row["isVisibleInTranscriptOnly"] != true;
             let text = visible
-                .then(|| visible_text(&row))
+                .then(|| visible_text(&row, role))
                 .filter(|text| !text.is_empty());
             let different_cwd = text.is_some() && row["cwd"] != cwd;
             let text = text.map(|text| {
@@ -336,16 +336,20 @@ impl Source {
     }
 }
 
-fn visible_text(row: &Value) -> String {
+fn visible_text(row: &Value, role: &str) -> String {
     let content = &row["message"]["content"];
-    match content {
-        Value::String(text) => text.clone(),
+    let parts: Vec<_> = match content {
+        Value::String(text) => vec![text.as_str()],
         Value::Array(blocks) => blocks
             .iter()
             .filter(|block| block["type"] == "text")
             .filter_map(|block| block["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => String::new(),
+            .collect(),
+        _ => Vec::new(),
+    };
+    if role == "user" {
+        crate::jobs::native_user_text(parts)
+    } else {
+        parts.join("\n")
     }
 }

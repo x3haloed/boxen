@@ -70,7 +70,7 @@ with DaemonCluster(extra_args=['--codex', str(fake_codex())], prefix='boxen-sche
         assert any(e['event']=='rpc.sent' and e['fields'].get('method')=='thread/resume' for e in diagnostics)
         assert any(e['event']=='schedule.dispatching' and e['fields']['schedule_id']==spec['id'] for e in diagnostics)
         starts=[e for e in diagnostics if e['event']=='rpc.sent' and e['fields'].get('method')=='turn/start']
-        assert starts[-1]['payload']['params']['input'][1]['text'].find('host-local scheduled event')>=0
+        assert starts[-1]['payload']['params']['input'][0]['text'].find('host-local scheduled event')>=0
         assert not any('developerInstructions' in e['payload']['params'] for e in diagnostics if e['event']=='rpc.sent' and e['fields'].get('method') in ('thread/start','thread/resume'))
         assert not job['enabled'] and job['next_at_ms'] is None
         assert api({'op':'schedule','args':{'action':'get','id':spec['id']}},local_owner=True)['definition']['id']==spec['id']

@@ -159,9 +159,11 @@ impl Jobs {
                     Target::Runtime,
                     "thread_import.claude_history_read",
                     Context::run(&spec.id, &spec.id, owner),
-                    || json!({"backend_thread_id":spec.backend_thread_id,"turns":source.1.len(),
+                    || {
+                        json!({"backend_thread_id":spec.backend_thread_id,"turns":source.1.len(),
                         "compaction_boundaries":source.0["compaction_boundaries"],
-                        "source_sessions":source.0["source_sessions"]}),
+                        "source_sessions":source.0["source_sessions"]})
+                    },
                     || Value::Null,
                 );
                 source
@@ -283,14 +285,14 @@ impl Jobs {
                 .ok_or("native turn items are not an array")?
             {
                 if item["type"] == "userMessage" {
-                    let text = item["content"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter(|c| c["type"] == "text")
-                        .filter_map(|c| c["text"].as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n");
+                    let text = super::native_user_text(
+                        item["content"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|c| c["type"] == "text")
+                            .filter_map(|c| c["text"].as_str()),
+                    );
                     append(
                         "user_message",
                         json!({"text":text,"historical":true,"native_turn_id":turn_id,"native_item_id":item["id"]}),

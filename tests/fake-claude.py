@@ -88,7 +88,8 @@ for line in sys.stdin:
         continue
 
     assert item['type'] == 'user' and not catalog
-    prompt, context = (block['text'] for block in item['message']['content'])
+    context, prompt = (block['text'] for block in item['message']['content'])
+    assert context.endswith('\n\n--- Message from the request author ---\n')
     stored.write_text(session)
     system('init', model=model)
     if prompt == 'HELD_FOLLOWUP_GATE':

@@ -339,12 +339,26 @@ impl Rpc {
                         )?;
                     }
                 }
-                Control::Respond { request_id, result, attempt } => {
+                Control::Respond {
+                    request_id,
+                    result,
+                    attempt,
+                } => {
                     if !self.pending.remove(&request_id.to_string()) {
-                        self.run.response_progress("response_refused", &request_id, attempt.as_ref(), "request_not_pending")?;
+                        self.run.response_progress(
+                            "response_refused",
+                            &request_id,
+                            attempt.as_ref(),
+                            "request_not_pending",
+                        )?;
                         self.run.append("control_error", json!({"message":"Request is no longer pending","request_id":request_id}))?;
                     } else {
-                        self.run.response_progress("response_write_started", &request_id, attempt.as_ref(), "writing_to_codex")?;
+                        self.run.response_progress(
+                            "response_write_started",
+                            &request_id,
+                            attempt.as_ref(),
+                            "writing_to_codex",
+                        )?;
                         self.write(json!({"id":request_id,"result":result}))?;
                         self.run.append("request_answered", json!({
                             "request_id":request_id,"attempt_id":attempt.as_ref().map(|attempt| &attempt.id)
@@ -466,6 +480,16 @@ impl Rpc {
                 self.tools.start(id)?;
             }
             "item/completed" => {
+                if item["type"] == "contextCompaction" {
+                    self.run
+                        .append("backend_compaction", json!({"backend":"codex"}))?;
+                    self.run.diagnostic(
+                        Level::Info,
+                        "codex.compaction",
+                        || json!({}),
+                        || Value::Null,
+                    );
+                }
                 if item["type"] == "agentMessage"
                     && (item["phase"].is_null() || item["phase"] == "final_answer")
                     && item["text"]
@@ -689,14 +713,12 @@ pub fn execute(
     {
         trigger_context.push_str(&format!("\nRecovery incident: {recovery}\nPrevious tool effects may already have occurred. This new request does not replay those effects."));
     }
-    let mut execution_context = run.runtime_context()?;
-    execution_context.push_str(&jobs.continuity_context(&record));
     if promoted {
         trigger_context.push_str(&format!("\nResident attachment (Boxen-authored runtime context, separate from the message authors and the saved native instructions):\n{}",residents.instructions(record.resident.as_ref().unwrap())));
         trigger_context.push_str("\nBoxen resident operations are available through the boxen_resident MCP connection. Historical assistant output remains earlier activity; explicit messaging tools deliver new correspondence.");
     }
     run.record_start_events(&record)?;
-    let resident = record.resident;
+    let resident = record.resident.clone();
     let bridge = if promoted {
         Some(crate::resident_bridge::Bridge::start(
             jobs.clone(),
@@ -1037,11 +1059,14 @@ pub fn execute(
             "Cancelled before inference started".into(),
         ));
     }
-    let mut input = Vec::new();
-    if !spec.prompt.is_empty() {
-        input.push(json!({"type":"text","text":spec.prompt}));
-    }
-    input.push(json!({"type":"text","text":format!("Boxen provides the following current-run metadata independently of the request author. {}{}{}",trigger_context,execution_context,rpc.jobs.attachments.context(&spec.attachments))}));
+    let execution_context = rpc
+        .jobs
+        .managed_execution_context(&run, &record, Some(&thread))?
+        + &rpc.jobs.continuity_context(&record);
+    let input = crate::jobs::managed_prompt(
+        &(trigger_context + &execution_context + &rpc.jobs.attachments.context(&spec.attachments)),
+        &spec.prompt,
+    );
     // An omitted turn override resumes the previous effort. Explicit reset therefore
     // resolves and sends a fresh default without changing the native thread.
     let effort = match record.reasoning_effort.as_deref() {

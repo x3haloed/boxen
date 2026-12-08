@@ -84,11 +84,7 @@ struct Rpc {
 }
 
 impl Rpc {
-    fn launch(
-        mut command: Command,
-        cwd: &Path,
-        scope: DiagnosticScope,
-    ) -> Result<(Process, Self)> {
+    fn launch(mut command: Command, cwd: &Path, scope: DiagnosticScope) -> Result<(Process, Self)> {
         runtime::isolate_process_group(&mut command);
         scope.diagnostic(
             Level::Info,
@@ -738,13 +734,22 @@ impl Turn {
                         self.steering.insert(id, update);
                     }
                 }
-                Control::Respond { request_id, result, attempt } => {
+                Control::Respond {
+                    request_id,
+                    result,
+                    attempt,
+                } => {
                     let key = request_id.to_string();
                     if let Some(question) = self.questions.get(&key)
                         && let Some(response) = question.kind.response(&result)
                     {
                         let action = response["action"].as_str().unwrap_or("accept").to_owned();
-                        self.run.response_progress("response_write_started", &request_id, attempt.as_ref(), "writing_to_antigravity")?;
+                        self.run.response_progress(
+                            "response_write_started",
+                            &request_id,
+                            attempt.as_ref(),
+                            "writing_to_antigravity",
+                        )?;
                         rpc.reply(&question.id, response)?;
                         self.questions.remove(&key);
                         self.run.diagnostic(Level::Info, "antigravity.input_answered",
@@ -758,7 +763,12 @@ impl Turn {
                             self.run.status("running", "Answer sent to Antigravity")?;
                         }
                     } else {
-                        self.run.response_progress("response_refused", &request_id, attempt.as_ref(), "request_or_answer_does_not_match")?;
+                        self.run.response_progress(
+                            "response_refused",
+                            &request_id,
+                            attempt.as_ref(),
+                            "request_or_answer_does_not_match",
+                        )?;
                         self.run.diagnostic(
                             Level::Warn,
                             "antigravity.input_rejected",
@@ -836,9 +846,11 @@ pub fn execute(
     let spec = &record.spec;
     let scope = DiagnosticScope::Run(run.clone());
     let binary = executable(configured, record.execution.as_ref());
-    scope.diagnostic(Level::Info, "antigravity.executable", || {
-        json!({"available":binary.is_some(),"automatic":configured == "auto"})
-    });
+    scope.diagnostic(
+        Level::Info,
+        "antigravity.executable",
+        || json!({"available":binary.is_some(),"automatic":configured == "auto"}),
+    );
     let binary = binary.ok_or(UNAVAILABLE)?;
     let resident = record.resident.as_ref();
     let bridge = match resident {
@@ -939,7 +951,12 @@ fn begin_prompt(
     let record = run.snapshot().record;
     let resident = record.resident.as_ref();
     let spec = &record.spec;
-    let context = jobs.managed_context(&run, &record, reconstruction)?;
+    let context = jobs.managed_context(
+        &run,
+        &record,
+        reconstruction,
+        Some(session).filter(|_| reconstruction.is_empty()),
+    )?;
     run.record_start_events(&record)?;
     let observed: serde_json::Map<String, Value> = ["model", "thought_level", "mode"]
         .into_iter()
@@ -969,10 +986,10 @@ fn begin_prompt(
     }
     rpc.scope = DiagnosticScope::Run(run.clone());
     run.status("running", "Antigravity is executing on this machine")?;
-    let prompt = rpc.call("session/prompt", json!({"sessionId":session,"prompt":prompt_parts(
-        &spec.prompt,
-        &format!("Boxen-authored runtime context, separate from the request author:\n{context}"),
-    )}))?;
+    let prompt = rpc.call(
+        "session/prompt",
+        json!({"sessionId":session,"prompt":crate::jobs::managed_prompt(&context, &spec.prompt)}),
+    )?;
     run.append("antigravity_prompt_state", json!({"state":"active"}))?;
     Ok(Some(Turn {
         session: session.into(),
@@ -1052,8 +1069,17 @@ fn drive_session(
                                 "update":{"update_id":update_id}
                             }))?;
                         }
-                        Ok(Control::Respond { request_id, attempt, .. }) => {
-                            turn.run.response_progress("response_refused", &request_id, attempt.as_ref(), "request_not_pending")?;
+                        Ok(Control::Respond {
+                            request_id,
+                            attempt,
+                            ..
+                        }) => {
+                            turn.run.response_progress(
+                                "response_refused",
+                                &request_id,
+                                attempt.as_ref(),
+                                "request_not_pending",
+                            )?;
                             turn.run.append(
                                 "control_error",
                                 json!({

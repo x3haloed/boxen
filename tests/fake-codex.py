@@ -487,7 +487,8 @@ for line in sys.stdin:
         result = {"config": {"model_reasoning_effort": "medium"}}
     elif method == "turn/start":
         params = request["params"]
-        prompt = params["input"][0]["text"]
+        assert params["input"][0]["text"].endswith("\n\n--- Message from the request author ---\n")
+        prompt = params["input"][-1]["text"]
         if prompt == "TERMINAL_BEFORE_START_ACK":
             notification("turn/started", {"turn": {"id": "fixture-turn"}})
             notification("item/agentMessage/delta", {"itemId": "answer", "delta": "Early response."})
@@ -498,42 +499,42 @@ for line in sys.stdin:
         direction = (json.loads(prompt.split("\n", 1)[1])["directions"]
                      if prompt.startswith("Message activation.") else prompt)
         if direction == "Authored by the resident fixture":
-            context = params["input"][1]["text"]
+            context = params["input"][0]["text"]
             assert '"handoff"' in context and '"run_id"' in context and '"call_id"' in context
         if direction.startswith("EXPECT_EFFORT:"):
             effort = direction.split(":", 1)[1]
             expected = "medium" if effort == "default" else effort
             assert params.get("effort") == expected, params
-        if request["params"]["input"][0]["text"] == "WORKSPACE_MOVE_FIXTURE":
+        if request["params"]["input"][-1]["text"] == "WORKSPACE_MOVE_FIXTURE":
             assert params["effort"] == "high"
             assert session_method == "thread/start"
             assert any(tool["name"]=="boxen_thread_files" for tool in session_params["dynamicTools"])
             assert "First thought" in session_params["developerInstructions"]
-            assert "changed this conversation's execution settings" in request["params"]["input"][1]["text"]
-        if request["params"]["input"][0]["text"] == "WORKSPACE_SETTINGS_FIXTURE":
+            assert "changed this conversation's execution settings" in request["params"]["input"][0]["text"]
+        if request["params"]["input"][-1]["text"] == "WORKSPACE_SETTINGS_FIXTURE":
             assert session_method == "thread/resume"
             assert session_params["model"] == "fixture-second-model"
             assert pathlib.Path.cwd().samefile(pathlib.Path(session_params["cwd"]))
-            metadata = request["params"]["input"][1]["text"]
+            metadata = request["params"]["input"][0]["text"]
             assert "changed this conversation's execution settings" in metadata
             change, _ = json.JSONDecoder().raw_decode(
                 metadata.split("This metadata is supplied by Boxen. ", 1)[1])
             assert change["current"]["cwd"] == session_params["cwd"]
-        if request["params"]["input"][0]["text"] == "SLOW ATTACHMENT_FIXTURE":
+        if request["params"]["input"][-1]["text"] == "SLOW ATTACHMENT_FIXTURE":
             assert all(item["type"] == "text" for item in request["params"]["input"])
-            metadata = request["params"]["input"][1]["text"]
+            metadata = request["params"]["input"][0]["text"]
             assert "fixture Codex attachment " not in metadata
-            files = json.loads(metadata.rsplit("are not included in this input. ", 1)[1])
+            files, _ = json.JSONDecoder().raw_decode(metadata.rsplit("are not included in this input. ", 1)[1])
             assert len(files) == 1 and files[0]["name"] == "managed.txt"
             assert pathlib.Path(files[0]["path"]).read_bytes().startswith(b"fixture Codex attachment ")
         if promoted_bridge:
-            context=request['params']['input'][1]['text']
+            context=request['params']['input'][0]['text']
             resident_context=json.loads(context.split('Saved continuity snapshot at turn acceptance (JSON):\n',1)[1].split('\n',1)[0])
             denied=mcp_call('tools/call',{'name':'boxen_continuity','arguments':{'action':'read','resident_id':'f'*64}},ident=9999)
             assert denied['result']['isError'],'bridge let a caller select another resident'
         result = {"turn": {"id": "fixture-turn", "status": "inProgress"}}
         emit({"id": request["id"], "result": result})
-        threading.Thread(target=work, args=(request["params"]["input"][0]["text"],), daemon=True).start()
+        threading.Thread(target=work, args=(request["params"]["input"][-1]["text"],), daemon=True).start()
         continue
     elif method == "turn/interrupt":
         cancel.set()

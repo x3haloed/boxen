@@ -19,13 +19,13 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod held_followup;
 #[path = "inference_health.rs"]
 pub mod inference_health;
 #[path = "promotion.rs"]
 pub mod promotion;
 #[path = "thread_import.rs"]
 pub mod thread_import;
-mod held_followup;
 #[path = "thread_move.rs"]
 mod thread_move;
 #[path = "thread_workspace.rs"]
@@ -43,6 +43,25 @@ pub fn now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_prompt_retains_only_the_authors_words() {
+        let authored = "  First line.\nSecond line.  ";
+        let blocks = managed_prompt("Synthetic execution metadata.", authored);
+        let parts: Vec<_> = blocks
+            .iter()
+            .map(|block| block["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(native_user_text(parts.iter().copied()), authored);
+        assert_eq!(native_user_text([parts.concat().as_str()]), authored);
+        assert_eq!(
+            native_user_text([
+                authored,
+                "Boxen-authored runtime context, separate from the request author:\nSynthetic execution metadata."
+            ]),
+            authored
+        );
+    }
 
     #[test]
     fn handoff_completion_distinguishes_missing_rejected_and_unknown_acceptance() {
@@ -452,10 +471,14 @@ impl Record {
             })
     }
 
-    pub fn execution_context(&self) -> String {
-        let mut context = self.execution.as_ref().map_or_else(String::new, |execution| {
+    fn execution_account(&self) -> String {
+        self.execution.as_ref().map_or_else(String::new, |execution| {
             format!("\nBoxen's workload subprocess execution context is {}. This host-local account and operating-system session determine subprocess file ownership, credential-store access and desktop availability. OS permissions apply independently to each application. The daemon owns retained journals, messaging and media retention.\n", serde_json::to_string(execution).unwrap_or_default())
-        });
+        })
+    }
+
+    fn changing_execution_context(&self) -> String {
+        let mut context = String::new();
         context.push_str(&self.execution_change.as_ref().map_or_else(String::new, |change| {
             format!("\nBoxen changed this conversation's execution settings between runs. Shell and relative file paths now use the current working directory. Files in an earlier working directory remain at their recorded location. The boxen_thread_files tool, when registered, lists earlier directories and retained request attachments. It retrieves a workspace file as it exists at retrieval time or opens a retained attachment original on the current machine. This metadata is supplied by Boxen. {change}")
         }));
@@ -513,6 +536,35 @@ impl Record {
     }
 }
 
+const MANAGED_CONTEXT_HEADER: &str =
+    "Boxen-authored runtime context, separate from the request author:\n";
+const PERSON_MESSAGE_HEADER: &str = "\n\n--- Message from the request author ---\n";
+
+pub(crate) fn managed_prompt(context: &str, prompt: &str) -> Vec<Value> {
+    vec![
+        json!({"type":"text","text":format!("{MANAGED_CONTEXT_HEADER}{}{PERSON_MESSAGE_HEADER}", context.trim())}),
+        json!({"type":"text","text":prompt}),
+    ]
+}
+
+/// Native histories store text blocks, sometimes flattened by the runtime.
+/// Earlier Boxen versions appended their metadata in a trailing block.
+pub(crate) fn native_user_text<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
+    let mut user = Vec::new();
+    for part in parts {
+        if let Some(context) = part.strip_prefix(MANAGED_CONTEXT_HEADER) {
+            if let Some((_, text)) = context.split_once(PERSON_MESSAGE_HEADER)
+                && !text.is_empty()
+            {
+                user.push(text);
+            }
+        } else if !part.starts_with("Boxen provides the following current-run metadata independently of the request author.") {
+            user.push(part);
+        }
+    }
+    user.join("\n")
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Activation {
     pub message_ids: Vec<String>,
@@ -551,7 +603,10 @@ pub struct ResponseAttempt {
 }
 
 fn response_decision(result: &Value) -> &'static str {
-    match result["decision"].as_str().or_else(|| result["action"].as_str()) {
+    match result["decision"]
+        .as_str()
+        .or_else(|| result["action"].as_str())
+    {
         Some("accept") => "accept",
         Some("acceptForSession") => "accept_for_session",
         Some("decline") => "decline",
@@ -788,11 +843,14 @@ impl Journal {
                     .as_u64()
                     .and_then(|status| status.try_into().ok()),
             ),
-            kind if CONTEXT_AUDIT_KINDS.contains(&kind) => event.data["id"].as_str()
-                .map(|id| EventProjection::ContextAudit(ContextAuditKey {
-                    id: Arc::from(id),
-                    revision: event.data["revision"].as_u64(),
-                }))
+            kind if CONTEXT_AUDIT_KINDS.contains(&kind) => event.data["id"]
+                .as_str()
+                .map(|id| {
+                    EventProjection::ContextAudit(ContextAuditKey {
+                        id: Arc::from(id),
+                        revision: event.data["revision"].as_u64(),
+                    })
+                })
                 .unwrap_or_default(),
             _ => EventProjection::None,
         };
@@ -907,7 +965,8 @@ impl Run {
             "context_note",
             "context_compact_requested",
         ];
-        let records = CONTEXT_AUDIT_KINDS.into_iter()
+        let records = CONTEXT_AUDIT_KINDS
+            .into_iter()
             .flat_map(|kind| positions(kind).map(move |index| (kind, index)))
             .map(|(kind, index)| ContextRecord {
                 kind,
@@ -958,7 +1017,7 @@ impl Run {
         if let Some(event) = inner.journal.latest("execution_context")? {
             record.execution = serde_json::from_value(event.data).ok();
         }
-        Ok(record.execution_context())
+        Ok(record.execution_account() + &record.changing_execution_context())
     }
     fn reasoning_setting(&self) -> Result<(Option<String>, u64)> {
         let inner = self.inner.lock().unwrap();
@@ -1322,7 +1381,10 @@ impl Run {
             *after = last.seq;
         }
         let done = terminal(&snapshot.status) && *after == snapshot.last_seq;
-        Ok((json!({"events":events,"snapshot":snapshot,"done":done}), done))
+        Ok((
+            json!({"events":events,"snapshot":snapshot,"done":done}),
+            done,
+        ))
     }
     pub(crate) fn append_stream_delta(
         &self,
@@ -1412,10 +1474,17 @@ impl Run {
     pub(crate) fn turn_events(&self) -> Result<(Snapshot, Vec<Event>)> {
         let inner = self.inner.lock().unwrap();
         let positions = Journal::ordered(
-            ["status", "control", "user_message", "assistant_message", "tool_started", "tool_result"]
-                .into_iter()
-                .flat_map(|kind| inner.journal.positions(kind).iter().copied())
-                .chain(inner.journal.completed_items.iter().copied()),
+            [
+                "status",
+                "control",
+                "user_message",
+                "assistant_message",
+                "tool_started",
+                "tool_result",
+            ]
+            .into_iter()
+            .flat_map(|kind| inner.journal.positions(kind).iter().copied())
+            .chain(inner.journal.completed_items.iter().copied()),
         );
         let events = inner
             .journal
@@ -1431,9 +1500,12 @@ impl Run {
         detail: &'static str,
     ) -> Result<()> {
         if let Some(attempt) = attempt {
-            self.append(kind, json!({
-                "request_id":request,"attempt_id":attempt.id,"detail":detail
-            }))?;
+            self.append(
+                kind,
+                json!({
+                    "request_id":request,"attempt_id":attempt.id,"detail":detail
+                }),
+            )?;
             self.diagnostic(Level::Debug, kind,
                 || json!({"request_id":request,"attempt_id":attempt.id,"machine_id":attempt.machine,"detail":detail}),
                 || Value::Null);
@@ -1467,8 +1539,16 @@ impl Run {
             return Err("run is no longer active".into());
         }
         let tx = inner.control.clone().ok_or("runtime is not available")?;
-        if let Control::Respond { request_id, result, attempt: Some(attempt) } = &control {
-            if !matches!(inner.snapshot.record.spec.backend.as_str(), "codex" | "antigravity") {
+        if let Control::Respond {
+            request_id,
+            result,
+            attempt: Some(attempt),
+        } = &control
+        {
+            if !matches!(
+                inner.snapshot.record.spec.backend.as_str(),
+                "codex" | "antigravity"
+            ) {
                 return Err("This runtime has no addressable input requests".into());
             }
             let attempts = inner.journal.positions("response_attempt");
@@ -1477,13 +1557,22 @@ impl Run {
                     return Err("This response attempt ID already has a retained record".into());
                 }
             }
-            self.append_locked(&mut inner, "response_attempt", json!({
-                "attempt_id":attempt.id,"machine_id":attempt.machine,
-                "request_id":request_id,"decision":response_decision(result)
-            }))?;
+            self.append_locked(
+                &mut inner,
+                "response_attempt",
+                json!({
+                    "attempt_id":attempt.id,"machine_id":attempt.machine,
+                    "request_id":request_id,"decision":response_decision(result)
+                }),
+            )?;
         }
         if let Err(error) = tx.send(control) {
-            if let Control::Respond { request_id, attempt: Some(attempt), .. } = &error.0 {
+            if let Control::Respond {
+                request_id,
+                attempt: Some(attempt),
+                ..
+            } = &error.0
+            {
                 self.append_locked(&mut inner, "response_refused", json!({
                     "request_id":request_id,"attempt_id":attempt.id,"reason":"runtime_unavailable"
                 }))?;
@@ -1580,14 +1669,22 @@ fn load_run(path: &std::path::Path, id: &str) -> Result<Arc<Run>> {
                     )
                 })
                 .unwrap_or_default(),
-            kind if CONTEXT_AUDIT_KINDS.contains(&kind) =>
-                serde_json::from_str::<ContextAuditRoute<'_>>(row.data.get()).ok()
-                    .and_then(|route| Some(ContextAuditKey {
-                        id: Arc::from(serde_json::from_str::<Cow<'_, str>>(route.id?.get()).ok()?.as_ref()),
-                        revision: route.revision.and_then(|r| r.get().parse().ok()),
-                    }))
+            kind if CONTEXT_AUDIT_KINDS.contains(&kind) => {
+                serde_json::from_str::<ContextAuditRoute<'_>>(row.data.get())
+                    .ok()
+                    .and_then(|route| {
+                        Some(ContextAuditKey {
+                            id: Arc::from(
+                                serde_json::from_str::<Cow<'_, str>>(route.id?.get())
+                                    .ok()?
+                                    .as_ref(),
+                            ),
+                            revision: route.revision.and_then(|r| r.get().parse().ok()),
+                        })
+                    })
                     .map(EventProjection::ContextAudit)
-                    .unwrap_or_default(),
+                    .unwrap_or_default()
+            }
             "activation_input" => {
                 snapshot.activation_input_seq.get_or_insert(row.seq);
                 EventProjection::None
@@ -1819,7 +1916,10 @@ impl RunCatalog {
         self.by_id.insert(id.clone(), Arc::clone(&run));
         let entry = self.by_thread.entry(thread_id).or_default();
         let key = (created_at, id);
-        if let Some(pos) = entry.iter().position(|((_, existing), _)| existing == &key.1) {
+        if let Some(pos) = entry
+            .iter()
+            .position(|((_, existing), _)| existing == &key.1)
+        {
             entry.remove(pos);
         }
         if entry.last().is_none_or(|(last, _)| *last < key) {
@@ -1948,15 +2048,63 @@ impl Jobs {
         .unwrap_or_default()
     }
 
+    /// A completed run in the same native session is evidence that the account
+    /// context was presented. A rebuild, uncertain outcome, or observed
+    /// compaction invalidates that evidence.
+    pub(crate) fn managed_execution_context(
+        &self,
+        run: &Run,
+        record: &Record,
+        session: Option<&str>,
+    ) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let account = record.execution_account();
+        let digest = format!("{:x}", Sha256::digest(account.as_bytes()));
+        let previous = session.and_then(|session| {
+            self.thread_runs(&record.spec.thread_id)
+                .into_iter()
+                .rev()
+                .find(|previous| {
+                    let inner = previous.inner.lock().unwrap();
+                    let snapshot = &inner.snapshot;
+                    snapshot.record.spec.id != record.spec.id
+                        && snapshot.backend_thread.as_deref() == Some(session)
+                })
+        });
+        let known = if let Some(previous) = previous {
+            let inner = previous.inner.lock().unwrap();
+            inner.snapshot.status == "completed"
+                && inner.journal.positions("backend_compaction").is_empty()
+                && inner
+                    .journal
+                    .latest("managed_execution_presented")?
+                    .is_some_and(|event| event.data["digest"] == digest)
+        } else {
+            false
+        };
+        run.append(
+            "managed_execution_presented",
+            json!({"digest": digest, "included": !known}),
+        )?;
+        run.diagnostic(
+            Level::Debug,
+            "managed_context.execution_account",
+            || json!({"included":!known}),
+            || Value::Null,
+        );
+        Ok(if known { String::new() } else { account } + &record.changing_execution_context())
+    }
+
     pub(crate) fn managed_context(
         &self,
         run: &Run,
         record: &Record,
         reconstruction: &str,
+        session: Option<&str>,
     ) -> Result<String> {
         let mut context = record.trigger_context()
             + &record.observation_context()
-            + &run.runtime_context()?
+            + &self.managed_execution_context(run, record, session)?
             + &self.continuity_context(record)
             + &self.attachments.context(&record.spec.attachments);
         if let Some(recovery) = &record.recovery {
@@ -2150,14 +2298,16 @@ impl Jobs {
         self.thread_runs(thread).into_iter().any(|run| {
             let inner = run.inner.lock().unwrap();
             let snapshot = &inner.snapshot;
-            !terminal(&snapshot.status)
-                && owner.is_none_or(|owner| snapshot.record.owner == owner)
+            !terminal(&snapshot.status) && owner.is_none_or(|owner| snapshot.record.owner == owner)
         })
     }
 
     fn retire_delivery_timer(&self, owner: &str, subscription_id: &str, reason: &str) {
         let timer_id = crate::events::timer_id("delivery", subscription_id);
-        if let Err(error) = self.schedules.retire_internal_timer(owner, &timer_id, reason) {
+        if let Err(error) = self
+            .schedules
+            .retire_internal_timer(owner, &timer_id, reason)
+        {
             logging::record(
                 Level::Warn,
                 Target::State,
@@ -2185,7 +2335,8 @@ impl Jobs {
                             self.schedules.defer(&job,false,"Observation storage unavailable; only observation timers are deferred.")?;
                             return Ok(());
                         }
-                        if job.enabled && !job.deleted && job.next_at_ms.is_some_and(|t| t <= now()) {
+                        if job.enabled && !job.deleted && job.next_at_ms.is_some_and(|t| t <= now())
+                        {
                             let claimed = self.schedules.claim(&job, now())?;
                             let observations = self.observations.clone();
                             let owner = job.owner.clone();
@@ -2218,13 +2369,22 @@ impl Jobs {
                             self.schedules.defer(&job,false,"Observation storage unavailable; only observation timers are deferred.")?;
                             return Ok(());
                         }
-                        if self.observations.subscription_ended(&job.owner, subscription_id) {
-                            self.retire_delivery_timer(&job.owner, subscription_id, "subscription_ended");
+                        if self
+                            .observations
+                            .subscription_ended(&job.owner, subscription_id)
+                        {
+                            self.retire_delivery_timer(
+                                &job.owner,
+                                subscription_id,
+                                "subscription_ended",
+                            );
                             return Ok(());
                         }
-                        if job.enabled && !job.deleted && job.next_at_ms.is_some_and(|t| t <= now()) {
+                        if job.enabled && !job.deleted && job.next_at_ms.is_some_and(|t| t <= now())
+                        {
                             let claimed = self.schedules.claim(&job, now())?;
-                            if let Err(error) = self.observations.ready(&job.owner, subscription_id) {
+                            if let Err(error) = self.observations.ready(&job.owner, subscription_id)
+                            {
                                 self.schedules.defer(
                                     &claimed,
                                     false,
@@ -2449,7 +2609,10 @@ impl Jobs {
             }
             let result = (|| -> Result<()> {
                 let id = state::random_hex()?;
-                let directions = if matches!(target, crate::scheduler::WorkloadTarget::Resident { .. }) {
+                let directions = if matches!(
+                    target,
+                    crate::scheduler::WorkloadTarget::Resident { .. }
+                ) {
                     "Ready source observations accompany this resident execution opportunity. Their provenance, freshness and retention gaps are included separately. Assistant output remains private narration; outgoing mailbox communication is explicit."
                 } else {
                     "The attached source observations are input to this ordinary workload request. Assistant output is its conventional thread response, retained for authorized clients and distinct from mailbox sending. Provenance, freshness and any retention gaps are included separately."
@@ -2801,7 +2964,9 @@ impl Jobs {
         });
         let phases = inner.journal.positions("backend_startup_phase");
         if !phases.is_empty() {
-            let startup = inner.journal.read(phases.iter().copied())
+            let startup = inner
+                .journal
+                .read(phases.iter().copied())
                 .map(|event| event.map(|event| event.data))
                 .collect::<Result<Vec<_>>>()?;
             info["startup"] = json!(startup);
@@ -3006,10 +3171,16 @@ impl Jobs {
                 }
             }
             match run.has_pending_hold() {
-                Ok(true) => { jobs.held_pending.lock().unwrap().insert(id.into()); }
+                Ok(true) => {
+                    jobs.held_pending.lock().unwrap().insert(id.into());
+                }
                 Ok(false) => {}
-                Err(error) => run.diagnostic(Level::Warn, "followup.hold_recovery_failed",
-                    || json!({"error":error.to_string()}), || Value::Null),
+                Err(error) => run.diagnostic(
+                    Level::Warn,
+                    "followup.hold_recovery_failed",
+                    || json!({"error":error.to_string()}),
+                    || Value::Null,
+                ),
             }
             jobs.runs.lock().unwrap().insert(id.into(), run);
         }
@@ -3041,7 +3212,9 @@ impl Jobs {
             // Capture the intake sequence before checking pending mail. An intake
             // concurrent with the check either joins the batch or invalidates a
             // cached empty result on the next wake.
-            let sequence = self.mailboxes.activation_sequence(&owner, &id, !auto_activate);
+            let sequence = self
+                .mailboxes
+                .activation_sequence(&owner, &id, !auto_activate);
             let drain_key = (id.clone(), auto_activate);
             if sequence == 0 || drained.get(&drain_key) == Some(&sequence) {
                 continue;
@@ -3062,10 +3235,16 @@ impl Jobs {
                     return Ok(());
                 }
                 let presented = self.assigned_mail(&owner, &id).into_keys().collect();
-                let batch = self.mailboxes.activation_pending(&owner, &id, &presented, !auto_activate);
+                let batch =
+                    self.mailboxes
+                        .activation_pending(&owner, &id, &presented, !auto_activate);
                 if batch.is_empty() {
-                    if !self.mailboxes.has_activation_pending(&owner, &id, &presented, !auto_activate)
-                    {
+                    if !self.mailboxes.has_activation_pending(
+                        &owner,
+                        &id,
+                        &presented,
+                        !auto_activate,
+                    ) {
                         drained.insert(drain_key, sequence);
                         logging::record(
                             Level::Debug,
@@ -3221,9 +3400,9 @@ impl Jobs {
         source: String,
         route: crate::mailbox::Route<'_>,
     ) -> Result<Message> {
-        let message = self
-            .mailboxes
-            .accept_routed(recipient_owner, sender, spec, source, None, route)?;
+        let message =
+            self.mailboxes
+                .accept_routed(recipient_owner, sender, spec, source, None, route)?;
         self.notify();
         Ok(message)
     }
@@ -3241,7 +3420,8 @@ impl Jobs {
         }
         self.attachments.require(&spec.attachments)?;
         let network = self.network.lock().unwrap().clone();
-        let (recipient_owner, destination) = self.route_address(owner, network.as_ref(), &spec.to)?;
+        let (recipient_owner, destination) =
+            self.route_address(owner, network.as_ref(), &spec.to)?;
         if let Some(reply) = &spec.reply_to {
             self.route_address(owner, network.as_ref(), reply)?;
         }
@@ -3312,7 +3492,11 @@ impl Jobs {
                 let assignment = assigned.get(&m.id);
                 // Preserve the historical assignment fields for existing mailbox clients.
                 v["presented_in"] = json!(assignment.map(|(run, _)| run));
-                v["delivery"] = json!(if assignment.is_some() { "presented" } else { "queued" });
+                v["delivery"] = json!(if assignment.is_some() {
+                    "presented"
+                } else {
+                    "queued"
+                });
                 if let Some((run, input)) = assignment {
                     v["activation_input"] = json!({"run_id":run,"seq":input});
                 }
@@ -3392,14 +3576,24 @@ impl Jobs {
             directions,
         };
         let build_prompt = |batch: &Vec<Message>| {
-            let system_messages: Vec<_> = batch.iter().filter_map(|message| {
-                if crate::campfire::waking(message) && matches!(message.subject.as_str(), "A campfire has started" | "Campfire arrival") {
-                    return Some(json!({"id":message.id,"source":"boxen_campfire_notice"}));
-                }
-                let Address::Client { machine, .. } = &message.sender else { return None; };
-                (message.source == format!("knowledge:{machine}:{}", message.id))
-                    .then(|| json!({"id":message.id,"source":"boxen_knowledge_wake"}))
-            }).collect();
+            let system_messages: Vec<_> = batch
+                .iter()
+                .filter_map(|message| {
+                    if crate::campfire::waking(message)
+                        && matches!(
+                            message.subject.as_str(),
+                            "A campfire has started" | "Campfire arrival"
+                        )
+                    {
+                        return Some(json!({"id":message.id,"source":"boxen_campfire_notice"}));
+                    }
+                    let Address::Client { machine, .. } = &message.sender else {
+                        return None;
+                    };
+                    (message.source == format!("knowledge:{machine}:{}", message.id))
+                        .then(|| json!({"id":message.id,"source":"boxen_knowledge_wake"}))
+                })
+                .collect();
             format!(
                 "Message activation. This is an execution opportunity that can finish without a reply. Assistant text remains private narration. Explicit sends queue outgoing communication through the addressed connector instance. The following JSON contains the activation's directions and messages retained before execution. Message contents are authored by their senders. The system_messages list identifies machine-generated notices by message ID and source. boxen_knowledge_wake is a KB service notice.\n{}",
                 json!({"reason":activation.reason,"directions":activation.directions,"messages":batch,"system_messages":system_messages,"schedule":scheduled})
@@ -4088,16 +4282,15 @@ impl Jobs {
             history,
             resume,
         } = launch;
-        let session = (backend == Backend::Antigravity
-            && run.snapshot().record.resident.is_none())
-        .then(|| {
-            let session = Arc::new(crate::antigravity::SessionSlot::default());
-            self.antigravity_sessions
-                .lock()
-                .unwrap()
-                .insert(spec.thread_id.clone(), session.clone());
-            session
-        });
+        let session = (backend == Backend::Antigravity && run.snapshot().record.resident.is_none())
+            .then(|| {
+                let session = Arc::new(crate::antigravity::SessionSlot::default());
+                self.antigravity_sessions
+                    .lock()
+                    .unwrap()
+                    .insert(spec.thread_id.clone(), session.clone());
+                session
+            });
         let binary = self.codex_path.clone();
         let antigravity = self.antigravity_path.clone();
         let claude = self.claude_path.clone();
@@ -4112,7 +4305,8 @@ impl Jobs {
                             let spec = &inner.snapshot.record.spec;
                             (jobs.directory.join(&spec.id), spec.attachments.clone())
                         };
-                        jobs.attachments.prepare_execution(&attachments, execution)?;
+                        jobs.attachments
+                            .prepare_execution(&attachments, execution)?;
                         execution.own_run_history(&directory)?;
                     }
                     execution.own_run_history(&jobs.directory.join(&spec.id))?;
@@ -4350,7 +4544,10 @@ impl Jobs {
                         .into(),
                 );
             }
-            runs.get(&head.record.spec.id).unwrap().reasoning_setting()?.0
+            runs.get(&head.record.spec.id)
+                .unwrap()
+                .reasoning_setting()?
+                .0
         } else {
             if let Some(effort) = &spec.reasoning_effort {
                 crate::reasoning::validate(&spec.backend, effort)?;
@@ -4385,33 +4582,51 @@ impl Jobs {
                 previous.iter().rev().find_map(|prior| {
                     let inner = prior.run.inner.lock().unwrap();
                     let snapshot = &inner.snapshot;
-                    snapshot.backend_thread.as_ref().map(|thread| {
-                        (thread.clone(), snapshot.record.mailbox.is_none())
-                    })
+                    snapshot
+                        .backend_thread
+                        .as_ref()
+                        .map(|thread| (thread.clone(), snapshot.record.mailbox.is_none()))
                 })
             })
             .flatten();
         let recovery = head.filter(|r|r.status=="interrupted").map(|r|json!({"prior_run_id":r.record.spec.id,"detail":"Previous execution and tool effects are uncertain. This run continues the canonical conversation with a new message. Boxen has not resubmitted the previous prompt or replayed its tool actions; repeating those actions can duplicate effects that already occurred."}));
         let history = History {
             native_import: previous.iter().find_map(|prior| {
-                let imported = prior.run.inner.lock().unwrap().snapshot.record.imported.clone()?;
-                (backend == Backend::Claude || self.run_machine(&prior.id)
-                    .is_ok_and(|machine| machine == self.machine_id()))
-                    .then_some(imported)
+                let imported = prior
+                    .run
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .snapshot
+                    .record
+                    .imported
+                    .clone()?;
+                (backend == Backend::Claude
+                    || self
+                        .run_machine(&prior.id)
+                        .is_ok_and(|machine| machine == self.machine_id()))
+                .then_some(imported)
             }),
             directory: self.directory.clone(),
             thread_id: spec.thread_id.clone(),
             rebuild_reason: if changed_machine {
                 Some("The conversation moved to another machine. A new backend session can use retained Boxen history, while the old native session remains on its machine.".into())
-            } else if latest_session.as_ref().is_some_and(|(_, anonymous)| *anonymous)
+            } else if latest_session
+                .as_ref()
+                .is_some_and(|(_, anonymous)| *anonymous)
                 && spec.resident_id.is_some()
-                && resident.as_ref().is_none_or(|resident| resident.promotion.is_none())
+                && resident
+                    .as_ref()
+                    .is_none_or(|resident| resident.promotion.is_none())
             {
                 Some("Resident communication migrated from direct turns to mailbox activations; tools are registered in a new backend session beneath the same canonical conversation.".into())
             } else {
                 None
             },
-            runs: previous.iter().map(|prior| Arc::clone(&prior.run)).collect(),
+            runs: previous
+                .iter()
+                .map(|prior| Arc::clone(&prior.run))
+                .collect(),
         };
         let resume = latest_session.map(|(thread, _)| thread);
         let runtime_policy = crate::runtime_policy::Policy::load(
@@ -4565,10 +4780,8 @@ mod catalog_tests {
 
     #[test]
     fn thread_head_rejects_promoted_resident_before_first_activation_and_orders_tie_breaks() {
-        let root = std::env::temp_dir().join(format!(
-            "boxen-catalog-c4-{}",
-            state::random_hex().unwrap()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("boxen-catalog-c4-{}", state::random_hex().unwrap()));
         let owner = format!("{:064x}", 1);
         let thread_id = format!("{:064x}", 2);
         let run_a = format!("{:064x}", 2);
@@ -4669,8 +4882,10 @@ mod catalog_tests {
 
     #[test]
     fn ended_and_expired_subscriptions_retire_delivery_timers() {
-        let root =
-            std::env::temp_dir().join(format!("boxen-events-retire-{}", state::random_hex().unwrap()));
+        let root = std::env::temp_dir().join(format!(
+            "boxen-events-retire-{}",
+            state::random_hex().unwrap()
+        ));
         let owner = state::random_hex().unwrap();
         let jobs = Jobs::open(root.join("runs"), "missing-codex".into(), owner.clone()).unwrap();
         let resident = jobs
