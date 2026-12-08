@@ -98,6 +98,15 @@ with tempfile.TemporaryDirectory(prefix="boxen-campfire-") as temporary, ExitSta
         return api(i, {"op": "resident_create", "spec": {"id":ident(), "name":label,
             "cwd":temporary, "model":"fixture", "auto_activate":False}})["id"]
 
+    def instance(i, label):
+        definition = ident()
+        api(i, {"op":"resident_definition", "args":{"action":"create", "spec":{
+            "id":definition, "name":label, "cwd":temporary, "model":"fixture", "auto_activate":False}}})
+        record = api(i, {"op":"resident_definition", "args":{"action":"instantiate", "spec":{
+            "id":ident(), "definition_id":definition, "definition_revision":1}}})
+        assert record["definition"]["id"] == definition
+        return record["id"]
+
     def tool(i, resident, action, **args):
         run = ident()
         api(i, {"op":"resident_activate", "id":resident, "activation_id":run,
@@ -128,6 +137,7 @@ with tempfile.TemporaryDirectory(prefix="boxen-campfire-") as temporary, ExitSta
 
     first = resident(0, "Aster")
     second = resident(1, "Birch")
+    instances = [instance(0, "Cedar"), instance(1, "Dogwood")]
     assert not camp(0)["enabled"] and not camp(1)["enabled"]
     reject(0, "join", "disabled", duration_seconds=10)
     assert camp(1, "set_enabled", enabled=True)["enabled"]
@@ -147,6 +157,10 @@ with tempfile.TemporaryDirectory(prefix="boxen-campfire-") as temporary, ExitSta
     # and the first seated agent receives the second arrival as waking mail.
     eventually(lambda: all(r["status"] not in ("queued", "starting", "running")
         for i in range(2) for r in api(i, {"op":"list"})), "Invitation runs did not settle")
+    for i, target in enumerate(instances):
+        assert not inbox(i, target), "Definition instance received a start invitation"
+        assert all(r["record"]["spec"].get("resident_id") != target for r in api(i, {"op":"list"})), (
+            "Campfire start woke a definition instance")
     aster = tool(0, first, "join", duration_seconds=60)
     assert "Amber sparks" in aster["arrival_description"]
     assert "There are no expectations here" in aster["arrival_description"]
@@ -157,6 +171,11 @@ with tempfile.TemporaryDirectory(prefix="boxen-campfire-") as temporary, ExitSta
     camp(0, "leave", room_id=room)
     camp(0, "join", duration_seconds=60)
     presented(1, second, lambda m: m["subject"] == "Campfire arrival" and "human visitor" in m["body"])
+
+    for i, target in enumerate(instances):
+        joined = tool(i, target, "join", duration_seconds=60)
+        assert joined["room"]["joined"] and "Amber sparks" in joined["arrival_description"]
+    presented(0, instances[0], lambda m: m["subject"] == "Campfire arrival" and "Dogwood" in m["body"])
 
     body = "The sky looks clear tonight. ☄️"
     send = {"room_id":room, "id":ident(), "body":body}
@@ -191,8 +210,11 @@ with tempfile.TemporaryDirectory(prefix="boxen-campfire-") as temporary, ExitSta
     camp(0, "set_enabled", enabled=True)
     camp(1, "join", duration_seconds=0.15)
     eventually(lambda: camp(0)["room"] is None, "Last seat did not expire")
+    for i, target in enumerate(instances):
+        presented(i, target, lambda m: m["body"] == body)
+        assert all(m["subject"] != "A campfire has started" for m in inbox(i, target))
     leader = keys.index(min(keys))
     stop(processes[leader])
     reject(1 - leader, "join", "unreachable", duration_seconds=10)
-    print("PASS campfire singleton, optional waking invitations, timed seats, matching arrival descriptions, "
+    print("PASS campfire singleton, standalone-only waking invitations, timed seats, matching arrival descriptions, "
           "human and resident messages, cursor replay, expiry, and unavailable coordinator")

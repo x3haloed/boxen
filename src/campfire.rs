@@ -74,7 +74,7 @@ struct Post {
     arrival: Option<Identity>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Recipient {
     owner: String,
@@ -137,29 +137,40 @@ fn peer(state: &State, machine: &str, request: Value) -> Result<Value> {
     crate::protocol::request(state, &address, machine, request)
 }
 
-fn catalog(jobs: &Jobs) -> Vec<Recipient> {
-    jobs.residents
-        .all()
+fn invitation_recipients(jobs: &Jobs) -> Vec<Recipient> {
+    let residents = jobs.residents.all();
+    let total = residents.len();
+    let recipients: Vec<_> = residents
         .into_iter()
-        .map(|r| Recipient {
-            id: r.id,
-            owner: r.owner,
+        .filter(|resident| resident.definition.is_none())
+        .map(|resident| Recipient {
+            id: resident.id,
+            owner: resident.owner,
         })
-        .collect()
+        .collect();
+    logging::record(
+        Level::Debug,
+        Target::State,
+        "campfire.invitation_audience",
+        Context::default(),
+        || json!({"eligible":recipients.len(),"definition_instances":total - recipients.len()}),
+        || Value::Null,
+    );
+    recipients
 }
 
-/// This check uses current authenticated membership and a live resident catalog.
+/// This check uses current authenticated membership and the host's live invitation eligibility.
 pub fn witness(jobs: &Jobs, coordinator: &str, expected: &Value) -> Result<Value> {
     let state = jobs.network_state()?;
     let voters = electorate(&state)?;
     if voters.first().map(String::as_str) != Some(coordinator) || json!(voters) != *expected {
         return Err("Campfire is unavailable while Boxen nodes disagree about membership".into());
     }
-    Ok(crate::network::catalog(jobs))
+    Ok(json!(invitation_recipients(jobs)))
 }
 
 fn audience(jobs: &Jobs, state: &State, voters: &[String]) -> Result<Vec<(String, Recipient)>> {
-    let mut recipients: Vec<_> = catalog(jobs)
+    let mut recipients: Vec<_> = invitation_recipients(jobs)
         .into_iter()
         .map(|r| (state.public_key().to_owned(), r))
         .collect();
