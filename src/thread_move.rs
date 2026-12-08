@@ -400,7 +400,11 @@ impl Jobs {
                                 .ok_or("Claude Code working directory is not UTF-8")?,
                         ),
                     );
-                    for name in claude_history::transfer_paths(&project, session.1)? {
+                    for name in claude_history::transfer_paths(
+                        &project,
+                        session.1,
+                        Context::run(head, thread, target),
+                    )? {
                         files.push(RetainedFile::measure_path(
                             &project.join(&name),
                             head,
@@ -502,6 +506,7 @@ impl Jobs {
                     let current = claude_history::transfer_paths(
                         project,
                         candidate.claude_session.as_deref().unwrap(),
+                        Context::run(head, thread, target),
                     )?;
                     let expected: Vec<_> = candidate
                         .files
@@ -1013,7 +1018,12 @@ impl Jobs {
             .iter()
             .filter_map(RetainedFile::native_name)
             .collect();
-        if claude_history::transfer_paths(&project, session)? != expected {
+        if claude_history::transfer_paths(
+            &project,
+            session,
+            Context::run(&m.head, &m.thread, &m.source),
+        )? != expected
+        {
             return Err("Claude Code destination session has missing or unexpected files".into());
         }
         crate::claude::preflight_resume(binary, &execution, &cwd, session, &m.source)?;

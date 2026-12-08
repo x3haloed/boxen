@@ -204,13 +204,26 @@ with tempfile.TemporaryDirectory(prefix="boxen-thread-move-") as temp:
         sidecar = project / session / 'subagents' / 'agent-fixture.jsonl'
         sidecar.parent.mkdir(parents=True)
         sidecar.write_text('Synthetic sidecar.\n')
+        titles = [project / ident / 'custom-title.json' for ident in (session, ancestor)]
+        for title in titles:
+            title.parent.mkdir(exist_ok=True)
+            title.write_text(json.dumps({'title':'Synthetic title'}))
+        future_file = project / session / 'future-sidecar.json'
+        future_file.write_text('A newer Claude version may add project-local data.')
+        future_dir = project / ancestor / 'future-directory'
+        future_dir.mkdir()
+        (future_dir / 'data.json').write_text('An unrecognized subtree is skipped as a whole.')
         claude_thread = secrets.token_hex(32)
         imported = op(0, op='thread_import', spec={'id':claude_thread,'backend':'claude',
             'backend_thread_id': session, 'cwd':str(workspace)})
         assert imported['backend_thread'] == session
-        originals = {path.relative_to(project):path.read_bytes() for path in (source, ancestor_path, sidecar)}
-        destination_cwd = root / 'destination project'
-        destination_cwd.mkdir()
+        originals = {path.relative_to(project):path.read_bytes() for path in (source, ancestor_path, sidecar, *titles)}
+        destination_directory = root / 'destination project'
+        destination_directory.mkdir()
+        destination_cwd = destination_directory
+        if os.name != 'nt':
+            destination_cwd = root / 'resident workspace link'
+            destination_cwd.symlink_to(destination_directory, target_is_directory=True)
         claude_move = dict(move, id=secrets.token_hex(32), thread_id=claude_thread, after=claude_thread,
             cwd=str(destination_cwd))
         stop(1)
@@ -223,7 +236,17 @@ with tempfile.TemporaryDirectory(prefix="boxen-thread-move-") as temp:
         rejected(0, 'before a compaction boundary', **claude_move)
         assert op(0, op='thread_placement', thread_id=claude_thread) is None
         ancestor_path.write_bytes(originals[ancestor_path.relative_to(project)])
-        dest_project = claude_config[1] / 'projects' / re.sub(r'[^a-zA-Z0-9]', '-', str(destination_cwd))
+        if os.name != 'nt':
+            link = project / session / 'unrecognized-link'
+            link.symlink_to(future_file)
+            rejected(0, 'not a regular file or directory', **claude_move)
+            assert op(0, op='thread_placement', thread_id=claude_thread) is None
+            link.unlink()
+        diagnostic_path = root / 'claude-sidecar-diagnostics.jsonl'
+        op(0, op='log_file', path=str(diagnostic_path), filter={
+            'level':'info','events':['thread_move.claude_sidecar_skipped']})
+
+        dest_project = claude_config[1] / 'projects' / re.sub(r'[^a-zA-Z0-9]', '-', str(destination_cwd.resolve()))
         dest_project.mkdir(parents=True)
         destination_conflict = dest_project / (session + '.jsonl')
         destination_conflict.write_text('Preexisting destination session.')
@@ -233,6 +256,10 @@ with tempfile.TemporaryDirectory(prefix="boxen-thread-move-") as temp:
         destination_conflict.unlink()
         transfer = op(0, **claude_move)
         assert transfer['complete'] and op(0, **claude_move) == transfer
+        op(0, op='log_off')
+        skipped = [json.loads(line) for line in diagnostic_path.read_text().splitlines()]
+        assert {event['fields']['name'] for event in skipped} == {future_file.name, future_dir.name}
+        assert all(event['context']['thread_id'] == claude_thread for event in skipped)
         assert {path.relative_to(dest_project):path.read_bytes() for path in dest_project.rglob('*')
             if path.is_file()} == originals
         assert all((project/path).read_bytes() == content for path, content in originals.items())
@@ -246,6 +273,9 @@ with tempfile.TemporaryDirectory(prefix="boxen-thread-move-") as temp:
         resumed = completed(1, read_run)
         assert resumed['backend_thread'] == session
         assert resumed['record']['spec']['cwd'] == str(destination_cwd)
+        if destination_cwd.is_symlink():
+            alias_key = re.sub(r'[^a-zA-Z0-9]', '-', str(destination_cwd))
+            assert not (claude_config[1] / 'projects' / alias_key).exists()
         assert op(1, op='thread_result', id=read_run)['response'] == 'Transferred original read.'
         rows = [json.loads(line) for line in (homes[1]/'runs'/read_run/'events.jsonl').read_text().splitlines()]
         assert not any(event['kind'] == 'backend_session_rebuilt' for event in rows)
@@ -255,7 +285,9 @@ with tempfile.TemporaryDirectory(prefix="boxen-thread-move-") as temp:
         assert resident['promotion']['backend_thread_id'] == session and resident['cwd'] == str(destination_cwd)
         activation = op(1, op='resident_activate', id=resident['id'],
             activation_id=secrets.token_hex(32), directions='PROMOTION_FIXTURE')
-        assert completed(1, activation['record']['spec']['id'])['backend_thread'] == session
+        activated = completed(1, activation['record']['spec']['id'])
+        assert activated['backend_thread'] == session
+        assert Path(activated['record']['spec']['cwd']).resolve() == destination_cwd.resolve()
         rejected(1, 'resident execution authority', **dict(claude_move, id=secrets.token_hex(32),
             after=activation['record']['spec']['id'], target=keys[0], address=addresses[0]))
         print('PASS Claude native lineage and sidecar transfer, pre-fence failures, destination cwd, reread and promotion')

@@ -1,5 +1,9 @@
 //! Read the active branch's displayable text from a local Claude Code session.
-use crate::{Result, execution::Execution};
+use crate::{
+    Result,
+    execution::Execution,
+    logging::{self, Context, Level, Target},
+};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -11,6 +15,8 @@ use std::{
 const MAX_SOURCE: u64 = 64 * 1024 * 1024;
 const MAX_RECORDS: usize = 100_000;
 const MAX_SOURCES: usize = 16;
+const SIDECAR_DIRECTORIES: [&str; 2] = ["subagents", "tool-results"];
+const CUSTOM_TITLE: &str = "custom-title.json";
 const INVALID_BRANCH: &str =
     "Claude Code session has an incomplete or cyclic active history branch";
 
@@ -91,7 +97,12 @@ pub(super) fn read(execution: &Execution, id: &str, cwd: &str) -> Result<(Value,
     Ok((metadata, turns))
 }
 
-pub(in crate::jobs) fn transfer_paths(project: &Path, id: &str) -> Result<Vec<String>> {
+pub(in crate::jobs) fn transfer_paths(
+    project: &Path,
+    id: &str,
+    context: Context<'_>,
+) -> Result<Vec<String>> {
+    super::native_id(id)?;
     let (_, _, sources) = read_project(project, id, None)?;
     let mut paths = Vec::new();
     for source in sources {
@@ -102,7 +113,9 @@ pub(in crate::jobs) fn transfer_paths(project: &Path, id: &str) -> Result<Vec<St
         paths.push(format!("{session}.jsonl"));
         let sidecars = project.join(session);
         match fs::symlink_metadata(&sidecars) {
-            Ok(meta) if meta.is_dir() => collect_sidecars(project, session, &mut paths, 0)?,
+            Ok(meta) if meta.is_dir() => {
+                collect_sidecars(project, session, &mut paths, 0, context)?
+            }
             Ok(_) => {
                 return Err("Claude Code sidecars are not stored in a regular directory".into());
             }
@@ -119,67 +132,101 @@ fn collect_sidecars(
     relative: &str,
     paths: &mut Vec<String>,
     depth: usize,
+    context: Context<'_>,
 ) -> Result<()> {
     if depth >= 8 {
         return Err("Claude Code sidecar nesting exceeds the transfer bound".into());
     }
     for child in fs::read_dir(project.join(relative))? {
         let child = child?;
-        let name = child
-            .file_name()
-            .into_string()
-            .map_err(|_| "Invalid Claude Code sidecar name")?;
-        let path = format!("{relative}/{name}");
-        let (_, root) = sidecar_path(&path)?;
-        if depth == 0
-            && !child.file_type()?.is_dir()
-            && matches!(root, "subagents" | "tool-results")
-        {
-            return Err("Claude Code sidecar storage is not a directory".into());
-        }
         let kind = child.file_type()?;
+        if !kind.is_dir() && !kind.is_file() {
+            return Err("Claude Code sidecar is not a regular file or directory".into());
+        }
+        let name = child.file_name();
+        if depth == 0 {
+            match name.to_str() {
+                Some(CUSTOM_TITLE) if kind.is_file() => {}
+                Some(CUSTOM_TITLE) => {
+                    return Err("Claude Code custom title is not a regular file".into());
+                }
+                Some(name) if SIDECAR_DIRECTORIES.contains(&name) => {
+                    if !kind.is_dir() {
+                        return Err("Claude Code sidecar storage is not a directory".into());
+                    }
+                }
+                _ => {
+                    logging::record(
+                        Level::Info,
+                        Target::Workload,
+                        "thread_move.claude_sidecar_skipped",
+                        context,
+                        || json!({"session_id":relative,"name":name.to_string_lossy(),"directory":kind.is_dir()}),
+                        || Value::Null,
+                    );
+                    continue;
+                }
+            }
+        }
+        let name = name
+            .to_str()
+            .filter(|name| valid_component(name))
+            .ok_or("Claude Code sidecar has an unsupported path")?;
+        let path = format!("{relative}/{name}");
         if kind.is_dir() {
-            collect_sidecars(project, &path, paths, depth + 1)?;
-        } else if kind.is_file() {
+            collect_sidecars(project, &path, paths, depth + 1, context)?;
+        } else {
             if paths.len() >= 8192 {
                 return Err("Claude Code sidecar count exceeds the transfer bound".into());
             }
             paths.push(path);
-        } else {
-            return Err("Claude Code sidecar is not a regular file or directory".into());
         }
     }
     Ok(())
 }
 
-fn sidecar_path(path: &str) -> Result<(&str, &str)> {
-    let (id, tail) = path
-        .split_once('/')
-        .ok_or("Invalid Claude Code sidecar path")?;
-    super::native_id(id)?;
-    let root = tail.split('/').next().unwrap_or_default();
-    if !matches!(root, "subagents" | "tool-results")
-        || !tail.split('/').all(valid_component)
-        || tail.split('/').count() > 8
-    {
-        return Err("Claude Code sidecar has an unsupported path".into());
-    }
-    Ok((id, root))
-}
-
 pub(in crate::jobs) fn transferred_session(path: &str) -> Result<&str> {
-    if path.contains('/') {
-        let (id, root) = sidecar_path(path)?;
-        if path.len() == id.len() + root.len() + 1 {
-            return Err("Claude Code sidecar manifest identifies a directory".into());
+    if let Some((id, tail)) = path.split_once('/') {
+        super::native_id(id)?;
+        if tail == CUSTOM_TITLE {
+            return Ok(id);
         }
-        return Ok(id);
+        if let Some((root, rest)) = tail.split_once('/')
+            && SIDECAR_DIRECTORIES.contains(&root)
+            && rest.split('/').count() < 8
+            && rest.split('/').all(valid_component)
+        {
+            return Ok(id);
+        }
+        return Err("Claude Code sidecar has an unsupported path".into());
     }
     let id = path
         .strip_suffix(".jsonl")
         .ok_or("Invalid Claude Code session file")?;
     super::native_id(id)?;
     Ok(id)
+}
+
+#[test]
+fn transfer_manifest_admits_titles_and_rejects_unsupported_paths() {
+    let session = "00112233-4455-6677-8899-aabbccddeeff";
+    assert_eq!(
+        transferred_session(&format!("{session}/custom-title.json")).unwrap(),
+        session
+    );
+    for tail in [
+        "custom-title.json/child",
+        "future-sidecar.json",
+        "subagents",
+        "subagents/../custom-title.json",
+        "tool-results//entry.txt",
+        "tool-results/..\\entry.txt",
+    ] {
+        assert!(
+            transferred_session(&format!("{session}/{tail}")).is_err(),
+            "{tail}"
+        );
+    }
 }
 
 fn read_project(

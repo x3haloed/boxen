@@ -4,7 +4,7 @@ Boxen distinguishes native-session transfer from conversation reconstruction. A 
 
 ## Current Boxen behavior
 
-- **Claude Code anonymous threads:** A move stages the native transcript, its recorded launch lineage, and session-scoped subagent and tool-result files over the authenticated move alongside the Boxen journals. The destination checks content digests and opens the session with its own configured Claude Code before the source hands over execution authority. The native transcript bytes are preserved, and the writable copy uses the destination project's working-directory key. Missing or conflicting session data prevents the handoff.
+- **Claude Code anonymous threads:** A move stages the native transcript, its recorded launch lineage, and session-scoped custom titles, subagent transcripts, and tool-result files over the authenticated move alongside the Boxen journals. The destination checks content digests and opens the session with its own configured Claude Code before the source hands over execution authority. The native transcript bytes are preserved, and the writable copy uses the destination project's working-directory key. Missing or conflicting session data prevents the handoff. Unknown top-level entries in a session directory are skipped with a diagnostic. Symlinks and paths outside the supported session files are refused.
 - **Codex and Antigravity anonymous threads:** Movement still uses conversation reconstruction with explicit limits and no replay of historical effects.
 - **Residents:** Cross-host moves remain unavailable. An anonymous thread can move before being promoted on its destination.
 
