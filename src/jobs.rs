@@ -54,6 +54,14 @@ mod tests {
             .collect();
         assert_eq!(native_user_text(parts.iter().copied()), authored);
         assert_eq!(native_user_text([parts.concat().as_str()]), authored);
+        let quotation =
+            "Boxen-authored runtime context, separate from the request author:\nquoted by the user";
+        let quoted = managed_prompt("Synthetic execution metadata.", quotation);
+        assert_eq!(
+            native_user_text(quoted.iter().map(|block| block["text"].as_str().unwrap())),
+            quotation
+        );
+
         assert_eq!(
             native_user_text([
                 authored,
@@ -559,19 +567,26 @@ pub(crate) fn managed_prompt(context: &str, prompt: &str) -> Vec<Value> {
 /// Native histories store text blocks, sometimes flattened by the runtime.
 /// Earlier Boxen versions appended their metadata in a trailing block.
 pub(crate) fn native_user_text<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
-    let mut user = Vec::new();
-    for part in parts {
-        if let Some(context) = part.strip_prefix(MANAGED_CONTEXT_HEADER) {
-            if let Some((_, text)) = context.split_once(PERSON_MESSAGE_HEADER)
-                && !text.is_empty()
-            {
-                user.push(text);
-            }
-        } else if !part.starts_with("Boxen provides the following current-run metadata independently of the request author.") {
-            user.push(part);
+    let mut parts: Vec<_> = parts.into_iter().collect();
+    if let Some(first) = parts
+        .first()
+        .filter(|first| first.starts_with(MANAGED_CONTEXT_HEADER))
+    {
+        if first.ends_with(PERSON_MESSAGE_HEADER) {
+            return parts[1..].join("\n");
+        }
+        if let Some((_, user)) = first.split_once(PERSON_MESSAGE_HEADER) {
+            parts[0] = user;
+            return parts.join("\n");
         }
     }
-    user.join("\n")
+    if parts.len() > 1 && parts.last().is_some_and(|last| {
+        last.starts_with(MANAGED_CONTEXT_HEADER)
+            || last.starts_with("Boxen provides the following current-run metadata independently of the request author.")
+    }) {
+        parts.pop();
+    }
+    parts.join("\n")
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1503,7 +1518,7 @@ impl Run {
     }
     pub(crate) fn visit_conversation(
         &self,
-        mut visit: impl FnMut(&str, &Event, &str, &str, Option<u64>) -> Result<bool>,
+        mut visit: impl FnMut(&str, &Event, &str, &str, Option<u64>, bool) -> Result<bool>,
     ) -> Result<()> {
         let inner = self.inner.lock().unwrap();
         let record = &inner.snapshot.record;
@@ -1549,7 +1564,8 @@ impl Run {
                 } else {
                     Some(event.at)
                 };
-                if !visit(&record.spec.id, &event, role, text, time)? {
+                let private = role == "assistant" && !imported && record.resident.is_some();
+                if !visit(&record.spec.id, &event, role, text, time, private)? {
                     break;
                 }
             }
@@ -2290,6 +2306,25 @@ impl Jobs {
         crate::network::member(&state, machine)
             .ok()
             .map(|member| member.label)
+    }
+
+    pub(crate) fn correspondence_author_name(&self, message: &Message) -> Option<String> {
+        match &message.sender {
+            Address::Client { .. } => self.client_mail_name(&message.sender),
+            Address::Connector { .. } => message.native_author_name().map(str::to_owned),
+            Address::Resident { id } => {
+                if message.accepted_on == self.machine_id() {
+                    self.residents
+                        .all()
+                        .into_iter()
+                        .find(|r| &r.id == id)
+                        .map(|r| r.name)
+                } else {
+                    let state = self.network_state().ok()?;
+                    crate::network::cached_resident_name(&state, &message.accepted_on, id)
+                }
+            }
+        }
     }
 
     pub(crate) fn arrival_context(

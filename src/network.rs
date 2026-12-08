@@ -340,8 +340,12 @@ pub fn start(state: Arc<State>, jobs: Arc<crate::jobs::Jobs>, port: u16) {
                 && configure(&state, None, "").is_err()
             {
                 logging::record(
-                    Level::Warn, Target::Peer, "knowledge.advertisement_failed",
-                    Context::default(), || json!({"enabled":enabled}), || Value::Null,
+                    Level::Warn,
+                    Target::Peer,
+                    "knowledge.advertisement_failed",
+                    Context::default(),
+                    || json!({"enabled":enabled}),
+                    || Value::Null,
                 );
             }
             if logging::enabled(Level::Info, Target::Peer)
@@ -440,14 +444,36 @@ pub fn start(state: Arc<State>, jobs: Arc<crate::jobs::Jobs>, port: u16) {
 /// Each host publishes only its own compact address directory. Cached directories
 /// remain useful during outages; a removed machine is never a usable route.
 pub fn catalog(jobs: &crate::jobs::Jobs) -> Value {
-    json!(
-        jobs.residents
-            .all()
-            .iter()
-            .map(|r| json!({"id":r.id,"owner":r.owner}))
-            .collect::<Vec<_>>()
-    )
+    let mut rows: Vec<_> = jobs
+        .residents
+        .all()
+        .into_iter()
+        .map(|r| json!({"id":r.id,"owner":r.owner,"name":r.name}))
+        .collect();
+    if serde_json::to_vec(&rows).is_ok_and(|bytes| bytes.len() > 1024 * 1024) {
+        for row in &mut rows {
+            row.as_object_mut().unwrap().remove("name");
+        }
+    }
+    Value::Array(rows)
 }
+
+pub(crate) fn cached_resident_name(state: &State, machine: &str, id: &str) -> Option<String> {
+    state.require_trust(machine).ok()?;
+    let path = state
+        .directory()
+        .join("network-directory")
+        .join(format!("{machine}.json"));
+    if fs::metadata(&path).ok()?.len() > 1024 * 1024 {
+        return None;
+    }
+    let rows: Vec<Value> = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    rows.iter().find(|row| row["id"] == id)?["name"]
+        .as_str()
+        .filter(|name| !name.is_empty() && name.len() <= 100)
+        .map(str::to_owned)
+}
+
 pub fn retain_catalog(state: &State, remote: &str, rows: Value) -> Result<()> {
     state.require_trust(remote)?;
     let entries = rows.as_array().ok_or("network directory is an array")?;
@@ -649,7 +675,9 @@ pub fn operation(state: &State, args: &Value) -> Result<Value> {
             "rename" => {
                 let key = args["key"].as_str().ok_or("Machine identity is missing")?;
                 let label = args["label"].as_str().ok_or("Display name is missing")?;
-                let expected = args["expected_label"].as_str().ok_or("Previous display name is missing")?;
+                let expected = args["expected_label"]
+                    .as_str()
+                    .ok_or("Previous display name is missing")?;
                 Ok(json!({"member": rename(state, key, label, expected)?}))
             }
             "remove" => {
@@ -689,7 +717,9 @@ fn rename(state: &State, key: &str, label: &str, expected: &str) -> Result<Peer>
         return Ok(peer);
     }
     if peer.label != expected {
-        return Err("Display name changed. Reopen Machine connections to see the current name.".into());
+        return Err(
+            "Display name changed. Reopen Machine connections to see the current name.".into(),
+        );
     }
     peer.label = label.into();
     peer.endpoint_revision = next_endpoint_revision(&all)?;

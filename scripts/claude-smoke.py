@@ -375,6 +375,26 @@ with tempfile.TemporaryDirectory(prefix='boxen-claude-smoke-') as directory:
         assert any(event['kind'] == 'assistant_message' and event['data']['private']
             and event['data']['text'] == 'Private promoted reply.' for event in promoted_rows)
 
+        correspondent_workspace = workspace / 'correspondent'
+        correspondent_workspace.mkdir()
+        correspondent = call({'op':'resident_create','spec':{
+            'id':secrets.token_hex(32),'name':'Aster fixture','backend':'claude',
+            'cwd':str(correspondent_workspace),'model':'fixture-default','auto_activate':False}})
+        outbound = call({'op':'resident_activate','id':correspondent['id'],
+            'activation_id':secrets.token_hex(32),'directions':'CORRESPONDENCE_SEND:' + ident})
+        _, completed_outbound = collect(outbound['record']['spec']['id'])
+        assert completed_outbound['status'] == 'completed'
+        call({'op':'mailbox_send','client_id':secrets.token_hex(32),'message':{
+            'id':secrets.token_hex(32),'to':{'type':'resident','id':correspondent['id']},
+            'subject':'A private message','body':'Other resident only.'}})
+        projection = call({'op':'resident_activate','id':ident,'activation_id':secrets.token_hex(32),
+            'directions':'PROMOTION_FIXTURE PROJECTION_FIXTURE:' + correspondent['id']})
+        rows, projected = collect(projection['record']['spec']['id'])
+        assert projected['status'] == 'completed', rows
+        assert any(event['kind'] == 'resident_bridge_result' and event['data']['tool'] == 'boxen_conversation'
+                   for event in rows)
+
+        print('PASS arrival retry, promoted resident timing and attributed, scoped correspondence history')
         print('PASS Claude Code import, active-branch text, duplicate rejection, warm resume, restart replay and missing-session refusal')
         print('PASS held Claude follow-up, independent contributors, revision checks, cancellation and restart')
         broken_replay, snapshot = collect(broken['id'])

@@ -182,7 +182,7 @@ pub(crate) const OWN_CONVERSATION: &str = "boxen_conversation";
 pub(crate) fn own_conversation_tool() -> crate::agent_tools::ToolSpec {
     crate::agent_tools::ToolSpec::new(
         OWN_CONVERSATION,
-        "This read-only tool pages through this conversation's retained user and assistant text, including imported history, oldest first. Timestamps are Unix milliseconds when available. Long messages span pages with the same run_id and seq and consecutive byte offsets. cursor takes next_cursor from a prior page. An optional literal, case-sensitive query starts the page at the first matching message and returns the matching byte and next_match cursor. next_match with the same query continues the search; next_cursor without a query continues reading. This tool addresses only the conversation of the calling run.",
+        "This read-only tool pages through this conversation's retained user and assistant text, including imported history, oldest first. A resident's own incoming and outgoing correspondence appears with its author and stays distinct from private narration. Timestamps are Unix milliseconds when available. Long messages span pages with the same source and sequence and consecutive byte offsets. cursor takes next_cursor from a prior page. An optional literal, case-sensitive query starts the page at the first matching message and returns the matching byte and next_match cursor. next_match with the same query continues the search; next_cursor without a query continues reading. This tool addresses only the conversation of the calling run.",
         json!({"type":"object","properties":{"cursor":{"type":"string"},"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":40}},"additionalProperties":false}),
     )
 }
@@ -195,28 +195,44 @@ struct OwnConversationRequest {
     limit: Option<usize>,
 }
 
+struct OwnEntry<'a> {
+    source: &'a str,
+    seq: u64,
+    role: &'a str,
+    text: &'a str,
+    time: Option<u64>,
+    private: bool,
+    mail: Option<(&'a crate::mailbox::Message, bool)>,
+}
+
 pub(crate) fn own_conversation(jobs: &Jobs, caller: &Run, args: Value) -> Result<Value> {
     let args: OwnConversationRequest = serde_json::from_value(args)?;
     let query = args.query.as_deref();
     if query.is_some_and(|q| q.is_empty() || q.len() > 1024) {
         return Err("A conversation search has 1–1024 bytes of literal text".into());
     }
-    let snapshot = caller.snapshot();
-    let runs = jobs.thread_runs(&snapshot.record.spec.thread_id);
-    let (first, seq, offset) = if let Some(cursor) = &args.cursor {
-        let (run, location) = cursor
+    let record = caller.snapshot().record;
+    let runs = jobs.thread_runs(&record.spec.thread_id);
+    let resident = record.resident.as_ref();
+    let address = resident.map(|r| crate::mailbox::Address::Resident { id: r.id.clone() });
+    let (cursor_source, seq, offset) = if let Some(cursor) = &args.cursor {
+        let (source, location) = cursor
             .split_once(':')
             .ok_or("Invalid conversation cursor")?;
         let (seq, offset) = location
             .split_once(':')
             .ok_or("Invalid conversation cursor")?;
-        let first = runs
-            .iter()
-            .position(|r| r.context_run_id().as_ref() == run)
-            .ok_or("Cursor is unavailable in this conversation")?;
-        (first, seq.parse::<u64>()?, offset.parse::<usize>()?)
+        let allowed = if source == "mail" {
+            address.is_some()
+        } else {
+            runs.iter().any(|r| r.context_run_id().as_ref() == source)
+        };
+        if !allowed {
+            return Err("Cursor is unavailable in this conversation".into());
+        }
+        (source, seq.parse::<u64>()?, offset.parse::<usize>()?)
     } else {
-        (0, 0, 0)
+        ("", 0, 0)
     };
     let limit = args.limit.unwrap_or(20).clamp(1, 40);
     let mut messages = Vec::new();
@@ -224,65 +240,163 @@ pub(crate) fn own_conversation(jobs: &Jobs, caller: &Run, args: Value) -> Result
     let mut next_cursor = None;
     let mut hit = None;
     let mut next_match = None;
-    let mut cursor_seen = seq == 0 && args.cursor.is_none();
-    for (index, run) in runs.into_iter().enumerate().skip(first) {
-        run.visit_conversation(|run_id, event, role, text, time| {
-            let start = if index == first && event.seq == seq {
-                if !text.is_char_boundary(offset) {
-                    return Err("Conversation cursor does not address a text boundary".into());
+    let mut cursor_seen = args.cursor.is_none();
+    let mut emit = |entry: OwnEntry<'_>| -> Result<bool> {
+        let OwnEntry {
+            source,
+            seq: entry_seq,
+            role,
+            text,
+            time,
+            private,
+            mail,
+        } = entry;
+        let start = if !cursor_seen {
+            if cursor_source != source || entry_seq != seq {
+                return Ok(true);
+            }
+            if !text.is_char_boundary(offset) {
+                return Err("Conversation cursor does not address a text boundary".into());
+            }
+            cursor_seen = true;
+            offset
+        } else {
+            0
+        };
+        let start = if let Some(query) = query.filter(|_| hit.is_none()) {
+            let Some(match_at) = text[start..].find(query) else {
+                return Ok(true);
+            };
+            let found = start + match_at;
+            let mut position = json!({"run_id":source,"seq":entry_seq,"byte":found});
+            if let Some((message, _)) = mail {
+                position["run_id"] = Value::Null;
+                position["message_id"] = json!(message.id);
+            }
+            hit = Some(position);
+            next_match = Some(format!("{source}:{entry_seq}:{}", found + query.len()));
+            found
+        } else {
+            start
+        };
+        if start == text.len() && (!text.is_empty() || mail.is_none()) {
+            return Ok(true);
+        }
+        if messages.len() == limit {
+            next_cursor = Some(format!("{source}:{entry_seq}:{start}"));
+            return Ok(false);
+        }
+        let mut row = json!({"run_id":source,"seq":entry_seq,"role":role,"timestamp_ms":time,
+            "byte_offset":start,"message_bytes":text.len(),"text":"",
+            "kind":if private {"private_narration"} else {"conversation"}});
+        if private {
+            row["author"] = json!({"name":resident.map(|r| &r.name)});
+        }
+        if let Some((message, outgoing)) = mail {
+            let name = jobs
+                .correspondence_author_name(message)
+                .map(|name| clip(&name, 256).0);
+            row["kind"] = json!(if outgoing {
+                "mail_sent"
+            } else {
+                "mail_received"
+            });
+            row["run_id"] = Value::Null;
+            row["message_id"] = json!(message.id);
+            row["author"] = json!({"name":name,"address":message.sender});
+            row["to"] = json!(message.to);
+            row["subject"] = json!(message.subject);
+            row["delivery_status"] = crate::messaging::conversation_delivery_status(jobs, message);
+        }
+        let overhead = serde_json::to_vec(&row)?.len() + 1;
+        let remaining = READ_BUDGET_BYTES.saturating_sub(bytes + overhead);
+        if (remaining < 24 && start < text.len()) || bytes + overhead > READ_BUDGET_BYTES {
+            next_cursor = Some(format!("{source}:{entry_seq}:{start}"));
+            return Ok(false);
+        }
+        // JSON escaping expands some bytes sixfold.
+        let mut end = (start + remaining / 6).min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        row["text"] = json!(&text[start..end]);
+        bytes += serde_json::to_vec(&row)?.len() + 1;
+        messages.push(row);
+        if end < text.len() {
+            next_cursor = Some(format!("{source}:{entry_seq}:{end}"));
+            return Ok(false);
+        }
+        Ok(true)
+    };
+    let order = address.as_ref().map_or_else(Vec::new, |address| {
+        jobs.mailboxes.correspondence_order(&record.owner, address)
+    });
+    let mut mail = order.into_iter().peekable();
+    let mut stopped = false;
+    let mut emit_mail_through =
+        |max_time, emit: &mut dyn FnMut(OwnEntry<'_>) -> Result<bool>| -> Result<bool> {
+            let Some(address) = &address else {
+                return Ok(true);
+            };
+            while let Some((time, seq)) = mail.next_if(|(time, _)| *time <= max_time) {
+                if let Some((message, outgoing)) =
+                    jobs.mailboxes
+                        .correspondence_message(&record.owner, address, seq)
+                    && !emit(OwnEntry {
+                        source: "mail",
+                        seq,
+                        role: if outgoing {
+                            "assistant"
+                        } else {
+                            "correspondent"
+                        },
+                        text: &message.body,
+                        time: Some(time),
+                        private: false,
+                        mail: Some((&message, outgoing)),
+                    })?
+                {
+                    return Ok(false);
                 }
-                cursor_seen = true;
-                offset
-            } else if !cursor_seen {
-                return Ok(true);
-            } else {
-                0
-            };
-            let start = if let Some(query) = query.filter(|_| hit.is_none()) {
-                let Some(position) = text[start..].find(query) else {
-                    return Ok(true);
-                };
-                let found = start + position;
-                hit = Some(json!({"run_id":run_id,"seq":event.seq,"byte":found}));
-                next_match = Some(format!("{run_id}:{}:{}", event.seq, found + query.len()));
-                // A match deep in a long message remains visible in the first page.
-                found
-            } else {
-                start
-            };
-            if start == text.len() {
-                return Ok(true);
             }
-            if messages.len() == limit || READ_BUDGET_BYTES - bytes < 1024 {
-                next_cursor = Some(format!("{run_id}:{}:{start}", event.seq));
-                return Ok(false);
-            }
-            // JSON string escaping can grow a byte to six. Reserve room for metadata.
-            let budget = (READ_BUDGET_BYTES - bytes - 512) / 6;
-            let mut end = (start + budget).min(text.len());
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            let page = json!({"run_id":run_id,"seq":event.seq,"role":role,"timestamp_ms":time,
-                "byte_offset":start,"message_bytes":text.len(),"text":&text[start..end]});
-            bytes += serde_json::to_vec(&page)?.len() + 1;
-            messages.push(page);
-            if end < text.len() {
-                next_cursor = Some(format!("{run_id}:{}:{end}", event.seq));
+            Ok(true)
+        };
+    for run in &runs {
+        run.visit_conversation(|run_id, event, role, text, time, private| {
+            if !emit_mail_through(event.at, &mut emit)?
+                || !emit(OwnEntry {
+                    source: run_id,
+                    seq: event.seq,
+                    role,
+                    text,
+                    time,
+                    private,
+                    mail: None,
+                })?
+            {
+                stopped = true;
                 return Ok(false);
             }
             Ok(true)
         })?;
-        if !cursor_seen || next_cursor.is_some() {
+        if stopped {
             break;
         }
+    }
+    if !stopped {
+        emit_mail_through(u64::MAX, &mut emit)?;
     }
     if !cursor_seen {
         return Err("Cursor is unavailable in this conversation".into());
     }
     caller.diagnostic(Level::Debug, "conversation.page",
         || json!({"search":query.is_some(),"messages":messages.len(),"has_more":next_cursor.is_some()}), || Value::Null);
-    Ok(json!({"messages":messages,"next_cursor":next_cursor,"match":hit,"next_match":next_match}))
+    let mut page =
+        json!({"messages":messages,"next_cursor":next_cursor,"match":hit,"next_match":next_match});
+    if address.is_some() {
+        page["correspondence_available"] = json!(jobs.mailboxes.check().is_ok());
+    }
+    Ok(page)
 }
 
 /// Returns true if `thread_id` is registered as a resident OR if any retained run

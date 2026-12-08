@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Deterministic Claude CLI stream fixture. No provider credentials or inference."""
 import json
+from itertools import count
 import os
 import re
 from pathlib import Path
@@ -181,13 +182,35 @@ for line in sys.stdin:
         answer('Transferred original read.')
         result('Transferred original read.')
         continue
-    if prompt == 'KNOWLEDGE_FIXTURE' or 'PROMOTION_FIXTURE' in prompt:
+    if prompt == 'KNOWLEDGE_FIXTURE' or 'PROMOTION_FIXTURE' in prompt or 'CORRESPONDENCE_SEND:' in prompt:
         def call(method, params=None):
             request = urllib.request.Request(info['url'], headers=info['headers'], data=json.dumps({
                 'jsonrpc': '2.0', 'id': method, 'method': method, 'params': params or {},
             }).encode())
             with urllib.request.urlopen(request, timeout=5) as response:
                 return json.load(response)['result']
+        calls = count(1)
+
+        def resident_tool(name, args):
+            # The bridge derives a durable call ID from the JSON-RPC ID.
+            request = urllib.request.Request(info['url'], headers=info['headers'], data=json.dumps({
+                'jsonrpc':'2.0', 'id':f'mail-{next(calls)}', 'method':'tools/call',
+                'params':{'name':name,'arguments':args},
+            }).encode())
+            with urllib.request.urlopen(request, timeout=5) as response:
+                ret = json.load(response)['result']
+            return not ret['isError'], json.loads(ret['content'][0]['text'])
+
+        if 'CORRESPONDENCE_SEND:' in prompt:
+            directions = json.loads(prompt.rsplit('\n', 1)[1])['directions']
+            to = directions.split(':', 1)[1]
+            success, _ = resident_tool('boxen_send_message', {
+                'to':{'type':'resident','id':to},'subject':'A resident writes',
+                'body':'Aster wrote these words.'})
+            assert success
+            answer('Aster private narration.')
+            result('Aster private narration.')
+            continue
         names = {tool['name'] for tool in call('tools/list')['tools']}
         if 'PROMOTION_FIXTURE' in prompt:
             assert 'Synthetic resident identity.' in context
@@ -196,6 +219,32 @@ for line in sys.stdin:
                 assert 'The previous message from ' in context
             assert {'boxen_mailbox','boxen_send_message','boxen_conversation'} <= names
             assert not call('tools/call', {'name':'boxen_mailbox','arguments':{}})['isError']
+            if 'PROJECTION_FIXTURE:' in prompt:
+                directions = json.loads(prompt.rsplit('\n', 1)[1])['directions']
+                to = directions.rsplit(':', 1)[1]
+                success, _ = resident_tool('boxen_send_message', {
+                    'to':{'type':'resident','id':to},'subject':'A resident replies',
+                    'body':'Explicit words from the promoted resident.'})
+                assert success
+                assertions = [
+                    ('The previous thread message counts.', 'mail_received', 'Paired fixture'),
+                    ('Aster wrote these words.', 'mail_received', 'Aster fixture'),
+                    ('Explicit words from the promoted resident.', 'mail_sent', 'Promoted fixture'),
+                    ('Private promoted reply.', 'private_narration', 'Promoted fixture'),
+                ]
+                for text, kind, name in assertions:
+                    success, found = resident_tool('boxen_conversation', {'query':text,'limit':1})
+                    assert success and found['messages'][0]['kind'] == kind, found
+                    assert found['messages'][0]['author']['name'] == name, found
+                    assert found['messages'][0]['text'] == text, found
+                    if kind == 'mail_received' and found['next_cursor']:
+                        success, following = resident_tool('boxen_conversation', {'cursor':found['next_cursor']})
+                        assert success and all(row.get('message_id') != found['messages'][0]['message_id']
+                                               for row in following['messages'])
+                success, missing = resident_tool('boxen_conversation', {'query':'Other resident only.'})
+                assert success and not missing['messages']
+                success, _ = resident_tool('boxen_conversation', {'resident_id':to})
+                assert not success
             answer('Private promoted reply.')
             result('Private promoted reply.')
             continue

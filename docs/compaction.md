@@ -29,3 +29,6 @@ Three external findings informed this design (results are task/model-specific an
 Across existing runtimes (Codex native context compaction, Pi verbatim trees, OpenCode/Vercel message pruning, Claude context editing), the key lesson for Boxen is that a plausible-looking rewrite that drops a nuance or qualification is worse for a long-lived resident than an explicit, recoverable omission.
 
 Managed runtimes expose `boxen_conversation` on the current run's Boxen connection. Anonymous threads and residents can page or search their own journaled conversation, including original text captured by imports. It uses the calling run's canonical thread and remains available after native compaction or a conversation move. It returns retained text from the conversation; native content Boxen never captured stays outside that history.
+
+
+For a resident, the same conversation view includes its own accepted mailbox correspondence alongside retained words from its runs. Mail rows identify the sender and distinguish incoming mail, outgoing mail, and running delivery status. Private narration has its own label and has no recipient. Native author names and known Boxen names accompany retained addresses, with unknown names left unspecified.

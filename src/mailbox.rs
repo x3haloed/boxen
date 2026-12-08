@@ -1007,6 +1007,55 @@ impl Mailboxes {
             json!({"kind":"connector_cursor","key":key,"checkpoint":{"cursor":cursor,"digest":digest}}),
         )
     }
+    fn correspondence_direction(
+        &self,
+        message: &Message,
+        owner: &str,
+        address: &Address,
+    ) -> Option<bool> {
+        if &message.sender == address && message.accepted_on == self.machine {
+            return Some(true);
+        }
+        (message.owner == owner
+            && &message.to == address
+            && message
+                .network
+                .as_ref()
+                .is_none_or(|net| net["destination_machine"] == self.machine))
+        .then_some(false)
+    }
+
+    pub(crate) fn correspondence_order(&self, owner: &str, address: &Address) -> Vec<(u64, u64)> {
+        let inner = self.inner.lock().unwrap();
+        let mut entries: Vec<_> = inner
+            .messages
+            .iter()
+            .filter(|message| {
+                self.correspondence_direction(message, owner, address)
+                    .is_some()
+            })
+            .map(|message| (message.accepted_at, message.seq))
+            .collect();
+        entries.sort_unstable();
+        entries
+    }
+
+    pub(crate) fn correspondence_message(
+        &self,
+        owner: &str,
+        address: &Address,
+        seq: u64,
+    ) -> Option<(Message, bool)> {
+        let inner = self.inner.lock().unwrap();
+        let index = inner
+            .messages
+            .binary_search_by_key(&seq, |message| message.seq)
+            .ok()?;
+        let message = &inner.messages[index];
+        let outgoing = self.correspondence_direction(message, owner, address)?;
+        Some((message.clone(), outgoing))
+    }
+
     pub(crate) fn person_mail(
         &self,
         owner: &str,

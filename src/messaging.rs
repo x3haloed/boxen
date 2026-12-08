@@ -197,11 +197,7 @@ pub struct Connectors {
 }
 impl Connectors {
     pub fn owner_of(&self, id: &str) -> Option<String> {
-        self.inner
-            .lock()
-            .unwrap()
-            .get(id)
-            .map(|r| r.owner.clone())
+        self.inner.lock().unwrap().get(id).map(|r| r.owner.clone())
     }
 
     pub fn open(directory: PathBuf) -> Result<Self> {
@@ -629,6 +625,10 @@ fn delivery(jobs: &Jobs, m: &Message) -> Value {
     })
 }
 
+pub(crate) fn conversation_delivery_status(jobs: &Jobs, message: &Message) -> Value {
+    delivery(jobs, message)["status"].clone()
+}
+
 pub(crate) fn legacy_send_result(jobs: &Jobs, message: &Message) -> Result<Value> {
     let mut result = serde_json::to_value(message)?;
     result["delivery"] = delivery(jobs, message);
@@ -797,8 +797,11 @@ pub fn operation(
                         let mut p = project(jobs, m);
                         let assignment = assigned.get(&m.id);
                         p["presented_in"] = json!(assignment.map(|(run, _)| run));
-                        p["presentation"] =
-                            json!(if assignment.is_some() { "presented" } else { "queued" });
+                        p["presentation"] = json!(if assignment.is_some() {
+                            "presented"
+                        } else {
+                            "queued"
+                        });
                         if let Some((run, input)) = assignment {
                             p["activation_input"] = json!({"run_id":run,"seq":input});
                         }
@@ -1121,7 +1124,9 @@ pub fn operation(
                         let permission = m
                             .service
                             .as_ref()
-                            .map(|s| declared_tool(&instance, s["operation"].as_str().unwrap_or("")))
+                            .map(|s| {
+                                declared_tool(&instance, s["operation"].as_str().unwrap_or(""))
+                            })
                             .transpose()?
                             .map(|tool| tool.permission)
                             .unwrap_or_else(|| "send".into());
@@ -1847,9 +1852,7 @@ fn publish_reaction(
             )?;
         }
         if source.cursor["session"] == session
-            && source.cursor["sequence"]
-                .as_u64()
-                .is_some_and(|n| n >= seq)
+            && source.cursor["sequence"].as_u64().is_some_and(|n| n >= seq)
         {
             continue;
         }
@@ -2061,9 +2064,9 @@ pub(crate) fn accept_connector_send(
     } else {
         crate::mailbox::Route::Local
     };
-    let message = jobs
-        .mailboxes
-        .accept_routed(recipient_owner, sender, spec, source, None, route)?;
+    let message =
+        jobs.mailboxes
+            .accept_routed(recipient_owner, sender, spec, source, None, route)?;
     jobs.notify();
     Ok(message)
 }
