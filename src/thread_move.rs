@@ -1,4 +1,5 @@
 //! Anonymous conversation handoff over the authenticated machine transport.
+use super::thread_import::claude_history;
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
@@ -23,6 +24,8 @@ pub(super) struct Move {
     pub cwd: String,
     pub model: String,
     backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claude_session: Option<String>,
     files: Vec<RetainedFile>,
 }
 
@@ -39,25 +42,34 @@ impl RetainedFile {
         runs.join(&self.run).join(&self.name)
     }
     fn measure(root: &Path, run: &str, name: String) -> Result<Self> {
+        Self::measure_path(&root.join(run).join(&name), run, name)
+    }
+
+    fn measure_path(path: &Path, run: &str, name: String) -> Result<Self> {
         let mut file = Self {
             run: run.into(),
             name,
             size: 0,
             digest: String::new(),
         };
-        let path = file.path(root);
-        let meta = fs::symlink_metadata(&path)?;
+        let meta = fs::symlink_metadata(path)?;
         if !meta.is_file() || meta.len() > MAX_BYTES {
             return Err("retained run file is not transferable".into());
         }
         file.size = meta.len();
-        file.digest = digest(&path, file.size)?;
+        file.digest = digest(path, file.size)?;
         Ok(file)
     }
+    fn native_name(&self) -> Option<&str> {
+        self.name.strip_prefix("claude/")
+    }
+
     fn validate(&self) -> Result<()> {
         valid_id(&self.run)?;
         valid_id(&self.digest)?;
-        if let Some(name) = self.name.strip_prefix("artifacts/") {
+        if let Some(name) = self.native_name() {
+            claude_history::transferred_session(name)?;
+        } else if let Some(name) = self.name.strip_prefix("artifacts/") {
             valid_id(name)?;
         } else if !matches!(
             self.name.as_str(),
@@ -78,6 +90,34 @@ fn digest(path: &Path, size: u64) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
+fn copy_native_file(input: &Path, target: &Path, file: &RetainedFile) -> Result<()> {
+    let temporary = target.with_extension(format!("pending-{}", state::random_hex()?));
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut output = options.open(&temporary)?;
+    let copied = (|| -> Result<()> {
+        let count = std::io::copy(&mut File::open(input)?.take(file.size + 1), &mut output)?;
+        output.sync_all()?;
+        if count != file.size || digest(&temporary, file.size)? != file.digest {
+            return Err("Claude Code file changed while installing the verified snapshot".into());
+        }
+        fs::hard_link(&temporary, target)?;
+        #[cfg(unix)]
+        File::open(target.parent().unwrap())?.sync_all()?;
+        Ok(())
+    })();
+    drop(output);
+    let removed = fs::remove_file(&temporary);
+    copied?;
+    removed?;
+    Ok(())
+}
+
 impl Move {
     pub(super) fn head(&self) -> &str {
         &self.head
@@ -87,6 +127,10 @@ impl Move {
     }
     pub(super) fn summary(&self) -> Value {
         json!({"machine":self.target,"generation":self.generation})
+    }
+
+    pub(super) fn claude_transfer(&self) -> Option<&str> {
+        self.claude_session.as_deref()
     }
 
     fn validate(&self) -> Result<()> {
@@ -116,6 +160,28 @@ impl Move {
             bytes = bytes.saturating_add(file.size);
             if bytes > MAX_BYTES || !paths.insert((&file.run, &file.name)) {
                 return Err("conversation move exceeds the retained file bounds".into());
+            }
+        }
+        let transcripts: std::collections::HashSet<_> = self
+            .files
+            .iter()
+            .filter_map(|file| file.native_name())
+            .filter(|name| !name.contains('/'))
+            .filter_map(|name| name.strip_suffix(".jsonl"))
+            .collect();
+        if let Some(session) = self.claude_session.as_deref() {
+            if self.backend != "claude" || !transcripts.contains(session) {
+                return Err("Claude Code move has no matching native transcript".into());
+            }
+        } else if self.backend == "claude" || !transcripts.is_empty() {
+            return Err("Claude Code moves require a native session manifest".into());
+        }
+        for file in &self.files {
+            if let Some(name) = file.native_name()
+                && (file.run != self.head
+                    || !transcripts.contains(claude_history::transferred_session(name)?))
+            {
+                return Err("Claude Code sidecar has no matching transcript".into());
             }
         }
         Ok(())
@@ -236,6 +302,7 @@ impl Jobs {
             address
         };
         let send = |request| crate::protocol::request(&network, address, target, request);
+        let mut native_project = None;
         let candidate = {
             let _transition = self.transitions.lock().unwrap();
             if self.residents.contains(thread) {
@@ -310,6 +377,41 @@ impl Jobs {
                         }
                     }
                 }
+                let claude_session = if last.record.spec.backend == "claude" {
+                    let session = runs
+                        .iter()
+                        .rev()
+                        .find_map(|run| run.backend_thread.as_deref().map(|id| (run, id)))
+                        .ok_or("Claude Code conversation has no accepted native session to move")?;
+                    super::thread_import::native_id(session.1)?;
+                    let execution =
+                        crate::execution::Execution::capture(self.directory.parent().unwrap())?;
+                    let source_cwd =
+                        if let Some(moved) = placement.as_ref().filter(|m| m.is_head(head)) {
+                            self.resolve_working_directory(thread, &moved.cwd, false)?
+                        } else {
+                            session.0.record.spec.cwd.clone()
+                        };
+                    let source_cwd = Path::new(&source_cwd).canonicalize()?;
+                    let project = claude_history::projects(&execution, false)?.join(
+                        claude_history::project_key(
+                            source_cwd
+                                .to_str()
+                                .ok_or("Claude Code working directory is not UTF-8")?,
+                        ),
+                    );
+                    for name in claude_history::transfer_paths(&project, session.1)? {
+                        files.push(RetainedFile::measure_path(
+                            &project.join(&name),
+                            head,
+                            format!("claude/{name}"),
+                        )?);
+                    }
+                    native_project = Some(project);
+                    Some(session.1.to_owned())
+                } else {
+                    None
+                };
                 files.sort_by(|a, b| (&a.run, &a.name).cmp(&(&b.run, &b.name)));
                 Move {
                     id: id.into(),
@@ -322,7 +424,7 @@ impl Jobs {
                     requested_cwd: cwd.map(str::to_owned),
                     requested_model: model.map(str::to_owned),
                     cwd: cwd.map(str::to_owned).unwrap_or_else(|| {
-                        if last.record.automatic_cwd {
+                        if claude_session.is_some() || last.record.automatic_cwd {
                             String::new()
                         } else {
                             last.record.spec.cwd.clone()
@@ -330,6 +432,7 @@ impl Jobs {
                     }),
                     model: model.unwrap_or(&last.record.spec.model).into(),
                     backend: last.record.spec.backend.clone(),
+                    claude_session,
                     files,
                 }
             }
@@ -363,7 +466,7 @@ impl Jobs {
             self.attachments
                 .require(&run.snapshot().record.spec.attachments)?;
         }
-        {
+        let fence = || -> Result<()> {
             let _transition = self.transitions.lock().unwrap();
             if self.placement(thread)?.as_ref() != Some(&candidate) {
                 let last = self
@@ -395,41 +498,92 @@ impl Jobs {
                 if fs::metadata(journal.path(&self.directory))?.len() != journal.size {
                     return Err("conversation journal changed before the move could begin".into());
                 }
+                if let Some(project) = &native_project {
+                    let current = claude_history::transfer_paths(
+                        project,
+                        candidate.claude_session.as_deref().unwrap(),
+                    )?;
+                    let expected: Vec<_> = candidate
+                        .files
+                        .iter()
+                        .filter_map(RetainedFile::native_name)
+                        .collect();
+                    if current != expected {
+                        return Err(
+                            "Claude Code session files changed before the move could begin".into(),
+                        );
+                    }
+                    for file in &candidate.files {
+                        if let Some(name) = file.native_name()
+                            && digest(&project.join(name), file.size)? != file.digest
+                        {
+                            return Err(
+                                "Claude Code session content changed before the move could begin"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
                 self.publish_move(&candidate)?;
                 self.move_diagnostic("thread_move.source_fenced", &candidate);
             }
+            Ok(())
+        };
+        if candidate.claude_session.is_none() {
+            fence()?;
         }
-        for (index, file) in candidate.files.iter().enumerate() {
-            let mut input = File::open(file.path(&self.directory))?.take(file.size);
-            let mut buffer = vec![0; CHUNK];
-            let mut offset = 0;
-            while offset < file.size {
-                let count = input.read(&mut buffer)?;
-                if count == 0 {
-                    return Err("retained file shortened during move".into());
-                }
-                send(
-                    json!({"op":"thread_move_receive","action":"part","id":id,"index":index,
+        if ready["verified"] != true {
+            for (index, file) in candidate.files.iter().enumerate() {
+                let path = if let Some(name) = file.native_name() {
+                    native_project
+                        .as_ref()
+                        .ok_or("Transferred Claude Code session must remain staged after fencing")?
+                        .join(name)
+                } else {
+                    file.path(&self.directory)
+                };
+                let mut input = File::open(path)?.take(file.size);
+                let mut buffer = vec![0; CHUNK];
+                let mut offset = 0;
+                while offset < file.size {
+                    let count = input.read(&mut buffer)?;
+                    if count == 0 {
+                        return Err("retained file shortened during move".into());
+                    }
+                    send(
+                        json!({"op":"thread_move_receive","action":"part","id":id,"index":index,
                     "offset":offset,"data":STANDARD.encode(&buffer[..count])}),
-                )?;
-                offset += count as u64;
+                    )?;
+                    offset += count as u64;
+                }
             }
-        }
-        for file in &candidate.files {
-            if file.name == "record.json" {
-                let run = self.operator_run(&file.run)?;
-                self.attachments
-                    .transfer(&run.snapshot().record.spec.attachments, &send)?;
-                let inner = run.inner.lock().unwrap();
-                for event in inner.journal.read(0..inner.journal.ends.len()) {
-                    let event = event?;
-                    if let Some(files) = event.data.get("attachments").and_then(Value::as_array) {
-                        let files: Vec<crate::attachments::Attachment> =
-                            serde_json::from_value(Value::Array(files.clone()))?;
-                        self.attachments.transfer(&files, &send)?;
+            for file in &candidate.files {
+                if file.name == "record.json" {
+                    let run = self.operator_run(&file.run)?;
+                    self.attachments
+                        .transfer(&run.snapshot().record.spec.attachments, &send)?;
+                    let inner = run.inner.lock().unwrap();
+                    for event in inner.journal.read(0..inner.journal.ends.len()) {
+                        let event = event?;
+                        if let Some(files) = event.data.get("attachments").and_then(Value::as_array)
+                        {
+                            let files: Vec<crate::attachments::Attachment> =
+                                serde_json::from_value(Value::Array(files.clone()))?;
+                            self.attachments.transfer(&files, &send)?;
+                        }
                     }
                 }
             }
+        }
+        if candidate.claude_session.is_some() {
+            if self.placement(thread)?.as_ref() != Some(&candidate) {
+                let verified =
+                    send(json!({"op":"thread_move_receive","action":"verify_claude","id":id}))?;
+                if verified["verified"] != true {
+                    return Err("Destination did not verify the Claude Code session".into());
+                }
+            }
+            fence()?;
         }
         send(json!({"op":"thread_move_receive","action":"finish","id":id}))
     }
@@ -480,12 +634,16 @@ impl Jobs {
         }
         let stage = self.move_root().join("incoming").join(&m.id);
         let saved = stage.join("move.json");
+        let verified = stage.join("claude-verified");
         match action {
             "prepare" => {
                 if self.residents.contains(&m.thread) {
                     return Err(
                         "destination already has a resident with this conversation ID".into(),
                     );
+                }
+                if m.claude_session.is_some() && self.claude_path.is_none() {
+                    return Err("Claude Code is not configured on the destination".into());
                 }
                 if m.backend == "openrouter" {
                     self.inference.ready()?;
@@ -516,7 +674,7 @@ impl Jobs {
                     state::publish_new(&saved, &serde_json::to_vec(&m)?)?;
                     self.move_diagnostic("thread_move.destination_prepared", &m);
                 }
-                Ok(json!({"complete":false}))
+                Ok(json!({"complete":false,"verified":verified.is_file()}))
             }
             "part" => {
                 let index = request["index"]
@@ -558,7 +716,22 @@ impl Jobs {
                 out.sync_data()?;
                 Ok(json!({"next":offset+bytes.len() as u64}))
             }
+            "verify_claude" => {
+                self.verify_claude_move(&m, &stage, &verified).inspect_err(|error| {
+                    logging::record(Level::Warn, Target::Workload, "thread_move.claude_verification_failed",
+                        Context::run(&m.head, &m.thread, actor),
+                        || json!({"source":m.source,"target":m.target,"move":m.id,"error":error.to_string()}),
+                        || Value::Null);
+                })?;
+                Ok(json!({"verified":true}))
+            }
             "finish" => {
+                if m.claude_session.is_some() && !verified.is_file() {
+                    return Err(
+                        "The received Claude Code session must be verified before publication"
+                            .into(),
+                    );
+                }
                 if self.residents.contains(&m.thread) {
                     return Err(
                         "destination already has a resident with this conversation ID".into(),
@@ -573,6 +746,9 @@ impl Jobs {
                 }
                 let mut incoming = HashMap::new();
                 for (index, file) in m.files.iter().enumerate() {
+                    if file.native_name().is_some() {
+                        continue;
+                    }
                     let input = stage.join(index.to_string());
                     if file.size == 0 && !input.exists() {
                         state::write_new(&input, b"")?;
@@ -653,7 +829,11 @@ impl Jobs {
                 }
                 self.publish_move(&m)?;
                 self.runs.lock().unwrap().extend(incoming);
-                for index in 0..m.files.len() {
+                for (index, file) in m.files.iter().enumerate() {
+                    if file.native_name().is_some() {
+                        // Keep the verified original separately from the writable native copy.
+                        continue;
+                    }
                     if let Err(error) = fs::remove_file(stage.join(index.to_string())) {
                         logging::record(
                             Level::Warn,
@@ -675,6 +855,179 @@ impl Jobs {
             }
             _ => Err("unknown conversation move action".into()),
         }
+    }
+
+    fn verify_claude_move(&self, m: &Move, stage: &Path, verified: &Path) -> Result<()> {
+        let session = m
+            .claude_session
+            .as_deref()
+            .ok_or("Move has no Claude Code session")?;
+        let binary = self
+            .claude_path
+            .as_deref()
+            .ok_or("Claude Code is not configured on the destination")?;
+        let cwd = self.resolve_working_directory(&m.thread, &m.cwd, true)?;
+        let execution = crate::execution::Execution::capture(self.directory.parent().unwrap())?;
+        execution.require_desktop_session(
+            "Claude Code move awaits the configured account's macOS login session",
+        )?;
+        let cwd = Path::new(&cwd).canonicalize()?;
+        let key = claude_history::project_key(
+            cwd.to_str()
+                .ok_or("Claude Code working directory is not UTF-8")?,
+        );
+        let project = claude_history::projects(&execution, true)?.join(&key);
+        let history = stage.join("verification");
+        let owned = stage.join("claude-project-created");
+        for (index, file) in m.files.iter().enumerate() {
+            let input = stage.join(index.to_string());
+            if file.size == 0 && !input.exists() {
+                state::write_new(&input, b"")?;
+            }
+            if digest(&input, file.size)? != file.digest {
+                return Err("Retained file failed Claude Code move integrity check".into());
+            }
+            if file.native_name().is_none() {
+                let path = file.path(&history);
+                state::private_dir(path.parent().unwrap())?;
+                if !path.exists() {
+                    fs::hard_link(&input, &path)?;
+                }
+                if self.runs.lock().unwrap().contains_key(&file.run)
+                    && file.name != "origin"
+                    && digest(&file.path(&self.directory), file.size)? != file.digest
+                {
+                    return Err("Destination has a different retained run with the same ID".into());
+                }
+            }
+        }
+        let mut native_head = None;
+        let mut snapshots = Vec::new();
+        for file in m.files.iter().filter(|f| f.name == "record.json") {
+            let run = load_run(&history.join(&file.run), &file.run)?;
+            let snapshot = run.snapshot();
+            if snapshot.record.spec.thread_id != m.thread
+                || snapshot.record.spec.backend != "claude"
+                || !terminal(&snapshot.status)
+                || snapshot.record.spec.resident_id.is_some()
+                || snapshot.record.resident.is_some()
+            {
+                return Err("Claude Code move contains invalid anonymous history".into());
+            }
+            self.attachments
+                .require(&snapshot.record.spec.attachments)?;
+            snapshots.push(snapshot);
+        }
+        snapshots.sort_by(|a, b| {
+            (a.record.created_at, &a.record.spec.id).cmp(&(b.record.created_at, &b.record.spec.id))
+        });
+        if snapshots.last().is_some_and(|s| s.record.spec.id == m.head) {
+            native_head = snapshots
+                .iter()
+                .rev()
+                .find_map(|s| s.backend_thread.as_deref());
+        }
+        if native_head != Some(session) {
+            return Err(
+                "Transferred Claude Code session differs from the conversation's native head"
+                    .into(),
+            );
+        }
+        if !owned.is_file() {
+            // This project may already hold unrelated sessions. Its existing
+            // transcript or sidecar directory for any incoming UUID is a conflict.
+            if project.exists() {
+                if !fs::symlink_metadata(&project)?.is_dir() {
+                    return Err("Claude Code destination project is not a regular directory".into());
+                }
+                for file in m
+                    .files
+                    .iter()
+                    .filter_map(RetainedFile::native_name)
+                    .filter(|name| !name.contains('/'))
+                {
+                    let id = claude_history::transferred_session(file)?;
+                    for path in [project.join(file), project.join(id)] {
+                        match fs::symlink_metadata(path) {
+                            Ok(_) => return Err(
+                                "Claude Code destination already has data for an incoming session"
+                                    .into(),
+                            ),
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                }
+            } else {
+                let mut options = fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    options.mode(0o700);
+                }
+                options.create(&project)?;
+            }
+            state::publish_new(&owned, key.as_bytes())?;
+        } else if fs::read_to_string(&owned)? != key {
+            return Err(
+                "The destination working directory changed during Claude Code transfer".into(),
+            );
+        }
+        if !fs::symlink_metadata(&project)?.is_dir() {
+            return Err("Claude Code destination project is not a regular directory".into());
+        }
+        for (index, file) in m.files.iter().enumerate() {
+            let Some(name) = file.native_name() else {
+                continue;
+            };
+            let path = project.join(name);
+            let mut parent = project.clone();
+            for part in name.split('/').take(name.matches('/').count()) {
+                parent.push(part);
+                match fs::symlink_metadata(&parent) {
+                    Ok(meta) if meta.is_dir() => {}
+                    Ok(_) => {
+                        return Err("Claude Code sidecar path is not a regular directory".into());
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        state::private_dir(&parent)?
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_file() && digest(&path, file.size)? == file.digest => {}
+                Ok(_) => {
+                    return Err(
+                        "Claude Code session would overwrite different destination data".into(),
+                    );
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    copy_native_file(&stage.join(index.to_string()), &path, file)?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let expected: Vec<_> = m
+            .files
+            .iter()
+            .filter_map(RetainedFile::native_name)
+            .collect();
+        if claude_history::transfer_paths(&project, session)? != expected {
+            return Err("Claude Code destination session has missing or unexpected files".into());
+        }
+        crate::claude::preflight_resume(binary, &execution, &cwd, session, &m.source)?;
+        if !verified.is_file() {
+            state::publish_new(verified, b"verified")?;
+        }
+        #[cfg(unix)]
+        {
+            File::open(project.parent().unwrap())?.sync_all()?;
+            File::open(&project)?.sync_all()?;
+            File::open(stage)?.sync_all()?;
+        }
+        self.move_diagnostic("thread_move.claude_verified", m);
+        Ok(())
     }
 
     pub(crate) fn thread_placement(&self, request: &Value) -> Result<Value> {

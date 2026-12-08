@@ -41,36 +41,157 @@ struct Entry {
     compacted_parent: Option<String>,
 }
 
-pub(super) fn read(execution: &Execution, id: &str, cwd: &str) -> Result<(Value, Vec<Value>)> {
-    // Never read with more privileges than the account that resumes the session.
+pub(in crate::jobs) fn projects(execution: &Execution, create: bool) -> Result<PathBuf> {
+    // Never inspect or transfer files with more privileges than the workload.
     #[cfg(unix)]
     if execution.uid != Some(unsafe { libc::geteuid() }) {
         return Err(
-            "Claude Code history import requires the daemon to run as the workload account".into(),
+            "Claude Code session storage requires the daemon to run as the workload account".into(),
         );
     }
     let config = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new(&execution.home).join(".claude"));
     if !config.is_absolute() {
-        return Err(
-            "Claude Code configuration directory must be absolute for history import".into(),
-        );
+        return Err("Claude Code configuration directory must be absolute".into());
     }
     let projects = config.canonicalize()?.join("projects");
+    if create && !projects.exists() {
+        match fs::create_dir(&projects) {
+            Ok(()) => crate::state::private_dir(&projects)?,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
     if !fs::symlink_metadata(&projects)?.is_dir() {
         return Err("Claude Code projects store is not a directory".into());
     }
-    let key: String = cwd
-        .chars()
+    Ok(projects)
+}
+
+pub(in crate::jobs) fn project_key(cwd: &str) -> String {
+    cwd.chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
-    let project = projects.join(key);
-    if !fs::symlink_metadata(&project)?.is_dir() {
+        .collect()
+}
+
+fn valid_component(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+pub(super) fn read(execution: &Execution, id: &str, cwd: &str) -> Result<(Value, Vec<Value>)> {
+    let project = projects(execution, false)?.join(project_key(cwd));
+    let (metadata, turns, _) = read_project(&project, id, Some(cwd))?;
+    Ok((metadata, turns))
+}
+
+pub(in crate::jobs) fn transfer_paths(project: &Path, id: &str) -> Result<Vec<String>> {
+    let (_, _, sources) = read_project(project, id, None)?;
+    let mut paths = Vec::new();
+    for source in sources {
+        let session = source
+            .file_stem()
+            .and_then(|id| id.to_str())
+            .ok_or("Invalid Claude Code session filename")?;
+        paths.push(format!("{session}.jsonl"));
+        let sidecars = project.join(session);
+        match fs::symlink_metadata(&sidecars) {
+            Ok(meta) if meta.is_dir() => collect_sidecars(project, session, &mut paths, 0)?,
+            Ok(_) => {
+                return Err("Claude Code sidecars are not stored in a regular directory".into());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    paths.sort_unstable();
+    Ok(paths)
+}
+
+fn collect_sidecars(
+    project: &Path,
+    relative: &str,
+    paths: &mut Vec<String>,
+    depth: usize,
+) -> Result<()> {
+    if depth >= 8 {
+        return Err("Claude Code sidecar nesting exceeds the transfer bound".into());
+    }
+    for child in fs::read_dir(project.join(relative))? {
+        let child = child?;
+        let name = child
+            .file_name()
+            .into_string()
+            .map_err(|_| "Invalid Claude Code sidecar name")?;
+        let path = format!("{relative}/{name}");
+        let (_, root) = sidecar_path(&path)?;
+        if depth == 0
+            && !child.file_type()?.is_dir()
+            && matches!(root, "subagents" | "tool-results")
+        {
+            return Err("Claude Code sidecar storage is not a directory".into());
+        }
+        let kind = child.file_type()?;
+        if kind.is_dir() {
+            collect_sidecars(project, &path, paths, depth + 1)?;
+        } else if kind.is_file() {
+            if paths.len() >= 8192 {
+                return Err("Claude Code sidecar count exceeds the transfer bound".into());
+            }
+            paths.push(path);
+        } else {
+            return Err("Claude Code sidecar is not a regular file or directory".into());
+        }
+    }
+    Ok(())
+}
+
+fn sidecar_path(path: &str) -> Result<(&str, &str)> {
+    let (id, tail) = path
+        .split_once('/')
+        .ok_or("Invalid Claude Code sidecar path")?;
+    super::native_id(id)?;
+    let root = tail.split('/').next().unwrap_or_default();
+    if !matches!(root, "subagents" | "tool-results")
+        || !tail.split('/').all(valid_component)
+        || tail.split('/').count() > 8
+    {
+        return Err("Claude Code sidecar has an unsupported path".into());
+    }
+    Ok((id, root))
+}
+
+pub(in crate::jobs) fn transferred_session(path: &str) -> Result<&str> {
+    if path.contains('/') {
+        let (id, root) = sidecar_path(path)?;
+        if path.len() == id.len() + root.len() + 1 {
+            return Err("Claude Code sidecar manifest identifies a directory".into());
+        }
+        return Ok(id);
+    }
+    let id = path
+        .strip_suffix(".jsonl")
+        .ok_or("Invalid Claude Code session file")?;
+    super::native_id(id)?;
+    Ok(id)
+}
+
+fn read_project(
+    project: &Path,
+    id: &str,
+    cwd: Option<&str>,
+) -> Result<(Value, Vec<Value>, Vec<PathBuf>)> {
+    if !fs::symlink_metadata(project)?.is_dir() {
         return Err("Claude Code project store is not a directory".into());
     }
     let mut budget = ReadBudget::default();
-    let current = Source::load(&project, id, cwd, &mut budget)?
+    let current = Source::load(project, id, cwd, &mut budget)?
         .ok_or("Claude Code session store is missing")?;
     let mut sources = vec![current];
     let mut source_index = 0;
@@ -120,7 +241,7 @@ pub(super) fn read(execution: &Execution, id: &str, cwd: &str) -> Result<(Value,
                             );
                         }
                         let index =
-                            Source::load(&project, &candidate, cwd, &mut budget)?.map(|source| {
+                            Source::load(project, &candidate, cwd, &mut budget)?.map(|source| {
                                 sources.push(source);
                                 sources.len() - 1
                             });
@@ -143,6 +264,26 @@ pub(super) fn read(execution: &Execution, id: &str, cwd: &str) -> Result<(Value,
         leaf = parent;
     }
 
+    if cwd.is_none() {
+        // The portability snapshot includes named launch ancestors even when
+        // the current active branch still contains a complete copy of a prefix.
+        let mut index = 0;
+        while index < sources.len() {
+            for id in sources[index].predecessors.clone() {
+                if loaded.get(&id).is_some_and(Option::is_some) {
+                    continue;
+                }
+                if sources.len() >= MAX_SOURCES {
+                    return Err("Claude Code history exceeds the session lineage bound".into());
+                }
+                let source = Source::load(project, &id, cwd, &mut budget)?
+                    .ok_or("Claude Code launch lineage contains a missing session file")?;
+                loaded.insert(id, Some(sources.len()));
+                sources.push(source);
+            }
+            index += 1;
+        }
+    }
     for source in &sources {
         source.check_unchanged()?;
     }
@@ -176,11 +317,20 @@ pub(super) fn read(execution: &Execution, id: &str, cwd: &str) -> Result<(Value,
         turn.push(message);
     }
     turns.push(Value::Array(turn));
-    Ok((metadata, turns))
+    Ok((
+        metadata,
+        turns,
+        sources.into_iter().map(|source| source.path).collect(),
+    ))
 }
 
 impl Source {
-    fn load(project: &Path, id: &str, cwd: &str, budget: &mut ReadBudget) -> Result<Option<Self>> {
+    fn load(
+        project: &Path,
+        id: &str,
+        cwd: Option<&str>,
+        budget: &mut ReadBudget,
+    ) -> Result<Option<Self>> {
         let path = project.join(format!("{id}.jsonl"));
         match fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.is_file() => {}
@@ -266,7 +416,7 @@ impl Source {
             let text = visible
                 .then(|| visible_text(&row, role))
                 .filter(|text| !text.is_empty());
-            let different_cwd = text.is_some() && row["cwd"] != cwd;
+            let different_cwd = text.is_some() && cwd.is_some_and(|cwd| row["cwd"] != cwd);
             let text = text.map(|text| {
                 json!({"id":uuid,"role":role,"text":text,"backend":"claude","historical":true,
                     "source_timestamp":row["timestamp"],"source_model":row["message"]["model"]})

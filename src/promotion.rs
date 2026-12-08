@@ -12,6 +12,7 @@ impl Jobs {
         {
             return Err("conversation execution moved to another machine".into());
         }
+        let placement = self.placement(&request.thread_id)?;
         let outcome = (|| -> Result<Resident> {
             if let Some(existing) = self.residents.existing_promotion(owner, &request)? {
                 self.mailboxes.register(owner, &existing.id)?;
@@ -60,8 +61,18 @@ impl Jobs {
                 quota_bytes: request.quota_bytes,
                 auto_activate: request.auto_activate,
                 backend: last.record.spec.backend.clone(),
-                cwd: last.record.spec.cwd.clone(),
-                model: last.record.spec.model.clone(),
+                cwd: if let Some(moved) = placement
+                    .as_ref()
+                    .filter(|m| m.is_head(&last.record.spec.id))
+                {
+                    self.resolve_working_directory(&request.thread_id, &moved.cwd, false)?
+                } else {
+                    last.record.spec.cwd.clone()
+                },
+                model: placement
+                    .as_ref()
+                    .filter(|m| m.is_head(&last.record.spec.id))
+                    .map_or_else(|| last.record.spec.model.clone(), |m| m.model.clone()),
                 context: crate::context::Settings::resident(),
             };
             let promotion = Promotion {

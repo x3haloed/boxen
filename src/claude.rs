@@ -551,6 +551,32 @@ fn steering_id() -> Result<String> {
     ))
 }
 
+pub(crate) fn preflight_resume(
+    binary: &str,
+    execution: &crate::execution::Execution,
+    cwd: &Path,
+    session: &str,
+    owner: &str,
+) -> Result<()> {
+    let mut command = execution.command(binary);
+    command.args([
+        "--resume",
+        session,
+        "--no-session-persistence",
+        "--tools",
+        "",
+        "--setting-sources",
+        "",
+    ]);
+    let mut stream = Stream::launch(command, cwd, DiagnosticScope::Catalog(owner.to_owned()))?;
+    match stream.setup("initialize", json!({"subtype":"initialize"}), Some(session))? {
+        Setup::Ready(_) => Ok(()),
+        Setup::MissingSession => {
+            Err("Claude Code could not open the transferred native session".into())
+        }
+    }
+}
+
 pub fn execute(
     binary: &str,
     resume: Option<String>,
@@ -566,6 +592,7 @@ pub fn execute(
         .as_ref()
         .and_then(|resident| resident.promotion.as_ref())
         .map(|promotion| promotion.backend_thread_id.as_str())
+        .or(history.claude_transfer.as_deref())
         .or_else(|| {
             history
                 .native_import

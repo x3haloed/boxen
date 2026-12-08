@@ -1682,13 +1682,12 @@ fn project(snapshot: &mut Snapshot, event: &Event) {
         && matches!(event.data["backend"].as_str(), Some("claude" | "codex"))
     {
         snapshot.native_prompt = Some("active".into());
-    } else if event.kind == "claude_steering_closed" {
-        snapshot.native_prompt = Some("ended".into());
-    } else if event.kind == "backend_prompt_ended"
-        && matches!(
-            event.data["backend"].as_str(),
-            Some("antigravity" | "claude" | "codex")
-        )
+    } else if event.kind == "claude_steering_closed"
+        || event.kind == "backend_prompt_ended"
+            && matches!(
+                event.data["backend"].as_str(),
+                Some("antigravity" | "claude" | "codex")
+            )
     {
         snapshot.native_prompt = Some("ended".into());
     }
@@ -1833,6 +1832,7 @@ pub struct History {
     runs: Vec<Arc<Run>>,
     pub rebuild_reason: Option<String>,
     pub native_import: Option<thread_import::Provenance>,
+    pub claude_transfer: Option<String>,
 }
 impl History {
     pub fn native_session_path(&self, id: &str) -> Result<Option<PathBuf>> {
@@ -4633,7 +4633,14 @@ impl Jobs {
         let (resident, backend, placement, automatic_cwd) =
             self.validate_submission(owner, &spec, activation.is_some(), &runs)?;
         submission_phase(owner, &spec, "directory_start", None);
-        let requested_cwd = spec.cwd.clone();
+        let requested_cwd = if spec.cwd.is_empty() && resident.is_none() {
+            placement
+                .as_ref()
+                .filter(|m| m.claude_transfer().is_some())
+                .map_or_else(String::new, |m| m.cwd.clone())
+        } else {
+            spec.cwd.clone()
+        };
         spec.cwd = self.resolve_working_directory(&spec.thread_id, &requested_cwd, false)?;
         submission_phase(owner, &spec, "directory_selected", None);
         if runs.values().filter(|run| run.is_active()).take(8).count() >= 8 {
@@ -4700,7 +4707,16 @@ impl Jobs {
                 return Err("thread already has an active run; another request is accepted after it ends, and steering is a separate control operation".into());
             }
         }
+        let promoted_on_arrival = resident.as_ref().is_some_and(|resident| {
+            resident.promotion.as_ref().is_some_and(|promotion| {
+                placement
+                    .as_ref()
+                    .is_some_and(|m| m.is_head(&promotion.source_run_id))
+                    && head.is_some_and(|head| head.record.spec.id == promotion.source_run_id)
+            })
+        });
         if after.is_none()
+            && !promoted_on_arrival
             && placement
                 .as_ref()
                 .is_some_and(|m| head.is_some_and(|head| m.is_head(&head.record.spec.id)))
@@ -4722,7 +4738,7 @@ impl Jobs {
                 if backend.is_inference() && resident.is_none() && old.model != spec.model {
                     return Err("this slice pins a thread’s inference model unless the latest run ID is supplied".into());
                 }
-                if old.cwd != spec.cwd {
+                if old.cwd != spec.cwd && !promoted_on_arrival {
                     return Err("changing the working directory requires the latest run ID".into());
                 }
             }
@@ -4769,7 +4785,11 @@ impl Jobs {
                     "current":{"machine":self.machine_id(),"cwd":spec.cwd,"model":spec.model}
                 })
             });
-        let latest_session = (!changed_machine)
+        let claude_transfer = placement
+            .as_ref()
+            .and_then(|m| m.claude_transfer())
+            .map(str::to_owned);
+        let latest_session = (!changed_machine || claude_transfer.is_some())
             .then(|| {
                 previous.iter().rev().find_map(|prior| {
                     let inner = prior.run.inner.lock().unwrap();
@@ -4783,6 +4803,7 @@ impl Jobs {
             .flatten();
         let recovery = head.filter(|r|r.status=="interrupted").map(|r|json!({"prior_run_id":r.record.spec.id,"detail":"Previous execution and tool effects are uncertain. This run continues the canonical conversation with a new message. Boxen has not resubmitted the previous prompt or replayed its tool actions; repeating those actions can duplicate effects that already occurred."}));
         let history = History {
+            claude_transfer: claude_transfer.clone(),
             native_import: previous.iter().find_map(|prior| {
                 let imported = prior
                     .run
@@ -4801,7 +4822,7 @@ impl Jobs {
             }),
             directory: self.directory.clone(),
             thread_id: spec.thread_id.clone(),
-            rebuild_reason: if changed_machine {
+            rebuild_reason: if changed_machine && claude_transfer.is_none() {
                 Some("The conversation moved to another machine. A new backend session can use retained Boxen history, while the old native session remains on its machine.".into())
             } else if latest_session
                 .as_ref()

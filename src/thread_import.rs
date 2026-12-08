@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 #[path = "claude_history.rs"]
-mod claude_history;
+pub(super) mod claude_history;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -46,7 +46,7 @@ pub struct Provenance {
     pub source_cwd: Option<String>,
 }
 
-fn native_id(id: &str) -> Result<()> {
+pub(super) fn native_id(id: &str) -> Result<()> {
     if id.len() != 36
         || !id.bytes().enumerate().all(|(i, b)| {
             if matches!(i, 8 | 13 | 18 | 23) {

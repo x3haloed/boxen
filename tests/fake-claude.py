@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Deterministic Claude CLI stream fixture. No provider credentials or inference."""
 import json
+import os
+import re
 from pathlib import Path
 import sys
 import time
@@ -51,7 +53,22 @@ session = resume or str(uuid.uuid4())
 model = argument('--model', 'fixture-default')
 catalog = '--no-session-persistence' in sys.argv
 waiting_on_task = False
-if resume and (not stored.exists() or stored.read_text() != resume):
+native_move_fixture = os.environ.get('BOXEN_CLAUDE_MOVE_FIXTURE') == '1'
+if native_move_fixture and resume:
+    key = re.sub(r'[^a-zA-Z0-9]', '-', str(Path.cwd()))
+    project = Path(os.environ['CLAUDE_CONFIG_DIR']) / 'projects' / key
+    main = project / (resume + '.jsonl')
+    if main.exists() and json.loads(main.read_text().splitlines()[0])['cwd'] != str(Path.cwd()):
+        entries = [json.loads(line) for line in main.read_text().splitlines()]
+        assert entries[0]['cwd'] != str(Path.cwd()), 'destination must have a different cwd'
+        lineage = entries[0]['sessions'][0]['id']
+        assert (project / (lineage + '.jsonl')).is_file()
+        assert (project / resume / 'subagents' / 'agent-fixture.jsonl').read_text() == 'Synthetic sidecar.\n'
+    elif not main.exists():
+        emit('result', subtype='error_during_execution',
+             errors=['No conversation found with session ID: ' + resume])
+        sys.exit(0)
+if resume and not native_move_fixture and (not stored.exists() or stored.read_text() != resume):
     emit('result', subtype='error_during_execution',
          errors=['No conversation found with session ID: ' + resume])
     sys.exit(0)
@@ -149,6 +166,17 @@ for line in sys.stdin:
         answer('Native wake completed.')
         result('Native wake completed.')
         break
+    if prompt == 'CHECK_MOVED_CONVERSATION':
+        request = urllib.request.Request(info['url'], headers=info['headers'], data=json.dumps({
+            'jsonrpc':'2.0', 'id':'after-move', 'method':'tools/call', 'params':{
+                'name':'boxen_conversation','arguments':{'query':'before the move'}}}).encode())
+        with urllib.request.urlopen(request, timeout=5) as response:
+            result_body = json.load(response)['result']
+        page = json.loads(result_body['content'][0]['text'])
+        assert page['messages'][0]['text'] == 'before the move.'
+        answer('Transferred original read.')
+        result('Transferred original read.')
+        continue
     if prompt == 'KNOWLEDGE_FIXTURE' or 'PROMOTION_FIXTURE' in prompt:
         def call(method, params=None):
             request = urllib.request.Request(info['url'], headers=info['headers'], data=json.dumps({

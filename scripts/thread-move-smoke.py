@@ -5,6 +5,9 @@ import base64
 import hashlib
 import http.client
 import json
+import os
+import re
+import uuid
 from pathlib import Path
 import secrets
 import socket
@@ -14,7 +17,7 @@ import time
 import urllib.error
 import urllib.request
 
-from smoke_helpers import PipeLines, fake_codex
+from smoke_helpers import PipeLines, fake_codex, python_launcher
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("binary", nargs="?", type=Path, default=Path("target/debug/boxen"))
@@ -50,10 +53,15 @@ with tempfile.TemporaryDirectory(prefix="boxen-thread-move-") as temp:
     for i in range(2):
         cli(i, "trust", keys[1-i], "Other fixture", "--address", addresses[1-i])
 
-    def launch(i):
+    claude_config = [root / "claude-source", root / "claude-destination"]
+    claude_fixture = python_launcher('fake-claude.py')
+
+    def launch(i, *, claude=True):
         process = subprocess.Popen(command + ["--data-dir", str(homes[i]), "serve", "--listen",
-            addresses[i], "--ui", f"127.0.0.1:{controls[i]}", "--codex", str(fake_codex())],
-            stdout=subprocess.PIPE, text=True)
+            addresses[i], "--ui", f"127.0.0.1:{controls[i]}", "--codex", str(fake_codex()),
+            "--claude", str(claude_fixture) if claude else "", "--antigravity", ""],
+            stdout=subprocess.PIPE, text=True, env=os.environ | {
+                'CLAUDE_CONFIG_DIR': str(claude_config[i]), 'BOXEN_CLAUDE_MOVE_FIXTURE':'1'})
         processes[i] = process
         pipe = PipeLines(process.stdout)
         for _ in range(3):
@@ -168,6 +176,89 @@ with tempfile.TemporaryDirectory(prefix="boxen-thread-move-") as temp:
         assert op(0, op="get", id=second) == result
         rejected(1, "execution moved", op="start", spec=dict(spec, id=secrets.token_hex(32), attachments=[]))
         print("Paired daemons validated destination path, retained history and attachments, single execution authority, restart, unobserved reply retry, and a move back.")
+
+        workspace = root / 'original project'
+        workspace.mkdir()
+        project = claude_config[0] / 'projects' / re.sub(r'[^a-zA-Z0-9]', '-', str(workspace))
+        project.mkdir(parents=True)
+        claude_config[1].mkdir()
+        session, ancestor, unrelated = (str(uuid.uuid4()) for _ in range(3))
+
+        def write_rows(path, rows):
+            path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+
+        def entry(session_id, ident, parent, role, text, **fields):
+            return {'sessionId':session_id, 'uuid':ident,'parentUuid':parent,'cwd':str(workspace),
+                'type':role,'message':{'role':role,'content':text},'timestamp':'2025-01-02T01:02:00.000Z',**fields}
+
+        parent = entry(ancestor, 'opening', None, 'user', 'The fact stayed before the move.')
+        lineage = {'sessionId':session,'type':'derived-from','cwd':str(workspace),'sessions':[
+            {'type':'claude_code_session','id':ancestor,'via':'launch','started':session}]}
+        source = project / (session + '.jsonl')
+        ancestor_path = project / (ancestor + '.jsonl')
+        write_rows(ancestor_path, [parent])
+        write_rows(source, [lineage, entry(session, 'boundary', None, 'system', '',
+            subtype='compact_boundary',logicalParentUuid='opening'),
+            entry(session, 'answer', 'boundary', 'assistant', 'This is the retained reply.')])
+        (project / (unrelated + '.jsonl')).write_text('Unrelated native project data.')
+        sidecar = project / session / 'subagents' / 'agent-fixture.jsonl'
+        sidecar.parent.mkdir(parents=True)
+        sidecar.write_text('Synthetic sidecar.\n')
+        claude_thread = secrets.token_hex(32)
+        imported = op(0, op='thread_import', spec={'id':claude_thread,'backend':'claude',
+            'backend_thread_id': session, 'cwd':str(workspace)})
+        assert imported['backend_thread'] == session
+        originals = {path.relative_to(project):path.read_bytes() for path in (source, ancestor_path, sidecar)}
+        destination_cwd = root / 'destination project'
+        destination_cwd.mkdir()
+        claude_move = dict(move, id=secrets.token_hex(32), thread_id=claude_thread, after=claude_thread,
+            cwd=str(destination_cwd))
+        stop(1)
+        launch(1, claude=False)
+        rejected(0, 'Claude Code is not configured', **claude_move)
+        assert op(0, op='thread_placement', thread_id=claude_thread) is None
+        stop(1)
+        launch(1)
+        ancestor_path.unlink()
+        rejected(0, 'before a compaction boundary', **claude_move)
+        assert op(0, op='thread_placement', thread_id=claude_thread) is None
+        ancestor_path.write_bytes(originals[ancestor_path.relative_to(project)])
+        dest_project = claude_config[1] / 'projects' / re.sub(r'[^a-zA-Z0-9]', '-', str(destination_cwd))
+        dest_project.mkdir(parents=True)
+        destination_conflict = dest_project / (session + '.jsonl')
+        destination_conflict.write_text('Preexisting destination session.')
+        rejected(0, 'destination already has data', **claude_move)
+        assert destination_conflict.read_text() == 'Preexisting destination session.'
+        assert op(0, op='thread_placement', thread_id=claude_thread) is None
+        destination_conflict.unlink()
+        transfer = op(0, **claude_move)
+        assert transfer['complete'] and op(0, **claude_move) == transfer
+        assert {path.relative_to(dest_project):path.read_bytes() for path in dest_project.rglob('*')
+            if path.is_file()} == originals
+        assert all((project/path).read_bytes() == content for path, content in originals.items())
+        read_run = secrets.token_hex(32)
+        request = {'id':read_run, 'thread_id':claude_thread,'backend':'claude',
+            'prompt':'CHECK_MOVED_CONVERSATION'}
+        rejected(0, 'execution moved', op='start', spec=request)
+        stop(1)
+        launch(1)
+        op(1, op='start', after=claude_thread, spec=request)
+        resumed = completed(1, read_run)
+        assert resumed['backend_thread'] == session
+        assert resumed['record']['spec']['cwd'] == str(destination_cwd)
+        assert op(1, op='thread_result', id=read_run)['response'] == 'Transferred original read.'
+        rows = [json.loads(line) for line in (homes[1]/'runs'/read_run/'events.jsonl').read_text().splitlines()]
+        assert not any(event['kind'] == 'backend_session_rebuilt' for event in rows)
+        # Promotion remains in place and preserves private narration after a move.
+        resident = op(1, op='resident_promote', spec={'thread_id':claude_thread,'name':'Moved fixture',
+            'identity':'Synthetic resident identity.','auto_activate':False})
+        assert resident['promotion']['backend_thread_id'] == session and resident['cwd'] == str(destination_cwd)
+        activation = op(1, op='resident_activate', id=resident['id'],
+            activation_id=secrets.token_hex(32), directions='PROMOTION_FIXTURE')
+        assert completed(1, activation['record']['spec']['id'])['backend_thread'] == session
+        rejected(1, 'resident execution authority', **dict(claude_move, id=secrets.token_hex(32),
+            after=activation['record']['spec']['id'], target=keys[0], address=addresses[0]))
+        print('PASS Claude native lineage and sidecar transfer, pre-fence failures, destination cwd, reread and promotion')
     finally:
         for i in range(2):
             stop(i)
