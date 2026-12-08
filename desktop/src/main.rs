@@ -305,6 +305,7 @@ impl Desktop {
         for (_, stop) in self.polls.drain() {
             stop.store(true, Ordering::Relaxed)
         }
+        self.data.campfire.stop_worker();
         for (_, w) in self.data.watches.drain() {
             w.stop.store(true, Ordering::Relaxed)
         }
@@ -1986,6 +1987,7 @@ impl Drop for Desktop {
         for stop in self.polls.values() {
             stop.store(true, Ordering::Relaxed)
         }
+        self.data.campfire.stop_worker();
         for w in self.data.watches.values() {
             w.stop.store(true, Ordering::Relaxed)
         }

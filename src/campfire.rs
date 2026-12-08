@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
+    time::SystemTime,
 };
 
 pub const WELCOME: &str =
@@ -81,12 +82,15 @@ struct Recipient {
 }
 
 struct Delivery {
+    room_id: String,
     machine: String,
     recipient: Recipient,
     id: String,
     sender: Address,
     subject: String,
     body: Arc<str>,
+    attempts: u32,
+    next_attempt_ms: u64,
 }
 
 struct Room {
@@ -95,10 +99,22 @@ struct Room {
     posts: Vec<Post>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+struct SettingCache {
+    stamp: Option<FileStamp>,
+    voters: Option<Vec<String>>,
+}
+
 #[derive(Default)]
 struct Inner {
     room: Option<Room>,
     pending: VecDeque<Delivery>,
+    setting: Option<SettingCache>,
 }
 
 #[derive(Default)]
@@ -280,12 +296,53 @@ pub fn forwarded(jobs: &Jobs, remote: &str, request: &Value) -> Result<Value> {
     )
 }
 
-fn setting(state: &State, voters: &[String]) -> Result<bool> {
+fn setting(inner: &mut Inner, state: &State, voters: &[String]) -> Result<bool> {
     let path = state.directory().join("campfire.json");
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(serde_json::from_slice::<Vec<String>>(&bytes)? == voters),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
+    let stamp = match std::fs::metadata(&path) {
+        Ok(meta) => Some(FileStamp {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    if let Some(cached) = &inner.setting
+        && cached.stamp == stamp
+    {
+        return Ok(cached.voters.as_deref() == Some(voters));
+    }
+    let saved = match stamp {
+        None => None,
+        Some(_) => match std::fs::read(&path) {
+            Ok(bytes) => Some(serde_json::from_slice::<Vec<String>>(&bytes)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        },
+    };
+    let enabled = saved.as_deref() == Some(voters);
+    inner.setting = Some(SettingCache {
+        stamp: saved.as_ref().and(stamp),
+        voters: saved,
+    });
+    Ok(enabled)
+}
+
+fn drop_stale_pending(inner: &mut Inner, reason: &str) {
+    let active = inner.room.as_ref().map(|room| room.id.as_str());
+    let before = inner.pending.len();
+    inner
+        .pending
+        .retain(|delivery| active == Some(delivery.room_id.as_str()));
+    let dropped = before - inner.pending.len();
+    if dropped > 0 {
+        logging::record(
+            Level::Info,
+            Target::State,
+            "campfire.deliveries_dropped",
+            Context::default(),
+            || json!({"dropped":dropped,"reason":reason}),
+            || Value::Null,
+        );
     }
 }
 
@@ -302,6 +359,7 @@ fn prune(inner: &mut Inner, now: u64) {
                 || Value::Null,
             );
             inner.room = None;
+            drop_stale_pending(inner, "room_ended");
         }
     }
 }
@@ -321,17 +379,24 @@ fn local(
     let path = state.directory().join("campfire.json");
     let action = args["action"].as_str().unwrap_or("status");
     let mut inner = jobs.campfire.0.lock().unwrap();
-    let enabled = setting(state, voters)?;
+    let enabled = setting(&mut inner, state, voters)?;
     if action == "set_enabled" {
         let enabled = args["enabled"]
             .as_bool()
             .ok_or("Campfire enabled is a boolean")?;
-        crate::state::replace_file(
-            &path,
-            &serde_json::to_vec(if enabled { voters } else { &[] })?,
-        )?;
+        let saved = if enabled { voters.to_vec() } else { Vec::new() };
+        crate::state::replace_file(&path, &serde_json::to_vec(&saved)?)?;
+        let stamp = std::fs::metadata(&path).ok().map(|meta| FileStamp {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        });
+        inner.setting = Some(SettingCache {
+            stamp,
+            voters: Some(saved),
+        });
         if !enabled {
             inner.room = None;
+            drop_stale_pending(&mut inner, "disabled");
         }
         logging::record(
             Level::Info,
@@ -345,6 +410,7 @@ fn local(
     }
     if !enabled {
         inner.room = None;
+        drop_stale_pending(&mut inner, "disabled");
         return if action == "status" {
             Ok(view(&inner, &identity, false, args))
         } else {
@@ -369,7 +435,7 @@ fn local(
                 drop(inner);
                 let audience = audience(jobs, state, voters)?;
                 inner = jobs.campfire.0.lock().unwrap();
-                if electorate(state)? != voters || !setting(state, voters)? {
+                if electorate(state)? != voters || !setting(&mut inner, state, voters)? {
                     return Err("Campfire is unavailable after a network or setting change".into());
                 }
                 now = crate::jobs::now();
@@ -418,7 +484,7 @@ fn local(
                 seat.expires_at_ms = expires_at_ms;
                 let position = seat.position;
                 arrival_description = Some(describe_seat(
-                    &room.seats.iter().find(|s| s.position == position).unwrap(),
+                    room.seats.iter().find(|s| s.position == position).unwrap(),
                     &room.seats,
                 ));
             } else {
@@ -626,12 +692,15 @@ fn delivery(
         ))?)
     );
     Ok(Delivery {
+        room_id: source.0.into(),
         machine,
         recipient,
         id,
         sender: sender.clone(),
         subject: subject.into(),
         body,
+        attempts: 0,
+        next_attempt_ms: 0,
     })
 }
 
@@ -666,21 +735,39 @@ fn view(inner: &Inner, identity: &Identity, enabled: bool, args: &Value) -> Valu
 }
 
 pub fn dispatch(jobs: &Jobs) -> Option<u64> {
-    let mut inner = jobs.campfire.0.lock().unwrap();
-    if inner.room.is_none() && inner.pending.is_empty() {
-        return None;
+    {
+        let inner = jobs.campfire.0.lock().unwrap();
+        if inner.room.is_none() && inner.pending.is_empty() {
+            return None;
+        }
     }
     let state = jobs.network_state().ok()?;
     let voters = electorate(&state).unwrap_or_default();
-    if voters.first().map(String::as_str) != Some(state.public_key())
-        || !setting(&state, &voters).unwrap_or(false)
-    {
-        inner.room = None;
-    }
     let now = crate::jobs::now();
-    prune(&mut inner, now);
-    for _ in 0..inner.pending.len().min(256) {
-        let delivery = inner.pending.pop_front().unwrap();
+    let batch = {
+        let mut inner = jobs.campfire.0.lock().unwrap();
+        if voters.first().map(String::as_str) != Some(state.public_key())
+            || !setting(&mut inner, &state, &voters).unwrap_or(false)
+        {
+            inner.room = None;
+            drop_stale_pending(&mut inner, "disabled_or_demoted");
+        }
+        prune(&mut inner, now);
+        drop_stale_pending(&mut inner, "room_ended");
+        let mut batch = Vec::new();
+        let count = inner.pending.len();
+        for _ in 0..count {
+            let delivery = inner.pending.pop_front().unwrap();
+            if batch.len() < 256 && delivery.next_attempt_ms <= now {
+                batch.push(delivery);
+            } else {
+                inner.pending.push_back(delivery);
+            }
+        }
+        batch
+    };
+    let mut deferred = Vec::new();
+    for mut delivery in batch {
         let route = if delivery.machine == state.public_key() {
             Route::Local
         } else if state.require_trust(&delivery.machine).is_ok() {
@@ -717,26 +804,49 @@ pub fn dispatch(jobs: &Jobs) -> Option<u64> {
             source,
             route,
         ) {
+            delivery.attempts = delivery.attempts.saturating_add(1);
+            let delay_ms = (1000u64 << delivery.attempts.min(5).saturating_sub(1)).min(30_000);
+            delivery.next_attempt_ms = crate::jobs::now().saturating_add(delay_ms);
             logging::record(
                 Level::Warn,
                 Target::State,
                 "campfire.delivery_deferred",
                 Context::peer(&delivery.machine),
-                || json!({"id":delivery.id,"error":error.to_string()}),
+                || json!({"id":delivery.id,"attempts":delivery.attempts,"retry_in_ms":delay_ms,"error":error.to_string()}),
                 || Value::Null,
             );
-            inner.pending.push_front(delivery);
-            break;
+            deferred.push(delivery);
+        }
+    }
+    let mut inner = jobs.campfire.0.lock().unwrap();
+    if !deferred.is_empty() {
+        let Inner { room, pending, .. } = &mut *inner;
+        let active = room.as_ref().map(|room| room.id.as_str());
+        let mut dropped = 0usize;
+        for delivery in deferred {
+            if active == Some(delivery.room_id.as_str()) {
+                pending.push_back(delivery);
+            } else {
+                dropped += 1;
+            }
+        }
+        if dropped > 0 {
+            logging::record(
+                Level::Info,
+                Target::State,
+                "campfire.deliveries_dropped",
+                Context::default(),
+                || json!({"dropped":dropped,"reason":"room_ended"}),
+                || Value::Null,
+            );
         }
     }
     let expiry = inner
         .room
         .as_ref()
         .and_then(|room| room.seats.iter().map(|s| s.expires_at_ms).min());
-    expiry
-        .into_iter()
-        .chain((!inner.pending.is_empty()).then_some(now.saturating_add(1000)))
-        .min()
+    let next_delivery = inner.pending.iter().map(|d| d.next_attempt_ms).min();
+    expiry.into_iter().chain(next_delivery).min()
 }
 
 pub fn waking(message: &Message) -> bool {
@@ -749,4 +859,61 @@ pub fn source_matches(source: &str, accepted_on: &str, message_id: &str) -> bool
         .strip_prefix("campfire:")
         .and_then(|source| source.split_once(':'))
         .is_some_and(|(machine, id)| machine == accepted_on && id == message_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_delivery(room_id: &str, id: &str) -> Delivery {
+        Delivery {
+            room_id: room_id.into(),
+            machine: "m1".into(),
+            recipient: Recipient {
+                owner: "o1".into(),
+                id: "r1".into(),
+            },
+            id: id.into(),
+            sender: Address::Client {
+                machine: "m1".into(),
+                id: "m1".into(),
+            },
+            subject: "Campfire".into(),
+            body: "hello".into(),
+            attempts: 0,
+            next_attempt_ms: 0,
+        }
+    }
+
+    #[test]
+    fn prune_drops_pending_deliveries_when_room_ends() {
+        let mut inner = Inner {
+            room: Some(Room {
+                id: "room-a".into(),
+                seats: vec![Seat {
+                    identity: Identity {
+                        machine: "m1".into(),
+                        resident: None,
+                    },
+                    name: "Human".into(),
+                    expires_at_ms: 100,
+                    position: 0,
+                    owner: None,
+                }],
+                posts: Vec::new(),
+            }),
+            pending: VecDeque::from([
+                test_delivery("room-a", "d1"),
+                test_delivery("room-old", "d2"),
+            ]),
+            setting: None,
+        };
+        drop_stale_pending(&mut inner, "stale");
+        assert_eq!(inner.pending.len(), 1);
+        assert_eq!(inner.pending[0].room_id, "room-a");
+
+        prune(&mut inner, 100);
+        assert!(inner.room.is_none());
+        assert!(inner.pending.is_empty());
+    }
 }
