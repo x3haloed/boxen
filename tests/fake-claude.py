@@ -191,6 +191,9 @@ for line in sys.stdin:
         names = {tool['name'] for tool in call('tools/list')['tools']}
         if 'PROMOTION_FIXTURE' in prompt:
             assert 'Synthetic resident identity.' in context
+            assert re.search(r'It is \w+, \d{1,2}:\d{2} [AP]M\.', context)
+            if 'MAIL_TIMING_FIXTURE' in prompt:
+                assert 'The previous message from ' in context
             assert {'boxen_mailbox','boxen_send_message','boxen_conversation'} <= names
             assert not call('tools/call', {'name':'boxen_mailbox','arguments':{}})['isError']
             answer('Private promoted reply.')

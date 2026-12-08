@@ -93,7 +93,47 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<Value>,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Person<'a> {
+    Client(&'a str, &'a str),
+    Native(&'a str, &'a str),
+}
+
+pub(crate) struct PersonMail {
+    pub address: Address,
+    pub name: Option<String>,
+    pub previous_at: Option<u64>,
+}
+
 impl Message {
+    fn person(&self) -> Option<Person<'_>> {
+        match &self.sender {
+            Address::Client { machine, id }
+                if self.source.starts_with("client:")
+                    || self.source.starts_with("client-messaging:") =>
+            {
+                Some(Person::Client(machine, id))
+            }
+            Address::Connector { instance, .. } => {
+                let origin = self.origin.as_ref()?;
+                if origin["provider"] == crate::guest_chat::PROVIDER
+                    || origin["author"]["bot"] == false
+                {
+                    return Some(Person::Native(instance, origin["author"]["id"].as_str()?));
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn native_author_name(&self) -> Option<&str> {
+        let author = &self.origin.as_ref()?["author"];
+        ["global_name", "display_name", "name", "username"]
+            .into_iter()
+            .find_map(|field| author[field].as_str().filter(|name| !name.is_empty()))
+    }
+
     fn matches(&self, owner: &str, sender: &Address, spec: &Send) -> bool {
         self.owner == owner
             && &self.sender == sender
@@ -515,7 +555,9 @@ impl Mailboxes {
         }) || message.accepted_on != remote
             || message.subject.len() > 256
             || message.subject.trim().is_empty()
-            || (message.body.is_empty() && message.attachments.is_empty() && !crate::campfire::waking(&message))
+            || (message.body.is_empty()
+                && message.attachments.is_empty()
+                && !crate::campfire::waking(&message))
             || message.body.len() > 32768
             || message.service.is_some()
             || message.origin.is_some()
@@ -965,6 +1007,51 @@ impl Mailboxes {
             json!({"kind":"connector_cursor","key":key,"checkpoint":{"cursor":cursor,"digest":digest}}),
         )
     }
+    pub(crate) fn person_mail(
+        &self,
+        owner: &str,
+        resident: &str,
+        batch: &[String],
+    ) -> Vec<PersonMail> {
+        let inner = self.inner.lock().unwrap();
+        let to = Address::Resident {
+            id: resident.into(),
+        };
+        let addressed = |message: &Message| {
+            message.owner == owner
+                && message.to == to
+                && message
+                    .network
+                    .as_ref()
+                    .is_none_or(|net| net["destination_machine"] == self.machine)
+        };
+        let mut seen = HashSet::new();
+        batch
+            .iter()
+            .rev()
+            .filter_map(|id| {
+                let index = *inner.ids.get(id)?;
+                let message = &inner.messages[index];
+                let person = message.person()?;
+                if !addressed(message) || !seen.insert(person) {
+                    return None;
+                }
+                let previous_at = inner.messages[..index]
+                    .iter()
+                    .rev()
+                    .find(|candidate| {
+                        addressed(candidate) && candidate.person().as_ref() == Some(&person)
+                    })
+                    .map(|candidate| candidate.accepted_at);
+                Some(PersonMail {
+                    address: message.sender.clone(),
+                    name: message.native_author_name().map(str::to_owned),
+                    previous_at,
+                })
+            })
+            .collect()
+    }
+
     pub fn messages(&self, owner: &str, address: &Address, after: u64) -> Vec<Message> {
         let inner = self.inner.lock().unwrap();
         let mut bytes = 0;
@@ -1064,17 +1151,12 @@ impl Mailboxes {
         let target = Address::Resident {
             id: resident.into(),
         };
-        self.inner
-            .lock()
-            .unwrap()
-            .messages
-            .iter()
-            .any(|m| {
-                m.owner == owner
-                    && m.to == target
-                    && !presented.contains(&m.id)
-                    && (!waking_only || crate::campfire::waking(m))
-            })
+        self.inner.lock().unwrap().messages.iter().any(|m| {
+            m.owner == owner
+                && m.to == target
+                && !presented.contains(&m.id)
+                && (!waking_only || crate::campfire::waking(m))
+        })
     }
     pub fn pending(
         &self,

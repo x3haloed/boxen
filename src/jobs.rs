@@ -2185,11 +2185,7 @@ impl Jobs {
         Ok(if known { String::new() } else { account } + &record.changing_execution_context())
     }
 
-    pub(crate) fn message_time_context(&self, run: &Run, record: &Record) -> Result<String> {
-        if !record.is_person_request() {
-            return Ok(String::new());
-        }
-        let local = crate::platform::local_day_time(now());
+    fn previous_person_message(&self, record: &Record) -> Result<Option<u64>> {
         let mut previous = None;
         for prior in self.thread_runs(&record.spec.thread_id).into_iter().rev() {
             let inner = prior.inner.lock().unwrap();
@@ -2222,27 +2218,78 @@ impl Jobs {
                 break;
             }
         }
-        let elapsed = previous.and_then(|at| record.created_at.checked_sub(at));
+        Ok(previous)
+    }
+
+    pub(crate) fn message_time_context(&self, run: &Run, record: &Record) -> Result<String> {
+        if record.resident.is_none() && !record.is_person_request() {
+            return Ok(String::new());
+        }
+        let local = crate::platform::local_day_time(now());
+        let mut intervals = Vec::new();
+        if let Some(resident) = &record.resident {
+            if let Some(batch) = &record.mailbox {
+                for sender in
+                    self.mailboxes
+                        .person_mail(&record.owner, &resident.id, &batch.message_ids)
+                {
+                    let previous = match sender.previous_at {
+                        Some(at) => Some(at),
+                        None if resident.promotion.is_some()
+                            && matches!(&sender.address, Address::Client { machine, .. } if machine == &record.owner) =>
+                        {
+                            self.previous_person_message(record)?
+                        }
+                        None => None,
+                    };
+                    if let Some(elapsed) = previous.and_then(|at| record.created_at.checked_sub(at))
+                    {
+                        let name = sender
+                            .name
+                            .or_else(|| self.client_mail_name(&sender.address));
+                        intervals.push((
+                            name.unwrap_or_else(|| "the person who wrote".into()),
+                            elapsed,
+                        ));
+                    }
+                }
+            }
+        } else if let Some(elapsed) = self
+            .previous_person_message(record)?
+            .and_then(|at| record.created_at.checked_sub(at))
+        {
+            intervals.push(("the request author".into(), elapsed));
+        }
         run.diagnostic(
             Level::Debug,
             "managed_context.message_time",
-            || json!({"local_time_available":local.is_some(),"elapsed_ms":elapsed}),
+            || json!({"local_time_available":local.is_some(),"elapsed_messages":intervals.len()}),
             || Value::Null,
         );
         let mut line = local.map_or_else(String::new, |time| format!("It is {time}."));
-        if let Some(elapsed) = elapsed {
+        for (author, elapsed) in intervals {
             let age = crate::thread_history::elapsed_words(elapsed);
             if !line.is_empty() {
                 line.push(' ');
             }
             line.push_str(&format!(
-                "The previous message from the request author in this conversation was {age} ago."
+                "The previous message from {author} in this conversation was {age} ago."
             ));
         }
         if !line.is_empty() {
             line.push('\n');
         }
         Ok(line)
+    }
+
+    pub(crate) fn client_mail_name(&self, address: &Address) -> Option<String> {
+        let Address::Client { machine, .. } = address else {
+            return None;
+        };
+        let state = self.network_state().ok()?;
+        crate::network::member(&state, machine)
+            .ok()
+            .map(|member| member.label)
     }
 
     pub(crate) fn arrival_context(

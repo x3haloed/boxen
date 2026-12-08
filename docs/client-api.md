@@ -26,6 +26,6 @@ Managed prompts put Boxen context before the request author's words, with a boun
 
 A native import brings a brief arrival note about the source, what history came along, and the current machine and Boxen connection. If an attempted continuation ends before the journal establishes model activity, the next continuation can still receive the note. Once model activity is retained, later continuations omit it.
 
-A person-authored request receives the executing host's local day and time in its current-run context. Boxen uses prior accepted messages and known source timestamps from native imports to report elapsed time. Scheduled wakes do not count as messages from the person.
+A person-authored request receives the executing host's local day and time in its current-run context. Boxen uses prior accepted messages and known source timestamps from native imports to report elapsed time. Resident activations also receive local day and time. When a batch includes mail from a known person, Boxen reports the elapsed time since that sender’s previous retained message. For a promoted thread, the earlier anonymous request counts for mail from the same operator machine when there is no prior mail from that sender. Scheduled wakes do not count as messages from the person.
 
 Claude Code can queue one steering message while a native prompt is active. The running prompt continues. Boxen records the message as conversation input when Claude acknowledges it and reports a refusal or uncertain dispatch separately. Resident activations use mailbox communication.

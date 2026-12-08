@@ -364,8 +364,11 @@ with tempfile.TemporaryDirectory(prefix='boxen-claude-smoke-') as directory:
             assert error.code == 422
         else:
             raise AssertionError('Promoted Claude thread accepted an anonymous continuation')
+        call({'op':'mailbox_send','client_id':secrets.token_hex(32),'message':{
+            'id':secrets.token_hex(32),'to':{'type':'resident','id':ident},
+            'subject':'A person wrote','body':'The previous thread message counts.'}})
         activation = call({'op':'resident_activate','id':ident,'activation_id':secrets.token_hex(32),
-            'directions':'PROMOTION_FIXTURE'})
+            'directions':'PROMOTION_FIXTURE MAIL_TIMING_FIXTURE'})
         promoted_rows, promoted = collect(activation['record']['spec']['id'])
         assert promoted['status'] == 'completed' and promoted['backend_thread'] == native, promoted_rows
         assert not any(event['kind'] == 'backend_session_rebuilt' for event in promoted_rows)
