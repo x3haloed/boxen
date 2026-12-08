@@ -330,6 +330,27 @@ with tempfile.TemporaryDirectory(prefix='boxen-claude-smoke-') as directory:
         replay, finished = collect(failed['id'])
         assert finished['status'] == 'failed' and finished['backend_thread'] is None
         assert not any(event['kind'] in ('backend_session_rebuilt', 'backend_prompt_started') for event in replay)
+
+        (workspace / '.claude-fixture-session').write_text(native)
+        promotion = {'op':'resident_promote','spec':{'thread_id':ident,'name':'Promoted fixture',
+            'identity':'Synthetic resident identity.','auto_activate':False}}
+        resident = call(promotion)
+        assert resident['id'] == ident and resident['promotion']['backend_thread_id'] == native
+        assert call(promotion) == resident
+        try:
+            call({'op':'start','spec':dict(follow, id=secrets.token_hex(32), prompt='Direct continuation')})
+        except urllib.error.HTTPError as error:
+            assert error.code == 422
+        else:
+            raise AssertionError('Promoted Claude thread accepted an anonymous continuation')
+        activation = call({'op':'resident_activate','id':ident,'activation_id':secrets.token_hex(32),
+            'directions':'PROMOTION_FIXTURE'})
+        promoted_rows, promoted = collect(activation['record']['spec']['id'])
+        assert promoted['status'] == 'completed' and promoted['backend_thread'] == native, promoted_rows
+        assert not any(event['kind'] == 'backend_session_rebuilt' for event in promoted_rows)
+        assert any(event['kind'] == 'assistant_message' and event['data']['private']
+            and event['data']['text'] == 'Private promoted reply.' for event in promoted_rows)
+
         print('PASS Claude Code import, active-branch text, duplicate rejection, warm resume, restart replay and missing-session refusal')
         print('PASS held Claude follow-up, independent contributors, revision checks, cancellation and restart')
         broken_replay, snapshot = collect(broken['id'])

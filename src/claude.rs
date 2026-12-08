@@ -302,7 +302,7 @@ impl Turn<'_> {
                         .expected_session
                         .is_some_and(|expected| expected != session)
                     {
-                        return Err("Claude Code reported a different native session after imported continuation began; its effects may be uncertain".into());
+                        return Err("Claude Code reported a different native session after pinned continuation began; its effects may be uncertain".into());
                     }
                     let model = frame["model"]
                         .as_str()
@@ -561,14 +561,21 @@ pub fn execute(
 ) -> Result<RunOutcome> {
     let record = run.snapshot().record;
     let spec = &record.spec;
-    let imported_session = history
-        .native_import
+    let pinned_session = record
+        .resident
         .as_ref()
-        .map(|import| import.backend_thread_id.as_str());
-    if imported_session.is_some()
-        && (resume.as_deref() != imported_session || history.rebuild_reason.is_some())
+        .and_then(|resident| resident.promotion.as_ref())
+        .map(|promotion| promotion.backend_thread_id.as_str())
+        .or_else(|| {
+            history
+                .native_import
+                .as_ref()
+                .map(|import| import.backend_thread_id.as_str())
+        });
+    if pinned_session.is_some()
+        && (resume.as_deref() != pinned_session || history.rebuild_reason.is_some())
     {
-        return Ok(RunOutcome::Failed("Imported Claude Code continuation requires the original native session on its executing machine.".into()));
+        return Ok(RunOutcome::Failed("An imported or promoted Claude Code conversation requires its original native session. The retained conversation remains available.".into()));
     }
     let bridge = match &record.resident {
         Some(resident) => Bridge::start(jobs.clone(), run.clone(), resident.clone())?,
@@ -609,8 +616,8 @@ pub fn execute(
         ));
     }
     if matches!(init?, Setup::MissingSession) {
-        if imported_session.is_some() {
-            return Ok(RunOutcome::Failed("Claude Code could not find the imported native session. Its retained history remains available.".into()));
+        if pinned_session.is_some() {
+            return Ok(RunOutcome::Failed("Claude Code could not find the original native session. Its retained history remains available.".into()));
         }
         rebuild = Some("Claude Code reported that its native session is unavailable.".into());
         drop(stream);
@@ -681,7 +688,7 @@ pub fn execute(
         private,
         secret: &bridge.token,
         session: None,
-        expected_session: imported_session,
+        expected_session: pinned_session,
         answer: String::new(),
         answer_id: "claude-answer".into(),
         join_text: false,

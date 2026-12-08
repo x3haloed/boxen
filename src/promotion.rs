@@ -44,8 +44,8 @@ impl Jobs {
                 );
             }
             let last = history.last().unwrap();
-            if last.record.spec.backend != "codex" {
-                return Err("this promotion slice supports native Codex threads".into());
+            if !matches!(last.record.spec.backend.as_str(), "codex" | "claude") {
+                return Err("Promotion supports native Codex and Claude Code threads".into());
             }
             let native=history.iter().rev().find_map(|s|s.backend_thread.clone()).ok_or("thread has no accepted native session; promotion does not create a replacement")?;
             let initial = Create {

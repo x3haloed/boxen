@@ -20,8 +20,8 @@ A resident is a named agent with durable identity, continuity, and a mailbox—w
 
 ## Resident promotion
 
-- **In-place identity attachment:** Promotion (`src/promotion.rs`) attaches an identity and mailbox to an existing Codex thread without running inference, rewriting historical narration into mail, or seizing external writers.
-- **Why a per-run MCP bridge is used:** Codex registers dynamic tools only at session creation; resuming an existing native thread cannot inject new dynamic tools. Promotion therefore attaches a run-scoped loopback MCP bridge (`src/resident_bridge.rs`) with an activation-scoped approval policy limited to the bridge—without modifying global Codex config or silently reconstructing the native session.
+- **In-place identity attachment:** Promotion (`src/promotion.rs`) attaches an identity and mailbox to an existing Codex or Claude Code thread without running inference, rewriting historical narration into mail, or seizing external writers.
+- **Why a per-run MCP bridge is used:** Codex registers dynamic tools only at session creation; resuming an existing native thread cannot inject new dynamic tools. Promoted Codex and Claude Code activations attach a run-scoped loopback MCP bridge (`src/resident_bridge.rs`) with an activation-scoped approval policy limited to the bridge—without modifying global Codex config or silently reconstructing the native session.
 - **No silent rewriting of prior state:** Existing anonymous schedules or observation subscriptions are not silently converted; operators pause or manage them explicitly. Post-promotion direct anonymous starts/steering reject cleanly, and bridge call/result receipts stay in the run journal with explicit unknown-outcome preservation.
 
 ## Operator runtime policy and staged preparation

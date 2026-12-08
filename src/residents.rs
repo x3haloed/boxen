@@ -95,7 +95,7 @@ impl Resident {
         jobs::valid_id(&self.id)?;
         if let Some(p) = &self.promotion {
             jobs::valid_id(&p.source_run_id)?;
-            if self.backend != "codex"
+            if !matches!(self.backend.as_str(), "codex" | "claude")
                 || p.request.thread_id != self.id
                 || p.backend_thread_id.is_empty()
                 || p.backend_thread_id.len() > 256
@@ -226,10 +226,8 @@ impl Residents {
                 }
                 Err(error) => {
                     let mut issue = json!({"at":jobs::now(),"kind":"resident_unavailable","id":path.file_stem().and_then(|v|v.to_str()),"file":path,"detail":error.to_string(),"recovery":"Original state preserved. Other residents and anonymous work remain available. Restoring this file from a known copy makes this resident available again on restart."});
-                    let retained = state::append_jsonl(
-                        &directory.join("incidents.jsonl"),
-                        &issue.to_string(),
-                    );
+                    let retained =
+                        state::append_jsonl(&directory.join("incidents.jsonl"), &issue.to_string());
                     if let Err(error) = retained {
                         issue["incident_record_error"] = json!(error.to_string());
                     }

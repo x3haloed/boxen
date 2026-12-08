@@ -149,14 +149,22 @@ for line in sys.stdin:
         answer('Native wake completed.')
         result('Native wake completed.')
         break
-    if prompt == 'KNOWLEDGE_FIXTURE':
+    if prompt == 'KNOWLEDGE_FIXTURE' or 'PROMOTION_FIXTURE' in prompt:
         def call(method, params=None):
             request = urllib.request.Request(info['url'], headers=info['headers'], data=json.dumps({
                 'jsonrpc': '2.0', 'id': method, 'method': method, 'params': params or {},
             }).encode())
             with urllib.request.urlopen(request, timeout=5) as response:
                 return json.load(response)['result']
-        assert any(tool['name'] == 'boxen_knowledge' for tool in call('tools/list')['tools'])
+        names = {tool['name'] for tool in call('tools/list')['tools']}
+        if 'PROMOTION_FIXTURE' in prompt:
+            assert 'Synthetic resident identity.' in context
+            assert {'boxen_mailbox','boxen_send_message','boxen_conversation'} <= names
+            assert not call('tools/call', {'name':'boxen_mailbox','arguments':{}})['isError']
+            answer('Private promoted reply.')
+            result('Private promoted reply.')
+            continue
+        assert 'boxen_knowledge' in names
         response = call('tools/call', {'name': 'boxen_knowledge', 'arguments': {
             'action': 'read', 'kb': 'project', 'claim_id': 'limit',
         }})
