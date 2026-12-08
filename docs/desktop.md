@@ -89,13 +89,19 @@ headings respond across their full width, not only on their text.
   the selected pane. A pane can change span or move into available space.
   Snap zones state what happens to the pane already in each cell, and a hint
   bar lists the keys. Widening a pane over a neighbor leaves that neighbor the
-  remaining rectangle; spans that would leave it nothing are unavailable.
+  remaining rectangle; spans that would leave it nothing are unavailable. A
+  pane's span menu also offers **Fill grid** to expand across every visible
+  slot by shifting the other panes offscreen into Parked, and **Restore** when
+  full-grid to pull offscreen panes back in and return the pane to its prior
+  cell if free (or the freed hole when the layout changed in between).
   Closing leaves a hole that names its cell and what was closed there. **Tidy**
   appears while holes exist: **Fill holes** grows neighbors into them, **Even
   grid** evens spans, each option previews its result on hover, and **Dismiss**
   keeps Tidy quiet until the holes change.
-- Narrowing the window parks panes that no longer fit. Widening restores their
-  homes. Placing a parked pane elsewhere replaces its remembered home. Parked
+- Narrowing the window clamps panes starting in column 1 to the new column
+  count so they stay visible and parks other panes that no longer fit.
+  Widening restores their homes. Placing a parked pane elsewhere replaces its
+  remembered home. Parked
   panes, placed panes, and attached drafts survive restart. The desktop
   migrates previously pinned docking tabs into grid homes once. A peek is
   transient. The peek shows the conversation beside the Watchlist with

@@ -173,7 +173,7 @@ impl Row<'_> {
 fn on_grid(data: &Data, key: &ThreadKey) -> bool {
     data.saved.workspace.grid.as_ref().is_some_and(|grid| {
         grid.slots.iter().any(|slot| {
-            slot.home.fits(grid.columns)
+            slot.home.is_visible(grid.columns)
                 && matches!(&slot.pane,
                     crate::model::Pane::Thread(k) | crate::model::Pane::Chat(k) | crate::model::Pane::Activity(k)
                         if k == key)

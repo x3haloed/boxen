@@ -1470,6 +1470,7 @@ impl Desktop {
                                     width: 1,
                                     height: 2,
                                 };
+                                slot.restore_home = None;
                             }
                         }
                     }

@@ -81,7 +81,7 @@ impl Workspace {
         if let Some(grid) = &self.grid {
             grid.slots
                 .iter()
-                .filter(|slot| slot.home.fits(grid.columns))
+                .filter(|slot| slot.home.is_visible(grid.columns))
                 .map(|slot| &slot.pane)
                 .chain(grid.peek.iter())
                 .collect()

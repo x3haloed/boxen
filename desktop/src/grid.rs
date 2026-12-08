@@ -29,6 +29,26 @@ impl Cell {
         self.column + self.width <= columns
     }
 
+    /// Visible rectangle on a `columns`-wide grid. A pane starting in column 0
+    /// clamps its width to `columns` so narrowing the window keeps it visible;
+    /// other panes that do not fit park offscreen.
+    pub fn visible_in(self, columns: usize) -> Option<Cell> {
+        if self.fits(columns) {
+            Some(self)
+        } else if self.column == 0 && columns > 0 {
+            Some(Cell {
+                width: self.width.min(columns),
+                ..self
+            })
+        } else {
+            None
+        }
+    }
+
+    pub fn is_visible(self, columns: usize) -> bool {
+        self.visible_in(columns).is_some()
+    }
+
     pub fn contains(self, column: usize, row: usize) -> bool {
         column >= self.column
             && column < self.column + self.width
@@ -53,6 +73,10 @@ struct SnapPlan {
 pub struct Placement {
     pub pane: Pane,
     pub home: Cell,
+    /// Soft preference for this pane's pre-maximize cell, used on shrink-back
+    /// only when it still fits and is unoccupied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_home: Option<Cell>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -109,6 +133,7 @@ impl Grid {
             self.slots.push(Placement {
                 pane,
                 home: Cell::column(self.slots.len()),
+                restore_home: None,
             });
         }
     }
@@ -116,7 +141,7 @@ impl Grid {
     pub fn open(&mut self, pane: Pane, place: bool) {
         let requested = if place { self.open_here.take() } else { None };
         if let Some(slot) = self.slots.iter().find(|s| s.pane == pane)
-            && slot.home.fits(self.columns)
+            && slot.home.is_visible(self.columns)
         {
             self.focus = Some(pane);
             self.peek = None;
@@ -150,10 +175,12 @@ impl Grid {
     pub fn install(&mut self, pane: Pane, home: Cell) {
         if let Some(slot) = self.slots.iter_mut().find(|s| s.pane == pane) {
             slot.home = home;
+            slot.restore_home = None;
         } else {
             self.slots.push(Placement {
                 pane: pane.clone(),
                 home,
+                restore_home: None,
             });
         }
         self.focus = Some(pane);
@@ -163,7 +190,7 @@ impl Grid {
 
     pub fn close_titled(&mut self, pane: &Pane, title: String) {
         if let Some(slot) = self.slots.iter().find(|slot| &slot.pane == pane) {
-            let cell = slot.home;
+            let cell = slot.home.visible_in(self.columns).unwrap_or(slot.home);
             self.closed.retain(|(c, _, _)| !c.overlaps(cell));
             self.closed.push((cell, title, crate::pulse::now()));
             self.closed.truncate(16);
@@ -220,10 +247,7 @@ impl Grid {
                 change: None,
             });
         };
-        let cell = slot.home;
-        if !cell.fits(self.columns) {
-            return None;
-        }
+        let cell = slot.home.visible_in(self.columns)?;
         if replace {
             return Some(SnapPlan {
                 incoming: cell,
@@ -279,7 +303,10 @@ impl Grid {
         let pane = self.placing.clone().unwrap();
         if let Some((index, previous)) = change {
             match previous {
-                Some(previous) => self.slots[index].home = previous,
+                Some(previous) => {
+                    self.slots[index].home = previous;
+                    self.slots[index].restore_home = None;
+                }
                 None => {
                     self.slots.remove(index);
                 }
@@ -315,36 +342,33 @@ impl Grid {
     }
 
     pub fn neighbor(&self, hole: Cell) -> Option<(Pane, Cell)> {
-        self.slots
-            .iter()
-            .filter(|slot| slot.home.fits(self.columns))
-            .find_map(|slot| {
-                let cell = slot.home;
-                let expanded = if cell.row == hole.row
-                    && cell.height == hole.height
-                    && (cell.column + cell.width == hole.column
-                        || hole.column + hole.width == cell.column)
-                {
-                    Cell {
-                        column: cell.column.min(hole.column),
-                        width: cell.width + hole.width,
-                        ..cell
-                    }
-                } else if cell.column == hole.column
-                    && cell.width == hole.width
-                    && (cell.row + cell.height == hole.row || hole.row + hole.height == cell.row)
-                {
-                    Cell {
-                        row: cell.row.min(hole.row),
-                        height: cell.height + hole.height,
-                        ..cell
-                    }
-                } else {
-                    return None;
-                };
-                self.free(expanded, &slot.pane)
-                    .then(|| (slot.pane.clone(), expanded))
-            })
+        self.slots.iter().find_map(|slot| {
+            let cell = slot.home.visible_in(self.columns)?;
+            let expanded = if cell.row == hole.row
+                && cell.height == hole.height
+                && (cell.column + cell.width == hole.column
+                    || hole.column + hole.width == cell.column)
+            {
+                Cell {
+                    column: cell.column.min(hole.column),
+                    width: cell.width + hole.width,
+                    ..cell
+                }
+            } else if cell.column == hole.column
+                && cell.width == hole.width
+                && (cell.row + cell.height == hole.row || hole.row + hole.height == cell.row)
+            {
+                Cell {
+                    row: cell.row.min(hole.row),
+                    height: cell.height + hole.height,
+                    ..cell
+                }
+            } else {
+                return None;
+            };
+            self.free(expanded, &slot.pane)
+                .then(|| (slot.pane.clone(), expanded))
+        })
     }
 
     /// Grow panes into adjacent holes without moving anything.
@@ -362,6 +386,7 @@ impl Grid {
         {
             if let Some(slot) = grown.slots.iter_mut().find(|s| s.pane == pane) {
                 slot.home = cell;
+                slot.restore_home = None;
                 changed = true;
             }
         }
@@ -376,7 +401,7 @@ impl Grid {
             .slots
             .iter()
             .cloned()
-            .partition(|slot| slot.home.fits(self.columns));
+            .partition(|slot| slot.home.is_visible(self.columns));
         let mut visible = visible;
         visible.sort_by_key(|slot| (slot.home.column, slot.home.row));
         let even_height = if visible.len() <= self.columns {
@@ -387,10 +412,11 @@ impl Grid {
         let mut arranged = parked;
         let mut changed = false;
         for mut slot in visible {
+            let current = slot.home.visible_in(self.columns).unwrap_or(slot.home);
             let (width, height) = if even {
                 (1, even_height)
             } else {
-                (slot.home.width, slot.home.height)
+                (current.width, current.height)
             };
             let cell = (0..=self.columns.checked_sub(width)?).find_map(|column| {
                 (0..=ROWS.checked_sub(height)?).find_map(|row| {
@@ -406,8 +432,11 @@ impl Grid {
                         .then_some(candidate)
                 })
             })?;
-            changed |= cell != slot.home;
-            slot.home = cell;
+            if cell != slot.home {
+                changed = true;
+                slot.home = cell;
+                slot.restore_home = None;
+            }
             arranged.push(slot);
         }
         if !even {
@@ -426,13 +455,18 @@ impl Grid {
     }
 
     pub fn span(&mut self, pane: &Pane, width: usize, height: usize) {
-        let Some(slot) = self.slots.iter().find(|s| s.pane == *pane) else {
+        let Some(home) = self
+            .slots
+            .iter()
+            .find(|s| s.pane == *pane)
+            .and_then(|s| s.home.visible_in(self.columns))
+        else {
             return;
         };
         let candidate = Cell {
             width,
             height,
-            ..slot.home
+            ..home
         };
         if candidate.fits(self.columns)
             && candidate.row + height <= ROWS
@@ -446,7 +480,12 @@ impl Grid {
     /// rectangle the wider span leaves it. `None` when a neighbor would be
     /// left with nothing or a non-rectangular remainder.
     pub fn span_plan(&self, pane: &Pane, width: usize, height: usize) -> Option<Vec<(Pane, Cell)>> {
-        let home = self.slots.iter().find(|s| s.pane == *pane)?.home;
+        let home = self
+            .slots
+            .iter()
+            .find(|s| s.pane == *pane)?
+            .home
+            .visible_in(self.columns)?;
         let candidate = Cell {
             width,
             height,
@@ -469,9 +508,175 @@ impl Grid {
         for (other, cell) in plan {
             if let Some(slot) = self.slots.iter_mut().find(|s| s.pane == other) {
                 slot.home = cell;
+                slot.restore_home = None;
             }
         }
         self.span(pane, width, height);
+    }
+
+    /// Expand `pane` to occupy every visible grid cell, shifting all other
+    /// slots right by `self.columns` so their relative layout stays intact
+    /// offscreen without introducing a separate modal layout state.
+    pub fn maximize_plan(&self, pane: &Pane) -> Option<Vec<Placement>> {
+        let current = self.slots.iter().find(|slot| slot.pane == *pane)?;
+        let visible = current.home.visible_in(self.columns)?;
+        let full = Cell {
+            column: 0,
+            row: 0,
+            width: self.columns,
+            height: ROWS,
+        };
+        if visible == full {
+            return None;
+        }
+        let stride = self.columns;
+        let slots = self
+            .slots
+            .iter()
+            .cloned()
+            .map(|mut slot| {
+                if slot.pane == *pane {
+                    slot.home = full;
+                    slot.restore_home = Some(visible);
+                } else {
+                    slot.home.column += stride;
+                }
+                slot
+            })
+            .collect();
+        Some(slots)
+    }
+
+    pub fn maximize(&mut self, pane: &Pane) {
+        if let Some(slots) = self.maximize_plan(pane) {
+            self.slots = slots;
+            self.focus = Some(pane.clone());
+            self.peek = None;
+            self.placing = None;
+        }
+    }
+
+    /// Shrink a full-grid `pane` back by pulling offscreen slots left into the
+    /// visible grid. When nothing else changed since maximizing, every pane
+    /// (including previously parked panes) returns to its exact prior cell.
+    pub fn shrink_back_plan(&self, pane: &Pane) -> Option<Vec<Placement>> {
+        let current = self.slots.iter().find(|slot| slot.pane == *pane)?;
+        let visible = current.home.visible_in(self.columns)?;
+        let full = Cell {
+            column: 0,
+            row: 0,
+            width: self.columns,
+            height: ROWS,
+        };
+        if visible != full {
+            return None;
+        }
+
+        // Preserve the maximized span width as the offscreen band stride so
+        // narrowing the window before shrinking back still aligns parked panes
+        // with their prior columns.
+        let stride = current.home.width.max(self.columns);
+        let hint = current
+            .restore_home
+            .filter(|cell| cell.fits(self.columns) && cell.row + cell.height <= ROWS);
+
+        let shifted_others: Vec<Placement> = self
+            .slots
+            .iter()
+            .filter(|slot| slot.pane != *pane)
+            .cloned()
+            .map(|mut slot| {
+                if slot.home.column >= stride {
+                    slot.home.column -= stride;
+                }
+                slot
+            })
+            .collect();
+
+        let free_in_shifted = |cell: Cell| {
+            shifted_others
+                .iter()
+                .all(|other| !other.home.overlaps(cell))
+        };
+
+        let chosen = if let Some(hint) = hint.filter(|cell| free_in_shifted(*cell)) {
+            Some((hint, shifted_others))
+        } else {
+            let probe = Grid {
+                slots: shifted_others.clone(),
+                columns: self.columns,
+                ..Default::default()
+            };
+            probe
+                .holes()
+                .into_iter()
+                .next()
+                .map(|hole| (hole, shifted_others))
+        };
+
+        let mut arranged = if let Some((target, mut others)) = chosen {
+            let mut restored = current.clone();
+            restored.home = target;
+            restored.restore_home = None;
+            others.push(restored);
+            others
+        } else {
+            // Pulling every offscreen pane in would leave no visible cell for
+            // `pane` (for example after narrowing past `pane`'s original column).
+            // Reserve a visible cell for `pane` and pull in each offscreen pane
+            // that fits without colliding.
+            let reserved = hint.unwrap_or_else(|| Cell::column(self.columns - 1));
+            let mut restored = current.clone();
+            restored.home = reserved;
+            restored.restore_home = None;
+            let mut placed = vec![restored];
+            let mut others: Vec<Placement> = self
+                .slots
+                .iter()
+                .filter(|slot| slot.pane != *pane)
+                .cloned()
+                .collect();
+            others.sort_by_key(|slot| (slot.home.column, slot.home.row));
+            for mut slot in others {
+                if slot.home.column >= stride {
+                    let candidate = Cell {
+                        column: slot.home.column - stride,
+                        ..slot.home
+                    };
+                    if placed.iter().all(|other| !other.home.overlaps(candidate)) {
+                        slot.home = candidate;
+                    }
+                }
+                placed.push(slot);
+            }
+            placed
+        };
+
+        arranged.sort_by_key(|slot| {
+            self.slots
+                .iter()
+                .position(|orig| orig.pane == slot.pane)
+                .unwrap_or(usize::MAX)
+        });
+
+        let visible_changed = arranged.iter().any(|slot| {
+            self.slots
+                .iter()
+                .find(|orig| orig.pane == slot.pane)
+                .is_some_and(|orig| {
+                    orig.home.visible_in(self.columns) != slot.home.visible_in(self.columns)
+                })
+        });
+        visible_changed.then_some(arranged)
+    }
+
+    pub fn shrink_back(&mut self, pane: &Pane) {
+        if let Some(slots) = self.shrink_back_plan(pane) {
+            self.slots = slots;
+            self.focus = Some(pane.clone());
+            self.peek = None;
+            self.placing = None;
+        }
     }
 }
 
@@ -548,13 +753,13 @@ impl Desktop {
         let parked: Vec<_> = layout
             .slots
             .iter()
-            .filter(|slot| !slot.home.fits(columns))
+            .filter(|slot| !slot.home.is_visible(columns))
             .cloned()
             .collect();
         let visible: Vec<_> = layout
             .slots
             .iter()
-            .filter(|slot| slot.home.fits(columns))
+            .filter(|slot| slot.home.is_visible(columns))
             .cloned()
             .collect();
         let mut sidebar = layout.sidebar.clone();
@@ -577,6 +782,7 @@ impl Desktop {
             panes.push(Placement {
                 pane: placing,
                 home: Cell::column(0),
+                restore_home: None,
             });
         }
         for slot in panes {
@@ -1017,7 +1223,11 @@ impl Desktop {
 
         let placing = self.grid().placing.clone();
         for mut slot in visible {
-            let bounds = rect(slot.home);
+            let cell = slot
+                .home
+                .visible_in(columns)
+                .expect("visible slots have a visible cell");
+            let bounds = rect(cell);
             let id = Viewer {
                 data: &mut self.data,
                 actions,
@@ -1056,10 +1266,7 @@ impl Desktop {
                     slot.pane.clone(),
                     crate::console_style::drag_grip,
                 );
-                ui.weak(format!(
-                    "{}",
-                    slot.home.column + 1 + slot.home.row * columns
-                ));
+                ui.weak(format!("{}", cell.column + 1 + cell.row * columns));
                 if let Some(identity) = pane_identity(&self.data, &slot.pane) {
                     identity.show(ui, 12., crate::console_style::PANEL);
                 }
@@ -1097,18 +1304,65 @@ impl Desktop {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     close = ui.add(crate::console_style::icon_button("×")).on_hover_text("Close pane").clicked();
                     let pane = slot.pane.clone();
-                    ui.menu_button(format!("{}×{}", slot.home.width, slot.home.height), |ui| {
-                        ui.set_min_width(240.);
+                    ui.menu_button(format!("{}×{}", cell.width, cell.height), |ui| {
+                        ui.set_min_width(260.);
+                        if self.grid().maximize_plan(&pane).is_some() {
+                            let displaced = self
+                                .grid()
+                                .slots
+                                .iter()
+                                .filter(|s| s.pane != pane && s.home.is_visible(columns))
+                                .count();
+                            let effect = match displaced {
+                                0 => "into empty cells".to_owned(),
+                                1 => "parks 1 pane".to_owned(),
+                                n => format!("parks {n} panes"),
+                            };
+                            if ui
+                                .button(format!("Fill grid ({columns}×{ROWS})  ·  {effect}"))
+                                .clicked()
+                            {
+                                self.grid_mut().maximize(&pane);
+                                ui.close();
+                            }
+                            ui.separator();
+                        } else if let Some(plan) = self.grid().shrink_back_plan(&pane) {
+                            let next = plan
+                                .iter()
+                                .find(|s| s.pane == pane)
+                                .and_then(|s| s.home.visible_in(columns))
+                                .unwrap_or(cell);
+                            let brought_back = plan
+                                .iter()
+                                .filter(|s| s.pane != pane && s.home.is_visible(columns))
+                                .count();
+                            let effect = match brought_back {
+                                0 => "leaves holes".to_owned(),
+                                1 => "brings back 1 parked pane".to_owned(),
+                                n => format!("brings back {n} parked panes"),
+                            };
+                            if ui
+                                .button(format!(
+                                    "Restore ({}×{})  ·  {effect}",
+                                    next.width, next.height
+                                ))
+                                .clicked()
+                            {
+                                self.grid_mut().shrink_back(&pane);
+                                ui.close();
+                            }
+                            ui.separator();
+                        }
                         ui.weak("Span · neighbors keep what is left");
-                        for span in 1..=columns - slot.home.column {
-                            for rows in 1..=2 - slot.home.row {
-                                if span == slot.home.width && rows == slot.home.height {
+                        for span in 1..=columns - cell.column {
+                            for rows in 1..=ROWS - cell.row {
+                                if span == cell.width && rows == cell.height {
                                     continue;
                                 }
                                 let candidate = Cell {
                                     width: span,
                                     height: rows,
-                                    ..slot.home
+                                    ..cell
                                 };
                                 let free = self.grid().free(candidate, &pane);
                                 let plan = if free {
@@ -1119,7 +1373,7 @@ impl Desktop {
                                 let effect = match &plan {
                                     Some(changes)
                                         if changes.is_empty()
-                                            && span * rows < slot.home.width * slot.home.height =>
+                                            && span * rows < cell.width * cell.height =>
                                     {
                                         "leaves a hole".to_owned()
                                     }
@@ -1180,18 +1434,24 @@ impl Desktop {
 
         if let Some(plan) = tidy_preview {
             let current = self.grid().slots.clone();
-            for slot in plan.iter().filter(|slot| slot.home.fits(columns)) {
-                let before = current.iter().find(|c| c.pane == slot.pane).map(|c| c.home);
-                if before == Some(slot.home) {
+            for (slot, cell) in plan
+                .iter()
+                .filter_map(|slot| slot.home.visible_in(columns).map(|cell| (slot, cell)))
+            {
+                let before = current
+                    .iter()
+                    .find(|c| c.pane == slot.pane)
+                    .and_then(|c| c.home.visible_in(columns));
+                if before == Some(cell) {
                     continue;
                 }
-                let area = rect(slot.home).shrink(3.);
+                let area = rect(cell).shrink(3.);
                 crate::console_style::dashed_rect(ui, area, crate::console_style::ACCENT);
                 let label = format!(
                     "preview · {} → {}×{}",
                     title_of(&slot.pane).chars().take(26).collect::<String>(),
-                    slot.home.width,
-                    slot.home.height
+                    cell.width,
+                    cell.height
                 );
                 let galley = ui.painter().layout_no_wrap(
                     label,
@@ -1222,15 +1482,20 @@ impl Desktop {
             && board.contains(position)
         {
             let layout = self.grid_mut();
-            if let Some(slot) = layout.slots.iter().find(|slot| slot.pane == *pane) {
+            if let Some(vis) = layout
+                .slots
+                .iter()
+                .find(|slot| slot.pane == *pane)
+                .and_then(|slot| slot.home.visible_in(columns))
+            {
                 let home = Cell {
                     column: ((position.x - board.left()) / width) as usize,
-                    row: if slot.home.height == 2 || position.y < board.center().y {
+                    row: if vis.height == 2 || position.y < board.center().y {
                         0
                     } else {
                         1
                     },
-                    ..slot.home
+                    ..vis
                 };
                 if home.fits(columns) && layout.free(home, &pane) {
                     ui.painter().rect_stroke(
@@ -1642,21 +1907,25 @@ fn describe_plan(
 ) -> String {
     let changes: Vec<String> = plan
         .iter()
-        .filter(|slot| slot.home.fits(columns))
         .filter_map(|slot| {
-            let before = current.iter().find(|c| c.pane == slot.pane)?.home;
-            (before != slot.home).then(|| {
-                let size = format!("{}×{}", slot.home.width, slot.home.height);
+            let after = slot.home.visible_in(columns)?;
+            let before = current
+                .iter()
+                .find(|c| c.pane == slot.pane)?
+                .home
+                .visible_in(columns)?;
+            (before != after).then(|| {
+                let size = format!("{}×{}", after.width, after.height);
                 let title = title_of(&slot.pane);
                 let short: String = title.chars().take(22).collect();
-                if before.width != slot.home.width || before.height != slot.home.height {
-                    if before.column == slot.home.column && before.row == slot.home.row {
+                if before.width != after.width || before.height != after.height {
+                    if before.column == after.column && before.row == after.row {
                         format!("{short} grows to {size}")
                     } else {
-                        format!("{short} → col {} · {size}", slot.home.column + 1)
+                        format!("{short} → col {} · {size}", after.column + 1)
                     }
                 } else {
-                    format!("{short} → col {}", slot.home.column + 1)
+                    format!("{short} → col {}", after.column + 1)
                 }
             })
         })
@@ -1956,5 +2225,441 @@ mod tests {
             Some(2)
         );
         assert_eq!(grid.slots[2].home.column, 1);
+    }
+
+    fn assert_no_overlaps(grid: &Grid) {
+        for (index, left) in grid.slots.iter().enumerate() {
+            for right in &grid.slots[index + 1..] {
+                assert!(
+                    !left.home.overlaps(right.home),
+                    "overlap between {:?} ({:?}) and {:?} ({:?})",
+                    left.pane,
+                    left.home,
+                    right.pane,
+                    right.home
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn maximize_and_shrink_back_round_trip_mixed_and_parked_panes() {
+        let mut grid = Grid {
+            columns: 4,
+            ..Default::default()
+        };
+        for id in ["a", "b", "d", "parked"] {
+            grid.open(pane(id), true);
+        }
+        grid.columns = 3;
+        // Split column 1 into top (b) and bottom (c) while `parked` sits at col 3.
+        grid.open(pane("c"), true);
+        grid.snap(1, 1, false);
+        let original: Vec<_> = grid
+            .slots
+            .iter()
+            .map(|slot| (slot.pane.clone(), slot.home))
+            .collect();
+
+        grid.maximize(&pane("b"));
+        assert_no_overlaps(&grid);
+        assert_eq!(
+            grid.slots
+                .iter()
+                .find(|s| s.pane == pane("b"))
+                .unwrap()
+                .home,
+            Cell {
+                column: 0,
+                row: 0,
+                width: 3,
+                height: 2,
+            }
+        );
+        assert!(grid.maximize_plan(&pane("b")).is_none());
+        assert_eq!(
+            grid.slots
+                .iter()
+                .filter(|s| s.home.is_visible(grid.columns))
+                .count(),
+            1
+        );
+
+        // Surviving restart keeps restore_home intact.
+        let mut reloaded: Grid =
+            serde_json::from_slice(&serde_json::to_vec(&grid).unwrap()).unwrap();
+        reloaded.columns = 3;
+        reloaded.shrink_back(&pane("b"));
+        assert_no_overlaps(&reloaded);
+        let restored: Vec<_> = reloaded
+            .slots
+            .iter()
+            .map(|slot| (slot.pane.clone(), slot.home))
+            .collect();
+        assert_eq!(restored, original);
+        assert!(
+            reloaded
+                .slots
+                .iter()
+                .all(|slot| slot.restore_home.is_none())
+        );
+    }
+
+    #[test]
+    fn maximize_and_shrink_back_with_holes_or_solo_pane_uses_soft_hint() {
+        let mut grid = Grid {
+            columns: 3,
+            ..Default::default()
+        };
+        grid.install(
+            pane("solo"),
+            Cell {
+                column: 2,
+                row: 1,
+                width: 1,
+                height: 1,
+            },
+        );
+        let prior = grid.slots[0].home;
+        grid.maximize(&pane("solo"));
+        assert_eq!(
+            grid.slots[0].home,
+            Cell {
+                column: 0,
+                row: 0,
+                width: 3,
+                height: 2,
+            }
+        );
+        grid.shrink_back(&pane("solo"));
+        assert_eq!(grid.slots[0].home, prior);
+
+        // With another pane and pre-existing holes, both return to their exact cells.
+        grid.install(pane("left"), Cell::column(0));
+        let before: Vec<_> = grid
+            .slots
+            .iter()
+            .map(|s| (s.pane.clone(), s.home))
+            .collect();
+        grid.maximize(&pane("solo"));
+        assert_no_overlaps(&grid);
+        grid.shrink_back(&pane("solo"));
+        assert_no_overlaps(&grid);
+        let after: Vec<_> = grid
+            .slots
+            .iter()
+            .map(|s| (s.pane.clone(), s.home))
+            .collect();
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn replacing_maximized_pane_and_shrinking_back_fills_the_freed_hole() {
+        let mut grid = Grid {
+            columns: 3,
+            ..Default::default()
+        };
+        for id in ["a", "b", "d"] {
+            grid.open(pane(id), true);
+        }
+        grid.open(pane("c"), true);
+        grid.snap(1, 1, false);
+
+        grid.maximize(&pane("b"));
+        // Replace b with f using Shift-snap.
+        grid.open(pane("f"), true);
+        grid.snap(0, 0, true);
+        assert!(!grid.slots.iter().any(|s| s.pane == pane("b")));
+        assert_eq!(
+            grid.slots
+                .iter()
+                .find(|s| s.pane == pane("f"))
+                .unwrap()
+                .restore_home,
+            None
+        );
+
+        grid.shrink_back(&pane("f"));
+        assert_no_overlaps(&grid);
+        assert_eq!(
+            grid.slots
+                .iter()
+                .find(|s| s.pane == pane("a"))
+                .unwrap()
+                .home,
+            Cell::column(0)
+        );
+        assert_eq!(
+            grid.slots
+                .iter()
+                .find(|s| s.pane == pane("c"))
+                .unwrap()
+                .home,
+            Cell {
+                column: 1,
+                row: 1,
+                width: 1,
+                height: 1,
+            }
+        );
+        assert_eq!(
+            grid.slots
+                .iter()
+                .find(|s| s.pane == pane("d"))
+                .unwrap()
+                .home,
+            Cell::column(2)
+        );
+        // f lands in the exact top-middle cell b originally occupied.
+        assert_eq!(
+            grid.slots
+                .iter()
+                .find(|s| s.pane == pane("f"))
+                .unwrap()
+                .home,
+            Cell {
+                column: 1,
+                row: 0,
+                width: 1,
+                height: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn narrowing_clamps_column_zero_span_and_shrinking_keeps_pane_visible() {
+        let mut grid = Grid {
+            columns: 3,
+            ..Default::default()
+        };
+        for id in ["a", "b", "c"] {
+            grid.open(pane(id), true);
+        }
+        grid.maximize(&pane("c"));
+
+        // Narrow to 2 columns: c stays visible (clamped to 2x2) rather than parking.
+        grid.columns = 2;
+        let c_slot = grid.slots.iter().find(|s| s.pane == pane("c")).unwrap();
+        assert_eq!(
+            c_slot.home.visible_in(2),
+            Some(Cell {
+                column: 0,
+                row: 0,
+                width: 2,
+                height: 2,
+            })
+        );
+        // Widening back before shrinking restores the 3x2 span untouched.
+        grid.columns = 3;
+        assert_eq!(
+            grid.slots
+                .iter()
+                .find(|s| s.pane == pane("c"))
+                .unwrap()
+                .home
+                .visible_in(3),
+            Some(Cell {
+                column: 0,
+                row: 0,
+                width: 3,
+                height: 2,
+            })
+        );
+
+        // Shrink back while narrowed to 2 columns: c originally lived at col 2, so
+        // it stays visible at col 1, a returns to col 0, and b stays parked cleanly.
+        grid.columns = 2;
+        grid.shrink_back(&pane("c"));
+        assert_no_overlaps(&grid);
+        assert_eq!(
+            grid.slots
+                .iter()
+                .find(|s| s.pane == pane("a"))
+                .unwrap()
+                .home,
+            Cell::column(0)
+        );
+        assert_eq!(
+            grid.slots
+                .iter()
+                .find(|s| s.pane == pane("c"))
+                .unwrap()
+                .home,
+            Cell::column(1)
+        );
+        assert!(
+            !grid
+                .slots
+                .iter()
+                .find(|s| s.pane == pane("b"))
+                .unwrap()
+                .home
+                .is_visible(2)
+        );
+
+        // On a 1-column window, a single-row pane can still maximize and restore.
+        let mut narrow = Grid {
+            columns: 1,
+            ..Default::default()
+        };
+        narrow.open(pane("top"), true);
+        narrow.open(pane("bottom"), true);
+        narrow.snap(0, 1, false);
+        let before: Vec<_> = narrow
+            .slots
+            .iter()
+            .map(|s| (s.pane.clone(), s.home))
+            .collect();
+        narrow.maximize(&pane("top"));
+        assert_eq!(narrow.slots[0].home, Cell::column(0));
+        assert!(!narrow.slots[1].home.is_visible(1));
+        narrow.shrink_back(&pane("top"));
+        let after: Vec<_> = narrow
+            .slots
+            .iter()
+            .map(|s| (s.pane.clone(), s.home))
+            .collect();
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn span_menu_maximizes_and_restores_through_real_pointer_clicks() {
+        let mut grid = Grid {
+            columns: Grid::columns_for(1600.),
+            ..Default::default()
+        };
+        for id in ["alpha", "beta", "gamma"] {
+            grid.open(pane(id), true);
+        }
+        let original: Vec<_> = grid.slots.iter().map(|s| s.home).collect();
+        let mut data = crate::Data::default();
+        data.saved.workspace.grid = Some(grid);
+
+        let ctx = egui::Context::default();
+        crate::console_style::install(&ctx);
+        let mut desktop = crate::fixture_desktop(
+            ctx.clone(),
+            data,
+            std::path::PathBuf::new(),
+            String::new(),
+            None,
+        );
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600., 1000.));
+        let run_frame = |desktop: &mut Desktop, events: Vec<egui::Event>| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut actions = Vec::new();
+                    desktop.grid_workspace(ui, &mut actions);
+                },
+            )
+        };
+        let find_text_centers = |output: &egui::FullOutput, target: &str| -> Vec<egui::Pos2> {
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| {
+                    let egui::Shape::Text(text) = &shape.shape else {
+                        return None;
+                    };
+                    (text.galley.job.text == target && shape.clip_rect.contains(text.pos))
+                        .then_some(text.pos + text.galley.size() / 2.)
+                })
+                .collect()
+        };
+        let click = |desktop: &mut Desktop, pos: egui::Pos2| {
+            let _ = run_frame(
+                desktop,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            let _ = run_frame(
+                desktop,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            run_frame(desktop, Vec::new())
+        };
+
+        // Initial render: three 1x2 span menu buttons; pick the middle pane ("beta").
+        let output = run_frame(&mut desktop, Vec::new());
+        let mut span_buttons = find_text_centers(&output, "1×2");
+        span_buttons.sort_by(|a, b| a.x.total_cmp(&b.x));
+        assert_eq!(span_buttons.len(), 3);
+
+        // Open beta's 1x2 menu and click "Fill grid (3×2)  ·  parks 2 panes".
+        let menu_open = click(&mut desktop, span_buttons[1]);
+        let fill_buttons = find_text_centers(&menu_open, "Fill grid (3×2)  ·  parks 2 panes");
+        assert_eq!(fill_buttons.len(), 1);
+        let maximized = click(&mut desktop, fill_buttons[0]);
+        assert!(!find_text_centers(&maximized, "Parked (2)").is_empty());
+        assert_eq!(
+            desktop.grid().slots[1].home,
+            Cell {
+                column: 0,
+                row: 0,
+                width: 3,
+                height: 2,
+            }
+        );
+
+        // Open beta's 3x2 menu and click "Restore (1×2)  ·  brings back 2 parked panes".
+        let full_buttons = find_text_centers(&maximized, "3×2");
+        assert_eq!(full_buttons.len(), 1);
+        let restore_menu = click(&mut desktop, full_buttons[0]);
+        let restore_buttons = find_text_centers(
+            &restore_menu,
+            "Restore (1×2)  ·  brings back 2 parked panes",
+        );
+        assert_eq!(restore_buttons.len(), 1);
+        let restored = click(&mut desktop, restore_buttons[0]);
+        assert!(find_text_centers(&restored, "Parked (2)").is_empty());
+        assert_eq!(
+            desktop
+                .grid()
+                .slots
+                .iter()
+                .map(|s| s.home)
+                .collect::<Vec<_>>(),
+            original
+        );
+
+        // Maximize again on 3 columns, narrow to 2 columns, confirm it stays
+        // visible clamped as 2×2, then restore while narrowed.
+        desktop.grid_mut().maximize(&pane("gamma"));
+        let narrow_screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200., 1000.));
+        let narrow = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(narrow_screen),
+                ..Default::default()
+            },
+            |ui| {
+                let mut actions = Vec::new();
+                desktop.grid_workspace(ui, &mut actions);
+            },
+        );
+        assert_eq!(desktop.grid().columns, 2);
+        assert!(!find_text_centers(&narrow, "gamma").is_empty());
+        assert!(!find_text_centers(&narrow, "2×2").is_empty());
+        assert!(!find_text_centers(&narrow, "Parked (2)").is_empty());
     }
 }
