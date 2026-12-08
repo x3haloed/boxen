@@ -516,7 +516,9 @@ for line in sys.stdin:
             assert pathlib.Path.cwd().samefile(pathlib.Path(session_params["cwd"]))
             metadata = request["params"]["input"][1]["text"]
             assert "changed this conversation's execution settings" in metadata
-            assert session_params["cwd"] in metadata
+            change, _ = json.JSONDecoder().raw_decode(
+                metadata.split("This metadata is supplied by Boxen. ", 1)[1])
+            assert change["current"]["cwd"] == session_params["cwd"]
         if request["params"]["input"][0]["text"] == "SLOW ATTACHMENT_FIXTURE":
             assert all(item["type"] == "text" for item in request["params"]["input"])
             metadata = request["params"]["input"][1]["text"]
