@@ -2095,6 +2095,55 @@ impl Jobs {
         Ok(if known { String::new() } else { account } + &record.changing_execution_context())
     }
 
+    pub(crate) fn arrival_context(
+        &self,
+        run: &Run,
+        history: &History,
+        connection: &str,
+        tools: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> String {
+        let Some(previous) = history.runs.last() else {
+            return String::new();
+        };
+        let (source, retained) = {
+            let inner = previous.inner.lock().unwrap();
+            let record = &inner.snapshot.record;
+            if record.imported.is_none() {
+                return String::new();
+            }
+            match record.spec.backend.as_str() {
+                "codex" => ("Codex", "The public turn history came along."),
+                "claude" => (
+                    "Claude Code",
+                    "The retained user and assistant text from the active branch came along.",
+                ),
+                _ => return String::new(),
+            }
+        };
+        let label = self
+            .network_state()
+            .and_then(|state| crate::network::member(&state, self.machine_id()))
+            .ok()
+            .map(|member| member.label);
+        let machine = label.as_deref().unwrap_or_else(|| self.machine_id());
+        let mut tools: Vec<_> = tools
+            .into_iter()
+            .map(|tool| tool.as_ref().to_owned())
+            .collect();
+        tools.sort_unstable();
+        tools.dedup();
+        run.diagnostic(
+            Level::Info,
+            "managed_context.arrival",
+            || json!({"source":source,"machine":self.machine_id(),"tool_count":tools.len()}),
+            || Value::Null,
+        );
+        format!(
+            "Welcome to Boxen. This conversation was imported from {source} and now runs here on {machine}. {retained} Tools from the previous app may be unavailable. Boxen tools for this run through {connection}: {}.\n",
+            tools.join(", ")
+        )
+    }
+
     pub(crate) fn managed_context(
         &self,
         run: &Run,

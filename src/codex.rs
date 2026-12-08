@@ -978,6 +978,7 @@ pub fn execute(
         );
     }
     rpc.thread = Some(thread.clone());
+    let mut arrival = String::new();
     if bridge.is_some() {
         let server = if promoted {
             "boxen_resident"
@@ -988,7 +989,7 @@ pub fn execute(
             "mcpServerStatus/list",
             json!({"threadId":thread,"serverName":server,"detail":"toolsAndAuthOnly"}),
         )?;
-        let ready = status["data"].as_array().into_iter().flatten().any(|s| {
+        let ready = status["data"].as_array().into_iter().flatten().find(|s| {
             s["name"] == server
                 && s["tools"].get("boxen_machines").is_some()
                 && s["tools"].get("boxen_work").is_some()
@@ -996,12 +997,18 @@ pub fn execute(
                     || (s["tools"].get("boxen_continuity").is_some()
                         && s["tools"].get("boxen_send_message").is_some()))
         });
-        if !ready {
-            return Err(
-                "The native session did not expose its run-scoped Boxen work tools; no turn was started"
-                    .into(),
-            );
-        }
+        let ready = ready.ok_or(
+            "The native session did not expose its run-scoped Boxen work tools; no turn was started",
+        )?;
+        arrival = rpc.jobs.arrival_context(
+            &run,
+            &history,
+            server,
+            ready["tools"]
+                .as_object()
+                .into_iter()
+                .flat_map(|tools| tools.keys()),
+        );
         run.append(
             if promoted {
                 "resident_bridge_ready"
@@ -1064,7 +1071,10 @@ pub fn execute(
         .managed_execution_context(&run, &record, Some(&thread))?
         + &rpc.jobs.continuity_context(&record);
     let input = crate::jobs::managed_prompt(
-        &(trigger_context + &execution_context + &rpc.jobs.attachments.context(&spec.attachments)),
+        &(arrival
+            + &trigger_context
+            + &execution_context
+            + &rpc.jobs.attachments.context(&spec.attachments)),
         &spec.prompt,
     );
     // An omitted turn override resumes the previous effort. Explicit reset therefore

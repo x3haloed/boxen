@@ -123,7 +123,11 @@ with DaemonCluster(extra_args=['--codex', str(fixture)], prefix='boxen-thread-im
     assert not any(e['kind'] == 'backend_session_rebuilt' for e in received)
     assert operation(0, {'op': 'thread_result', 'id': follow_id})['response'] == 'Fixture result'
     assert all(r['params'].get('excludeTurns') is True for r in log() if r.get('method') == 'thread/resume')
-    assert any(r.get('method') == 'turn/start' and r['params']['input'][-1]['text'] == 'New request after import' for r in log())
+    first_prompt = next(r['params']['input'] for r in log()
+                        if r.get('method') == 'turn/start' and r['params']['input'][-1]['text'] == 'New request after import')
+    arrival = first_prompt[0]['text']
+    assert 'This conversation was imported from Codex' in arrival and 'The public turn history came along.' in arrival
+    assert 'through boxen_work: boxen_' in arrival and 'boxen_machines' in arrival
     slow_spec = {'id': secrets.token_hex(32), 'thread_id': ident, 'backend': 'codex', 'cwd': str(workspace), 'model': 'fixture', 'prompt': 'SLOW interrupted imported request'}
     operation(0, {'op': 'start', 'spec': slow_spec})
     for _ in range(100):
@@ -143,6 +147,8 @@ with DaemonCluster(extra_args=['--codex', str(fixture)], prefix='boxen-thread-im
     resumed = [json.loads(line) for line in cli(0, 'watch', f'127.0.0.1:{peers[1]}', keys[1], repaired['id'], '--once').stdout.splitlines()]
     assert any(e['kind'] == 'status' and e['data']['status'] == 'completed' for e in resumed)
     assert any(e['kind'] == 'recovery_notice' for e in resumed)
+    assert sum('Welcome to Boxen.' in r['params']['input'][0]['text'] for r in log()
+               if r.get('method') == 'turn/start') == 1
     assert all('developerInstructions' not in r['params'] for r in log() if r.get('method') == 'thread/resume')
     (workspace / 'fixture-forget-session').touch()
     rejected_run = operation(0, {'op': 'start', 'spec': {'id': secrets.token_hex(32), 'thread_id': ident, 'backend': 'codex', 'cwd': str(workspace), 'model': 'fixture', 'prompt': 'Cannot resume'}})

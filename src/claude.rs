@@ -607,7 +607,14 @@ pub fn execute(
     };
     let private = record.resident.is_some();
     let session = native.filter(|_| reconstruction.is_empty());
-    let context = jobs.managed_context(&run, &record, &reconstruction, session)?;
+    let context = jobs.arrival_context(
+        &run,
+        &history,
+        "the boxen MCP connection",
+        crate::agent_tools::daemon_tools(&jobs, private)
+            .into_iter()
+            .map(|tool| tool.name),
+    ) + &jobs.managed_context(&run, &record, &reconstruction, session)?;
     run.record_start_events(&record)?;
     if run.cancellation_requested() {
         return Ok(RunOutcome::Cancelled(

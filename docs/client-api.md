@@ -23,3 +23,5 @@ The daemon owns all execution, discovery, replay, and control through its authen
 - **Live updates stay off the UI thread:** Network I/O, streaming, and polling run asynchronously from presentation so unreachable peers or slow streams never freeze interaction or overwrite unsaved drafts.
 
 Managed prompts put Boxen context before the request author's words, with a boundary that remains visible when native runtimes join text blocks. The canonical user message records the original request. Managed runtimes reuse the execution-account context while a completed run establishes it in the same native session. Observed compaction, rebuilds, and uncertain outcomes cause Boxen to supply it again. Resident instructions remain available on each managed activation.
+
+The first accepted continuation of a native import brings a brief arrival note about the source, what history came along, and the current machine and Boxen connection. The retained first continuation consumes that occasion even if its runtime fails before inference.
