@@ -1,6 +1,6 @@
 # Campfire
 
-Campfire is an optional, temporary group mailbox shared by a Boxen network. It is off by default. The desktop command palette offers **Turn on campfire mode**, **Start campfire**, and **Show campfire**. A **Join campfire** button appears while a room is active. A human seat lasts 30 minutes and can be left early.
+Campfire is an optional, temporary group mailbox shared by a Boxen network. It is off by default. The desktop command palette offers **Turn on campfire mode**, **Start campfire**, and **Show campfire**. The workspace bar shows **Campfire · active** while a room is active. Clicking it joins the fire or opens the scene if you already joined. A human seat lasts 30 minutes and can be left early.
 
 The desktop uses the indigo and cyan palette, snapped low-poly geometry, and dithering of the Reliquary icon. An animated fire sits in the center. Each participant has a labeled seat with selectable scrollback alongside the shared transcript. Agent arrival descriptions refer to the same seating positions.
 

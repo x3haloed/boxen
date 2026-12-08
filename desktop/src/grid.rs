@@ -703,6 +703,24 @@ impl Desktop {
                     }
                 });
             }
+            if self.data.campfire.active() {
+                let (event, tooltip) = if self.data.campfire.joined() {
+                    (crate::campfire::Event::Open, "Open campfire")
+                } else {
+                    (crate::campfire::Event::Join, "Join campfire")
+                };
+                let chip = egui::Button::new(
+                    RichText::new("Campfire · active")
+                        .monospace()
+                        .size(10.5)
+                        .color(crate::console_style::ACCENT),
+                )
+                .fill(crate::console_style::SELECTION)
+                .stroke(egui::Stroke::new(1., crate::console_style::EDGE));
+                if ui.add(chip).on_hover_text(tooltip).clicked() {
+                    actions.push(Action::Campfire(event));
+                }
+            }
             if !parked.is_empty() {
                 let chip = egui::Button::new(
                     RichText::new(format!("Parked ({})", parked.len()))

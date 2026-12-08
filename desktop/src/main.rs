@@ -1940,14 +1940,6 @@ impl eframe::App for Desktop {
             });
         }
         let mut actions = vec![];
-        if self.data.campfire.active() {
-            egui::Panel::top("campfire-available").show(ui, |ui| {
-                let joined = self.data.campfire.joined();
-                if ui.button(if joined { "Campfire" } else { "Join campfire" }).clicked() {
-                    actions.push(Action::Campfire(if joined { campfire::Event::Open } else { campfire::Event::Join }));
-                }
-            });
-        }
         self.grid_workspace(ui, &mut actions);
         for action in actions {
             self.action(action)

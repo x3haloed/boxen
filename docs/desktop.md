@@ -548,4 +548,4 @@ Boxen does not automatically inject text, pixels, or archive contents. See
 
 ## Campfire
 
-The [campfire](campfire.md) is an optional dockable scene with shared and participant scrollback. The command palette controls the mode and opens the scene. An active fire also offers a join button above the workspace.
+The [campfire](campfire.md) is an optional dockable scene with shared and participant scrollback. The command palette controls the mode and opens the scene. The workspace bar shows **Campfire · active** beside the other status controls. Clicking it joins the fire or opens the scene if you already joined.
