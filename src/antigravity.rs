@@ -22,6 +22,9 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 pub const UNAVAILABLE: &str = "Antigravity is unavailable on the executing machine";
 
 pub fn executable(configured: &str, account: Option<&Execution>) -> Option<PathBuf> {
+    if configured.is_empty() {
+        return None;
+    }
     if configured != "auto" {
         return Some(configured.into());
     }

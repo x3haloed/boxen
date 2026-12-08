@@ -2,9 +2,8 @@
 """Paired daemon native-media verification. --live spends real OpenRouter credit.
 Live fixtures need Pillow, ffmpeg and macOS say; daemon has no such dependencies.
 """
-import os
-import argparse, base64, hashlib, http.server, json, pathlib, secrets, socket
-import subprocess, tempfile, threading, urllib.request, shutil
+import argparse, base64, hashlib, http.server, json, os, pathlib, secrets, shutil, subprocess, threading
+from smoke_helpers import DaemonCluster
 
 parser=argparse.ArgumentParser(description=__doc__)
 parser.add_argument('binary',nargs='?',default='target/release/boxen')
@@ -13,7 +12,6 @@ parser.add_argument('--report',type=pathlib.Path)
 parser.add_argument('--case',action='append',nargs=2,metavar=('MODEL','MODALITY'))
 parser.add_argument('--model',action='append',help='Override live model matrix with an all-modality model')
 args=parser.parse_args()
-binary=pathlib.Path(args.binary).resolve();command=(['/bin/bash'] if binary.suffix=='.com' else [])+[str(binary)]
 observed=[]
 def frame(delta=None,finish=None):return {'choices':[{'index':0,'delta':delta or {},'finish_reason':finish}]}
 class Provider(http.server.BaseHTTPRequestHandler):
@@ -32,8 +30,6 @@ class Provider(http.server.BaseHTTPRequestHandler):
         self.wfile.write(b'data: [DONE]\n\n')
 provider=http.server.ThreadingHTTPServer(('127.0.0.1',0),Provider)
 threading.Thread(target=provider.serve_forever,daemon=True).start()
-def port():
-    with socket.socket() as s:s.bind(('127.0.0.1',0));return s.getsockname()[1]
 def pdf(text):
     stream=f'BT /F1 24 Tf 40 140 Td ({text}) Tj ET'.encode()
     objects=[b'<< /Type /Catalog /Pages 2 0 R >>',b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>',b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 200] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',b'<< /Length '+str(len(stream)).encode()+b' >>\nstream\n'+stream+b'\nendstream']
@@ -41,33 +37,17 @@ def pdf(text):
     for i,o in enumerate(objects,1):offsets.append(len(out));out+=f'{i} 0 obj\n'.encode()+o+b'\nendobj\n'
     xref=len(out);out+=b'xref\n0 6\n0000000000 65535 f \n'+b''.join(f'{o:010} 00000 n \n'.encode() for o in offsets[1:]);return out+f'trailer << /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n'.encode()
 report=[]
-with tempfile.TemporaryDirectory(prefix='boxen-media-') as temp:
-    root=pathlib.Path(temp);data=[root/'a',root/'b'];peers=[port(),port()];uis=[port(),port()];processes=[];tokens=[]
-    def cli(i,*a):return subprocess.check_output(command+['--data-dir',str(data[i]),*a],text=True,timeout=10).strip()
-    keys=[cli(i,'identity') for i in range(2)]
-    for i in range(2):cli(i,'trust',keys[1-i],'Other')
-    def daemon(i):
-        options=['--openrouter-key-file',str(pathlib.Path.home()/'.boxen/credentials/openrouter.key')] if args.live else ['--openrouter-endpoint',f'http://127.0.0.1:{provider.server_port}/chat']
-        p=subprocess.Popen(command+['--data-dir',str(data[i]),'serve','--listen',f'127.0.0.1:{peers[i]}','--ui',f'127.0.0.1:{uis[i]}',*options],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True);processes.append(p)
-        lines=[p.stdout.readline() for _ in range(3)];assert 'Local controls:' in lines[-1],lines;return lines[-1].strip().split('#')[1]
-    def api(op,watch=False):
-        r=urllib.request.Request(f'http://127.0.0.1:{uis[0]}/api/'+('watch' if watch else 'operation'),data=json.dumps({'peer':keys[1],'address':f'127.0.0.1:{peers[1]}','request':op}).encode(),headers={'Authorization':'Bearer '+tokens[0],'Content-Type':'application/json'})
-        response=urllib.request.urlopen(r,timeout=160);return response if watch else json.load(response)
-    def execute(prompt,model='fixture',thread=None):
-        ident=secrets.token_hex(32);run=api({'op':'start','spec':{'id':ident,'thread_id':thread or ident,'backend':'openrouter','cwd':temp,'model':model,'prompt':prompt}});events=[]
-        with api({'id':ident,'after':0},True) as stream:
-            for line in stream:
-                batch=json.loads(line);assert 'error' not in batch,batch;events+=batch['events']
-                if batch['done']:return ident,events,batch['snapshot']
-        raise AssertionError('watch ended early')
-    def replay(ident):
-        events=[]
-        with api({'id':ident,'after':0},True) as stream:
-            for line in stream:
-                batch=json.loads(line);events+=batch['events']
-                if batch['done']:return events
-    try:
-        tokens=[daemon(i) for i in range(2)]
+options=['--openrouter-key-file',str(pathlib.Path.home()/'.boxen/credentials/openrouter.key')] if args.live else ['--openrouter-endpoint',f'http://127.0.0.1:{provider.server_port}/chat']
+try:
+    with DaemonCluster(args.binary,extra_args=options,prefix='boxen-media-') as cluster:
+        root=cluster.root;temp=str(root);data=cluster.dirs
+        def execute(prompt,model='fixture',thread=None):
+            ident=secrets.token_hex(32)
+            cluster.operation({'op':'start','spec':{'id':ident,'thread_id':thread or ident,'backend':'openrouter','cwd':temp,'model':model,'prompt':prompt}},timeout=160)
+            events,snapshot=cluster.collect(ident,timeout=160)
+            return ident,events,snapshot
+        def replay(ident):
+            return cluster.collect(ident,timeout=160)[0]
         marker='AMBER '+secrets.token_hex(3).upper()
         (root/'document.pdf').write_bytes(pdf(marker));(root/'text.txt').write_text(marker)
         if args.live:
@@ -108,6 +88,7 @@ with tempfile.TemporaryDirectory(prefix='boxen-media-') as temp:
                     assert replay(ident)==events
             assert all(r['status']=='completed' and r['read'] and r['perceived'] and all(t=='boxen_read' for t in r['tools']) for r in report), 'live matrix has failures; report preserves evidence'
         else:
+            native_runs=[]
             for filename,content,part in [('picture.png',b'\x89PNG\r\n\x1a\nfixture','image_url'),('sound.wav',b'RIFF1234WAVEfixture','input_audio'),('clip.mp4',b'0000ftypisomfixture','video_url'),('document.pdf',pdf(marker),'file'),('text.txt',marker.encode(),None)]:
                 (root/filename).write_bytes(content);ident,events,snapshot=execute(filename);assert snapshot['status']=='completed',snapshot
                 result=next(e['data']['result'] for e in events if e['kind']=='tool_result')
@@ -119,15 +100,21 @@ with tempfile.TemporaryDirectory(prefix='boxen-media-') as temp:
                     assert base64.b64decode(encoded)==content
                     if part=='file':assert wire['plugins']==[{'id':'file-parser','pdf':{'engine':'native'}}]
                     assert any('tool output' in p.get('text','') for p in parts)
-                    source=root/filename;source.unlink()
-                    # Restart executor and prove projected input comes from retained snapshots.
-                    processes[-1].kill();processes[-1].wait();tokens[1]=daemon(1)
+                    (root/filename).unlink()
+                    native_runs.append((ident,events,part,result['sha256']))
+                else:
                     assert replay(ident)==events
-                    _,_,follow=execute('FOLLOWUP',thread=ident);assert follow['status']=='completed'
-                    assert any(p.get('type')==part for m in observed[-1]['messages'] if isinstance(m['content'],list) for p in m['content'])
-                    snapshot_file=data[1]/'runs'/ident/'artifacts'/result['sha256'];assert os.name == 'nt' or snapshot_file.stat().st_mode & 0o777 == 0o600; snapshot_file.write_bytes(b'corrupt')
-                    _,bad,follow=execute('FOLLOWUP',thread=ident);assert follow['status']=='completed'
-                    assert any(e['kind']=='artifact_unavailable' for e in bad)
+            # Restart executor once and prove all 4 modalities project from retained snapshots.
+            cluster.restart(1,kill=True)
+            for ident,events,part,digest in native_runs:
+                assert replay(ident)==events
+                _,_,follow=execute('FOLLOWUP',thread=ident);assert follow['status']=='completed'
+                assert any(p.get('type')==part for m in observed[-1]['messages'] if isinstance(m['content'],list) for p in m['content'])
+                snapshot_file=data[1]/'runs'/ident/'artifacts'/digest
+                assert os.name == 'nt' or snapshot_file.stat().st_mode & 0o777 == 0o600
+                snapshot_file.write_bytes(b'corrupt')
+                _,bad,follow=execute('FOLLOWUP',thread=ident);assert follow['status']=='completed'
+                assert any(e['kind']=='artifact_unavailable' for e in bad)
                 assert replay(ident)==events
             # Nine distinct 2 MiB snapshots hit the enforced 16 MiB run quota.
             paths=[]
@@ -144,9 +131,6 @@ with tempfile.TemporaryDirectory(prefix='boxen-media-') as temp:
                 (root/name).write_bytes(content);_,events,_=execute(name)
                 assert next(e['data']['result'] for e in events if e['kind']=='tool_result')['ok']==False
             print(json.dumps({'ok':True,'native_parts':4,'text':True,'restart_replay':True,'source_independence':True,'corruption_recovery':True,'unknown_and_oversize_rejected':True,'run_quota_and_22MiB_request':True}))
-    finally:
-        if args.report:args.report.parent.mkdir(parents=True,exist_ok=True);args.report.write_text(json.dumps(report,indent=2)+'\n')
-        for p in processes:
-            if p.poll() is None:p.kill()
-            p.wait(timeout=5)
-        provider.shutdown()
+finally:
+    if args.report:args.report.parent.mkdir(parents=True,exist_ok=True);args.report.write_text(json.dumps(report,indent=2)+'\n')
+    provider.shutdown()

@@ -46,8 +46,7 @@ with tempfile.TemporaryDirectory(prefix='boxen-desktop-') as temporary:
         for i in range(2):
             runtime_flags = ['--codex', str(fake_codex())]
             runtime_flags += ['--claude', str(python_launcher('fake-claude.py')) if i == 1 else '']
-            if i == 1:
-                runtime_flags += ['--antigravity', str(python_launcher('fake-antigravity.py'))]
+            runtime_flags += ['--antigravity', str(python_launcher('fake-antigravity.py')) if i == 1 else '']
             env = {key: value for key, value in os.environ.items() if key != 'BOXEN_ANTIGRAVITY'}
             env['BOXEN_FIXTURE_MODEL_MACHINE'] = ('local', 'remote')[i]
             process=subprocess.Popen(command+['--data-dir',str(homes[i]),'serve','--listen',f'127.0.0.1:{ports[i]}','--ui',f'127.0.0.1:{controls[i]}',*runtime_flags],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,env=env)

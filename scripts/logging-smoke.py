@@ -1,49 +1,19 @@
 #!/usr/bin/env python3
 """Verify hot diagnostics through two real daemons and authenticated CLI streams."""
-from smoke_helpers import fake_codex, PipeLines
+from smoke_helpers import DaemonCluster, fake_codex, PipeLines
 import json
 import pathlib
 import secrets
-import socket
 import subprocess
-import sys
-import tempfile
 import time
 
-root = pathlib.Path(__file__).resolve().parent.parent
-binary = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else root / "target/release/boxen").resolve()
-command = (["/bin/bash"] if binary.suffix == ".com" else []) + [str(binary)]
-
-
-def port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
-with tempfile.TemporaryDirectory(prefix="boxen-logging-") as temporary:
-    directories = [str(pathlib.Path(temporary) / letter) for letter in "ab"]
+with DaemonCluster(extra_args=["--codex", str(fake_codex())], prefix="boxen-logging-") as cluster:
+    command = cluster.command
+    temporary = str(cluster.root)
+    directories = [str(d) for d in cluster.dirs]
+    peer_ports, ui_ports, keys = cluster.peers, cluster.uis, cluster.keys
     processes = []
-    peer_ports, ui_ports = [port(), port()], [port(), port()]
-
-    def cli(index, *args, check=True):
-        return subprocess.run(command + ["--data-dir", directories[index], *args],
-                              capture_output=True, text=True, check=check, timeout=15)
-
-    keys = [cli(i, "identity").stdout.strip() for i in range(2)]
-    cli(0, "trust", keys[1], "B")
-    cli(1, "trust", keys[0], "A")
-
-    def daemon(index):
-        process = subprocess.Popen(command + ["--data-dir", directories[index], "serve", "--listen",
-            f"127.0.0.1:{peer_ports[index]}", "--ui", f"127.0.0.1:{ui_ports[index]}",
-            "--codex", str(fake_codex())], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        processes.append(process)
-        lines = [process.stdout.readline().strip() for _ in range(3)]
-        assert "Local controls:" in lines[-1], lines
-        return process
-
-    a, b = daemon(0), daemon(1)
+    cli = cluster.cli
     address = f"127.0.0.1:{peer_ports[1]}"
 
     def remote(cmd, *args):
@@ -84,7 +54,7 @@ with tempfile.TemporaryDirectory(prefix="boxen-logging-") as temporary:
         assert record["target"] == "peer" and record["event"] == "message.received"
         assert record["context"]["peer_id"] == keys[0]
         assert secret not in json.dumps(record)
-        assert a.poll() is None and b.poll() is None
+        assert cluster.processes[0].poll() is None and cluster.processes[1].poll() is None
         print("PASS authenticated shell attach enables live filtered records and redacts credentials without restart", flush=True)
 
         before = status()["emitted"]
@@ -141,9 +111,7 @@ with tempfile.TemporaryDirectory(prefix="boxen-logging-") as temporary:
         print("PASS disconnected consumer is removed automatically", flush=True)
 
         remote("log-file", str(path2))
-        b.terminate()
-        b.wait(timeout=5)
-        b = daemon(1)
+        cluster.restart(1)
         assert status()["enabled"] is False
         print("PASS diagnostics reset to off after daemon restart", flush=True)
     finally:

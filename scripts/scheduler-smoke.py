@@ -1,86 +1,58 @@
 #!/usr/bin/env python3
 """Paired real daemons + controlled Codex: durable timing, contracts, recovery."""
 import hashlib
-from smoke_helpers import fake_codex, windows_cpu
 import json
-import pathlib
-import os
 import secrets
-import socket
-import subprocess
-import sys
-import tempfile
 import time
-import urllib.error
-import urllib.request
+from smoke_helpers import DaemonCluster, fake_codex, process_cpu
 
-ROOT=pathlib.Path(__file__).resolve().parent.parent
-BINARY=pathlib.Path(sys.argv[1] if len(sys.argv)>1 else ROOT/'target/release/boxen').resolve()
-COMMAND=(['/bin/bash'] if BINARY.suffix=='.com' else [])+[str(BINARY)]
-def port():
-    with socket.socket() as s:s.bind(('127.0.0.1',0));return s.getsockname()[1]
-def now():return int(time.time()*1000)
-with tempfile.TemporaryDirectory(prefix='boxen-schedules-') as temporary:
-    directory=pathlib.Path(temporary);data=[directory/'a',directory/'b'];peers=[port(),port()];uis=[port(),port()];processes=[]
-    def cli(i,*args):return subprocess.check_output(COMMAND+['--data-dir',str(data[i]),*args],text=True,timeout=15).strip()
-    keys=[cli(i,'identity') for i in range(2)]
-    for i in range(2):cli(i,'trust',keys[1-i],'Schedule fixture peer')
-    def daemon(i):
-        p=subprocess.Popen(COMMAND+['--data-dir',str(data[i]),'serve','--listen',f'127.0.0.1:{peers[i]}','--ui',f'127.0.0.1:{uis[i]}','--codex',str(fake_codex())],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
-        processes.append(p);lines=[p.stdout.readline() for _ in range(3)];assert 'Local controls:' in lines[-1],lines
-        return p,lines[-1].strip().split('#')[1]
-    p0,t0=daemon(0);p1,t1=daemon(1)
-    def api(request,watch=False,local_owner=False):
-        index=1 if local_owner else 0;token=t1 if local_owner else t0
-        r=urllib.request.Request(f'http://127.0.0.1:{uis[index]}/api/'+('watch' if watch else 'operation'),headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'},data=json.dumps({'peer':keys[1],'address':f'127.0.0.1:{peers[1]}','request':request}).encode())
-        response=urllib.request.urlopen(r,timeout=15);return response if watch else json.load(response)
-    def schedule(action,**args):return api({'op':'schedule','args':{'action':action,**args}})
-    def wait(job,predicate,seconds=10):
-        deadline=time.monotonic()+seconds
-        while time.monotonic()<deadline:
-            value=schedule('get',id=job['definition']['id'])
-            if predicate(value):return value
+def now(): return int(time.time() * 1000)
+
+with DaemonCluster(extra_args=['--codex', str(fake_codex())], prefix='boxen-schedules-', peer_label='Schedule fixture peer') as cluster:
+    directory = cluster.root
+    temporary = str(directory)
+    data, peers, keys = cluster.dirs, cluster.peers, cluster.keys
+    cli = cluster.cli_out
+
+    def api(request, watch=False, local_owner=False):
+        i = 1 if local_owner else 0
+        if watch:
+            return cluster.watch(request, i=i, target=1, address=f'127.0.0.1:{peers[1]}', timeout=15)
+        return cluster.operation(request, i=i, target=1, address=f'127.0.0.1:{peers[1]}', timeout=15)
+
+    def schedule(action, **args): return api({'op': 'schedule', 'args': {'action': action, **args}})
+    def wait(job, predicate, seconds=10):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            value = schedule('get', id=job['definition']['id'])
+            if predicate(value): return value
             time.sleep(.04)
-        raise AssertionError(('schedule timeout',value))
-    def collect(run,early=False):
-        events=[]
-        with api({'id':run['record']['spec']['id'],'after':0},True) as stream:
+        raise AssertionError(('schedule timeout', value))
+    def collect(run, early=False):
+        events = []
+        with api({'id': run['record']['spec']['id'], 'after': 0}, True) as stream:
             for line in stream:
-                b=json.loads(line);assert 'error' not in b,b;events+=b['events']
-                if early and any(e['kind']=='backend' and e['data'].get('method')=='item/commandExecution/outputDelta' for e in events):
-                    assert not b['done'];return events,b['snapshot']
-                if b['done']:return events,b['snapshot']
+                b = json.loads(line); assert 'error' not in b, b; events += b['events']
+                if early and any(e['kind'] == 'backend' and e['data'].get('method') == 'item/commandExecution/outputDelta' for e in events):
+                    assert not b['done']; return events, b['snapshot']
+                if b['done']: return events, b['snapshot']
         raise AssertionError('stream ended without completion')
-    def start(prompt,thread=None):
-        ident=secrets.token_hex(32)
-        return api({'op':'start','spec':{'id':ident,'thread_id':thread or ident,'backend':'codex','cwd':temporary,'model':'fixture','prompt':prompt}})
-    def definition(thread,prompt='Scheduled request',at=None,interval=None,resident=False):
-        return {'id':secrets.token_hex(32),'name':'Timing proof','target':{'type':'resident' if resident else 'thread','id':thread},'directions':prompt,'at_ms':at or now()+350,'interval_ms':interval}
-    def accepted(job):return wait(job,lambda j:j['last'] and j['last']['outcome']=='dispatched' and j['last'].get('origin',{}).get('revision')==job['revision'])
-    def run_for(job):return api({'op':'get','id':job['last']['run_id']})
-    def restart():
-        global p1,t1
-        if p1.poll() is None:p1.kill();p1.wait(timeout=5)
-        p1,t1=daemon(1)
-    def journal(job):return data[1]/'schedules'/(job['definition']['id']+'.jsonl')
-    def rejected(call):
-        try:call();raise AssertionError('operation was accepted unexpectedly')
-        except urllib.error.HTTPError as e:assert e.code==422
-    def cpu(pid):
-        if os.name == 'nt':
-            assert pid == p1.pid
-            return windows_cpu(p1)
-        path=pathlib.Path(f'/proc/{pid}/stat')
-        if path.exists():
-            parts=path.read_text().rsplit(')',1)[1].split();return (int(parts[11])+int(parts[12]))/os.sysconf('SC_CLK_TCK')
-        value=subprocess.check_output(['ps','-p',str(pid),'-o','time='],text=True).strip();total=0
-        for part in value.split(':'):total=total*60+float(part)
-        return total
+    def start(prompt, thread=None):
+        ident = secrets.token_hex(32)
+        return api({'op': 'start', 'spec': {'id': ident, 'thread_id': thread or ident, 'backend': 'codex', 'cwd': temporary, 'model': 'fixture', 'prompt': prompt}})
+    def definition(thread, prompt='Scheduled request', at=None, interval=None, resident=False):
+        return {'id': secrets.token_hex(32), 'name': 'Timing proof', 'target': {'type': 'resident' if resident else 'thread', 'id': thread}, 'directions': prompt, 'at_ms': at or now() + 350, 'interval_ms': interval}
+    def accepted(job): return wait(job, lambda j: j['last'] and j['last']['outcome'] == 'dispatched' and j['last'].get('origin', {}).get('revision') == job['revision'])
+    def run_for(job): return api({'op': 'get', 'id': job['last']['run_id']})
+    def restart(): cluster.restart(1, kill=True)
+    def journal(job): return data[1] / 'schedules' / (job['definition']['id'] + '.jsonl')
+    def rejected(call): cluster.rejected(call)
     def idle_cpu():
-        start=cpu(p1.pid);begin=time.monotonic();time.sleep(1.4);elapsed=time.monotonic()-begin;used=cpu(p1.pid)-start
-        assert used<elapsed*.08+.01,('daemon busy loop',used,elapsed)
-        print(json.dumps({'daemon_idle_cpu_seconds':used,'wall_seconds':round(elapsed,3)}),flush=True)
-    try:
+        proc = cluster.processes[1]
+        start_cpu = process_cpu(proc); begin = time.monotonic(); time.sleep(1.4); elapsed = time.monotonic() - begin; used = process_cpu(proc) - start_cpu
+        assert used < elapsed * .08 + .01, ('daemon busy loop', used, elapsed)
+        print(json.dumps({'daemon_idle_cpu_seconds': used, 'wall_seconds': round(elapsed, 3)}), flush=True)
+    if True:
         idle=api({'op':'resident_create','spec':{'id':secrets.token_hex(32),'name':'Idle timer target','cwd':temporary,'auto_activate':False}})
         schedule('create',spec=definition(idle['id'],at=now()+86400000,resident=True))
         idle_cpu()
@@ -155,10 +127,10 @@ with tempfile.TemporaryDirectory(prefix='boxen-schedules-') as temporary:
         scope=api({'op':'resident_activate','id':resident['id'],'activation_id':secrets.token_hex(32),'directions':'SCHEDULE_SCOPE:'+otherjob['definition']['id']});assert collect(scope)[1]['status']=='completed'
         print('PASS resident scheduling, queued mail/no-reply and empty activations, handoff provenance and identity scope',flush=True)
 
-        offline=schedule('create',spec=definition(thread,at=now()+1000));p1.kill();p1.wait(timeout=5);time.sleep(1.1);restart()
+        offline=schedule('create',spec=definition(thread,at=now()+1000));cluster.stop(1, kill=True);time.sleep(1.1);restart()
         offline=accepted(offline);collect(run_for(offline))
         # Simulate a crash after durable claim, before acceptance: no run exists.
-        reserved=schedule('create',spec=definition(thread,at=now()+1500));p1.kill();p1.wait(timeout=5)
+        reserved=schedule('create',spec=definition(thread,at=now()+1500));cluster.stop(1, kill=True)
         rows=[json.loads(l) for l in journal(reserved).read_text().splitlines()];event=rows[-1];state=event['state'];j=state['job'];seq=event['seq']+1
         origin={'schedule_id':j['definition']['id'],'revision':j['revision'],'due_at_ms':j['next_at_ms'],'dispatch_started_at_ms':now(),'coalesced_occurrences':0};j['claimed']=origin;j['last_seq']=seq
         with journal(reserved).open('a') as f:f.write(json.dumps({'seq':seq,'at':now(),'kind':'claimed','detail':{},'state':state})+'\n')
@@ -166,7 +138,7 @@ with tempfile.TemporaryDirectory(prefix='boxen-schedules-') as temporary:
         time.sleep(1.6);restart();reserved=accepted(reserved);assert reserved['last']['run_id']==expected;collect(run_for(reserved))
         # Rewind timing state to its committed claim, leaving accepted run evidence.
         accepted_job=schedule('create',spec=definition(thread,prompt='SLOW accepted occurrence'));accepted_job=accepted(accepted_job);old_id=accepted_job['last']['run_id']
-        p1.kill();p1.wait(timeout=5);lines=journal(accepted_job).read_text().splitlines();index=next(i for i,l in enumerate(lines) if json.loads(l)['kind']=='claimed');journal(accepted_job).write_text('\n'.join(lines[:index+1])+'\n')
+        cluster.stop(1, kill=True);lines=journal(accepted_job).read_text().splitlines();index=next(i for i,l in enumerate(lines) if json.loads(l)['kind']=='claimed');journal(accepted_job).write_text('\n'.join(lines[:index+1])+'\n')
         restart();recovered=accepted(accepted_job);assert recovered['last']['run_id']==old_id
         old=api({'op':'get','id':old_id});assert old['status']=='interrupted'
         fresh=start('New work after an uncertain scheduled run',thread);assert collect(fresh)[1]['status']=='completed'
@@ -186,6 +158,3 @@ with tempfile.TemporaryDirectory(prefix='boxen-schedules-') as temporary:
         assert len(second['jobs'])==2 and not ({j['definition']['id'] for j in first['jobs']} & {j['definition']['id'] for j in second['jobs']})
         assert all('directions' not in j['definition'] for j in first['jobs']+second['jobs'])
         print('PASS isolated storage failure/recovery, corrupt-schedule isolation, paged history and diagnostics-off execution',flush=True)
-    finally:
-        for p in processes:
-            if p.poll() is None:p.terminate();p.wait(timeout=5)

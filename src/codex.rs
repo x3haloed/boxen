@@ -209,6 +209,15 @@ fn read_lines(
     });
 }
 
+fn rpc_timeout() -> Duration {
+    std::env::var("BOXEN_CODEX_RPC_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|ms| (200..=60_000).contains(ms))
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_secs(60))
+}
+
 impl Rpc {
     fn write(&mut self, value: Value) -> Result<()> {
         let mut bytes = serde_json::to_vec(&value)?;
@@ -235,7 +244,7 @@ impl Rpc {
         if method == "config/read" {
             self.config_reply = Some(id);
         }
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + rpc_timeout();
         loop {
             if let Some(reply) = self.replies.remove(&id) {
                 if !reply["error"].is_null() {

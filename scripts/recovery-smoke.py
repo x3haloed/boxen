@@ -1,75 +1,34 @@
 #!/usr/bin/env python3
 """Test real daemons/transport/storage against a deterministic backend fixture."""
-from smoke_helpers import fake_codex, PipeLines
+from smoke_helpers import DaemonCluster, fake_codex, PipeLines
 import json
 import threading
-import os
-import pathlib
 import secrets
 import socket
 import subprocess
-import sys
-import tempfile
 import time
-import urllib.error
-import urllib.request
 
-root = pathlib.Path(__file__).resolve().parent.parent
-binary = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else root / "target/release/boxen").resolve()
-command = (["/bin/bash"] if binary.suffix == ".com" else []) + [str(binary)]
-fixture = fake_codex()
-
-
-def port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
-with tempfile.TemporaryDirectory(prefix="boxen-workloads-") as temporary:
-    directories = [str(pathlib.Path(temporary) / letter) for letter in "ab"]
-    processes, tokens = [], []
-    peers, uis = [port(), port()], [port(), port()]
-
-    def cli(i, *args):
-        return subprocess.check_output(command + ["--data-dir", directories[i], *args], text=True, timeout=10).strip()
-
-    def start_daemon(i):
-        process = subprocess.Popen(command + ["--data-dir", directories[i], "serve", "--listen", f"127.0.0.1:{peers[i]}",
-                                   "--ui", f"127.0.0.1:{uis[i]}", "--codex", str(fixture)], text=True,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        processes.append(process)
-        lines = [process.stdout.readline().strip() for _ in range(3)]
-        assert "Local controls:" in lines[-1], lines
-        return lines[-1].split("#")[1]
-
-    keys = [cli(i, "identity") for i in range(2)]
-    cli(0, "trust", keys[1], "B")
-    cli(1, "trust", keys[0], "A")
-    tokens = [start_daemon(i) for i in range(2)]
-    target = {"address": f"127.0.0.1:{peers[1]}", "peer": keys[1]}
+with DaemonCluster(extra_args=["--codex", str(fake_codex())], prefix="boxen-recovery-") as cluster:
+    command = cluster.command
+    temporary = str(cluster.root)
+    directories = [str(d) for d in cluster.dirs]
+    peers, uis, keys, tokens, processes = cluster.peers, cluster.uis, cluster.keys, cluster.tokens, cluster.processes
+    target = cluster.target(1)
+    start_daemon = cluster.start
 
     def request(operation, watch=False, i=0, destination=None):
-        req = urllib.request.Request(f"http://127.0.0.1:{uis[i]}/api/" + ("watch" if watch else "operation"),
-            headers={"Authorization": "Bearer " + tokens[i], "Content-Type": "application/json"},
-            data=json.dumps({**(destination or target), "request": operation}).encode())
-        response = urllib.request.urlopen(req, timeout=10)
-        return response if watch else json.load(response)
+        dest = destination or target
+        t = 1 if dest["peer"] == keys[1] else 0
+        if watch:
+            return cluster.watch(operation, i=i, target=t, address=dest["address"], timeout=10)
+        return cluster.operation(operation, i=i, target=t, address=dest["address"], timeout=10)
 
     def spec(prompt, thread=None):
         ident = secrets.token_hex(32)
         return {"id": ident, "thread_id": thread or ident, "backend": "codex", "cwd": temporary, "model": "fixture", "prompt": prompt}
 
     def collect(ident, after=0):
-        events = []
-        with request({"id": ident, "after": after}, watch=True) as stream:
-            for line in stream:
-                batch = json.loads(line)
-                assert "error" not in batch, batch
-                events.extend(batch["events"])
-                if batch["done"]:
-                    return events, batch["snapshot"]
-        raise AssertionError("stream ended without a terminal state")
+        return cluster.collect(ident, after=after, timeout=10)
 
     class Gate:
         """An actual TCP partition: close existing sockets and refuse new ones."""
@@ -235,6 +194,6 @@ with tempfile.TemporaryDirectory(prefix="boxen-workloads-") as temporary:
         print("PASS shared operator snapshot lookup retains original ownership")
     finally:
         gate.partition();gate.listener.close()
-        for process in watchers + processes:
+        for process in watchers:
             if process.poll() is None: process.terminate()
             process.wait(timeout=5)

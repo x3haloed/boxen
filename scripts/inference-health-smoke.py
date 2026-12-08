@@ -1,22 +1,13 @@
 #!/usr/bin/env python3
 """Paired daemons, retained inference incidents, payment cooldown, and continuation."""
 import http.server
-from smoke_helpers import fake_codex
-from smoke_helpers import python_shell
 import json
-import pathlib
+import os
 import secrets
 import socket
-import subprocess
-import sys
-import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
-ROOT=pathlib.Path(__file__).resolve().parent.parent
-BINARY=pathlib.Path(sys.argv[1] if len(sys.argv)>1 else ROOT/'target/release/boxen').resolve()
-COMMAND=(['/bin/bash'] if BINARY.suffix=='.com' else [])+[str(BINARY)]
+from smoke_helpers import DaemonCluster, python_shell, until
 observed=[];mode='payment'
 class Provider(http.server.BaseHTTPRequestHandler):
  def log_message(self,*args):pass
@@ -40,28 +31,19 @@ class Provider(http.server.BaseHTTPRequestHandler):
    emit({'tool_calls':[{'index':0,'id':'effect-once','type':'function','function':{'name':'boxen_shell','arguments':json.dumps({'command':python_shell("from pathlib import Path; p=Path('effect.txt'); p.open('a').write('x')")})}}]});emit({},'tool_calls')
   else:emit({'content':'PRIVATE_RESUMED'});emit({},'stop')
   self.wfile.write(b'data: [DONE]\n\n');self.wfile.flush()
-def port():
- with socket.socket() as s:s.bind(('127.0.0.1',0));return s.getsockname()[1]
-with tempfile.TemporaryDirectory(prefix='boxen-inference-health-') as temp:
- base=pathlib.Path(temp);homes=[base/'a',base/'b'];peers=[port(),port()];uis=[port(),port()];processes=[None,None];tokens=[None,None]
- provider=http.server.ThreadingHTTPServer(('127.0.0.1',0),Provider);threading.Thread(target=provider.serve_forever,daemon=True).start()
- def cli(i,*args):return subprocess.check_output(COMMAND+['--data-dir',str(homes[i]),*args],text=True,timeout=20).strip()
- keys=[cli(i,'identity') for i in range(2)]
- for i in range(2):cli(i,'trust',keys[1-i],'Transcript test peer')
- def daemon(i, endpoint_port=None):
-  endpoint_port=provider.server_port if endpoint_port is None else endpoint_port
-  p=subprocess.Popen(COMMAND+['--data-dir',str(homes[i]),'serve','--listen',f'127.0.0.1:{peers[i]}','--ui',f'127.0.0.1:{uis[i]}','--codex',str(fake_codex()),'--openrouter-endpoint',f'http://127.0.0.1:{endpoint_port}/chat'],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True)
-  processes[i]=p;lines=[p.stdout.readline() for _ in range(3)];assert 'Local controls:' in lines[-1];tokens[i]=lines[-1].strip().split('#')[1]
- def api(request,i=0):
-  r=urllib.request.Request(f'http://127.0.0.1:{uis[i]}/api/operation',headers={'Authorization':'Bearer '+tokens[i],'Content-Type':'application/json'},data=json.dumps({'peer':keys[1],'address':f'127.0.0.1:{peers[1]}','request':request}).encode());return json.load(urllib.request.urlopen(r,timeout=20))
- def reject(fn):
-  try:fn()
-  except urllib.error.HTTPError as e:assert e.code==422;return
-  raise AssertionError('operation was not rejected')
- def create(backend='openrouter',auto_activate=False):
-  return api({'op':'resident_create','spec':{'id':secrets.token_hex(32),'name':'Text import fixture','backend':backend,'cwd':temp,'model':'current-model','identity':'A small exact identity.','auto_activate':auto_activate}})
- try:
-  daemon(0);daemon(1)
+provider=http.server.ThreadingHTTPServer(('127.0.0.1',0),Provider);threading.Thread(target=provider.serve_forever,daemon=True).start()
+env={**os.environ,'BOXEN_PAYMENT_COOLDOWN_MS':'6000'}
+try:
+ with DaemonCluster(extra_args=['--openrouter-endpoint',f'http://127.0.0.1:{provider.server_port}/chat'],env=env,prefix='boxen-inference-health-') as cluster:
+  base=cluster.root;temp=str(base);homes=cluster.dirs;peers=cluster.peers;keys=cluster.keys
+  def cli(i,*args):return cluster.cli_out(i,*args)
+  def daemon(i,endpoint_port=None):
+   endpoint_port=provider.server_port if endpoint_port is None else endpoint_port
+   cluster.restart(i,extra_args=['--openrouter-endpoint',f'http://127.0.0.1:{endpoint_port}/chat'])
+  def api(request,i=0):return cluster.operation(request,i=i,target=1,address=f'127.0.0.1:{peers[1]}')
+  def reject(fn):cluster.rejected(fn)
+  def create(backend='openrouter',auto_activate=False):
+   return api({'op':'resident_create','spec':{'id':secrets.token_hex(32),'name':'Health fixture','backend':backend,'cwd':temp,'model':'current-model','identity':'A small exact identity.','auto_activate':auto_activate}})
   resident=create();rid=resident['id']
   def wait(snapshot,seconds=20):
    ident=snapshot['record']['spec']['id'];deadline=time.monotonic()+seconds
@@ -81,7 +63,7 @@ with tempfile.TemporaryDirectory(prefix='boxen-inference-health-') as temp:
   assert api(request)==second and api(request,1)==second
   h=health();assert len(h)==1 and h[0]['count']==2 and h[0]['first_at']<=h[0]['last_at'] and h[0]['active']
   reject(lambda:api(request|{'id':secrets.token_hex(32)}))
-  processes[1].terminate();processes[1].wait(timeout=10);daemon(1)
+  daemon(1)
   assert health()==h and api(request)==second
   assert h[0]['automatic_cooldown_until_ms']>time.time_ns()//1_000_000
   mode='effect_then_payment'
@@ -108,13 +90,6 @@ with tempfile.TemporaryDirectory(prefix='boxen-inference-health-') as temp:
   auto=create(auto_activate=True)['id']
   def runs(thread):
    return [r for r in api({'op':'list'}) if r['record']['spec']['thread_id']==thread]
-  def until(check,seconds=15):
-   deadline=time.monotonic()+seconds
-   while time.monotonic()<deadline:
-    result=check()
-    if result:return result
-    time.sleep(.1)
-   raise AssertionError('Condition did not become true before deadline')
   def mail(thread,body):
    return api({'op':'mailbox_send','client_id':keys[0],'message':
     {'id':secrets.token_hex(32),'to':{'type':'resident','id':thread},
@@ -155,7 +130,7 @@ with tempfile.TemporaryDirectory(prefix='boxen-inference-health-') as temp:
   def subscription():return event('subscription',id=subscription_id)
   until(lambda:subscription()['cutoff']==1)
   assert subscription()['cursor']==0 and len(runs(auto))==2
-  processes[1].terminate();processes[1].wait(timeout=10);daemon(1)
+  daemon(1)
   assert payment()['automatic_cooldown_until_ms']==cooldown
   assert len(runs(auto))==2 and all(inbox(auto)[mid]['delivery']=='queued' for mid in pending)
   mode='success'
@@ -165,7 +140,7 @@ with tempfile.TemporaryDirectory(prefix='boxen-inference-health-') as temp:
   assert now_ms()<cooldown and len(runs(auto))==2
   before=len(observed)
   recovered=until(lambda:next((r for r in runs(auto) if r['record'].get('scheduled')),None),
-                  seconds=75)
+                  seconds=20)
   assert wait(recovered)['status']=='completed'
   assert recovered['record']['mailbox']['message_ids']==pending
   assert 'recover-once' in json.dumps(recovered['record']['observations'])
@@ -196,16 +171,10 @@ with tempfile.TemporaryDirectory(prefix='boxen-inference-health-') as temp:
    assert_failure({(stage,code)},200)
   with socket.socket() as refused:
    refused.bind(('127.0.0.1',0))
-   processes[1].terminate();processes[1].wait(timeout=10);daemon(1,refused.getsockname()[1])
+   daemon(1,refused.getsockname()[1])
    # A platform connector can exhaust its address budget after a refusal.
    assert_failure({('connection','connect_failed'),('timeout','connect_timeout')},None)
   print('PASS credential-free runtime failure evidence distinguishes connection, HTTP, headers, framing, stream termination and projection')
   print('PASS payment classification, shared operator access, bounded/coalesced projection, restart, exact-ID continuation and stale rejection; successful resolution; source-qualified next-input notice; completed tools not replayed; CLI and ordinary request/response recovery')
- finally:
-  provider.shutdown();provider.server_close()
-  for p in processes:
-   if p and p.poll() is None:p.terminate()
-  for p in processes:
-   if p:
-    try:p.wait(timeout=5)
-    except subprocess.TimeoutExpired:p.kill();p.wait()
+finally:
+ provider.shutdown();provider.server_close()

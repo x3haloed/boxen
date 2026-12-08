@@ -5,7 +5,7 @@ The provider is deterministic test evidence, not a claim about model recall.
 """
 import hashlib
 import http.server
-from smoke_helpers import python_shell
+from smoke_helpers import DaemonCluster, python_shell
 import json
 import pathlib
 import secrets
@@ -114,45 +114,19 @@ class Provider(http.server.BaseHTTPRequestHandler):
             pass
 
 
-def port():
-    with socket.socket() as sock:
-        sock.bind(('127.0.0.1', 0))
-        return sock.getsockname()[1]
-
-
 provider = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Provider)
 threading.Thread(target=provider.serve_forever, daemon=True).start()
-with tempfile.TemporaryDirectory(prefix='boxen-compaction-') as temporary:
-    directory = pathlib.Path(temporary)
-    data = [directory / 'a', directory / 'b']
-    peers = [port(), port()]
-    uis = [port(), port()]
-    processes = []
-
-    def cli(i, *args):
-        return subprocess.check_output(COMMAND + ['--data-dir', str(data[i]), *args], text=True, timeout=10).strip()
-
-    keys = [cli(i, 'identity') for i in range(2)]
-    for i in range(2):
-        cli(i, 'trust', keys[1 - i], 'Compaction peer')
-
-    def daemon(i):
-        p = subprocess.Popen(COMMAND + ['--data-dir', str(data[i]), 'serve', '--listen', f'127.0.0.1:{peers[i]}',
-                                       '--ui', f'127.0.0.1:{uis[i]}', '--openrouter-endpoint', f'http://127.0.0.1:{provider.server_port}/chat'],
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        processes.append(p)
-        lines = [p.stdout.readline() for _ in range(3)]
-        assert 'Local controls:' in lines[-1], lines
-        return lines[-1].strip().split('#')[1]
-
-    tokens = [daemon(i) for i in range(2)]
+try:
+  with DaemonCluster(extra_args=['--openrouter-endpoint', f'http://127.0.0.1:{provider.server_port}/chat'], prefix='boxen-compaction-', peer_label='Compaction peer') as cluster:
+    directory = cluster.root
+    temporary = str(directory)
+    data, peers, uis, keys, tokens = cluster.dirs, cluster.peers, cluster.uis, cluster.keys, cluster.tokens
+    cli = cluster.cli_out
 
     def api(request, watch=False):
-        req = urllib.request.Request(f'http://127.0.0.1:{uis[0]}/api/' + ('watch' if watch else 'operation'),
-                                     headers={'Authorization': 'Bearer ' + tokens[0], 'Content-Type': 'application/json'},
-                                     data=json.dumps({'peer': keys[1], 'address': f'127.0.0.1:{peers[1]}', 'request': request}).encode())
-        response = urllib.request.urlopen(req, timeout=20)
-        return response if watch else json.load(response)
+        if watch:
+            return cluster.watch(request, i=0, target=1, address=f'127.0.0.1:{peers[1]}', timeout=20)
+        return cluster.operation(request, i=0, target=1, address=f'127.0.0.1:{peers[1]}', timeout=20)
 
     def start(prompt, thread=None, mode=None, model='fixture'):
         ident = secrets.token_hex(32)
@@ -162,17 +136,7 @@ with tempfile.TemporaryDirectory(prefix='boxen-compaction-') as temporary:
         return api({'op': 'start', 'spec': spec})
 
     def collect(run, until=None):
-        events = []
-        with api({'id': run['record']['spec']['id'], 'after': 0}, True) as stream:
-            for line in stream:
-                batch = json.loads(line)
-                assert 'error' not in batch, batch
-                events.extend(batch['events'])
-                if until and any(e['kind'] == until for e in events):
-                    return events, batch['snapshot']
-                if batch['done']:
-                    return events, batch['snapshot']
-        raise AssertionError('watch ended without completion')
+        return cluster.collect(run['record']['spec']['id'], until_kind=until, timeout=20)
 
     def ctx(thread, action, **fields):
         return api({'op': 'context', 'thread_id': thread, 'args': {'action': action, **fields}})
@@ -182,7 +146,7 @@ with tempfile.TemporaryDirectory(prefix='boxen-compaction-') as temporary:
         assert done['status'] == 'completed', (done, events[-5:])
         return events
 
-    try:
+    if True:
         (directory/'verified-memory.txt').write_text('file-memory λ\n'*2000)
         resident_id=secrets.token_hex(32)
         api({'op':'resident_create','spec':{'id':resident_id,'name':'Fixture resident','cwd':temporary,'model':'file-continuity','backend':'openrouter',
@@ -283,9 +247,7 @@ with tempfile.TemporaryDirectory(prefix='boxen-compaction-') as temporary:
             finish(start('filler ' * 900, effect_thread))
         assert any(e['kind'] == 'context_boundary' and e['data']['masked'] for e in effect_events)
         assert (directory / 'effect.txt').read_text() == 'once'
-        processes[1].kill()
-        processes[1].wait(timeout=5)
-        tokens[1] = daemon(1)
+        cluster.restart(1, kill=True)
         assert api({'op':'resident_get','id':resident_id})['revision']==2
         assert ctx(resident_id,'status')['budget_usage']['configured_bytes']==32768
         assert ctx(thread, 'read', id=original['id'], limit=1)['entries'][0] == original
@@ -330,13 +292,5 @@ with tempfile.TemporaryDirectory(prefix='boxen-compaction-') as temporary:
                 assert not b['summary']
         assert not (directory / 'forbidden-summary.txt').exists()
         print('PASS empty/truncated/disconnected/call-bearing summary rejection, explicit degraded continuation and helper cancellation', flush=True)
-    finally:
-        for p in processes:
-            if p.poll() is None:
-                p.terminate()
-                try:
-                    p.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    p.kill()
-                    p.wait()
-        provider.shutdown()
+finally:
+    provider.shutdown()

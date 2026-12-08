@@ -168,8 +168,8 @@ with tempfile.TemporaryDirectory(prefix='boxen-runtime-') as temp:
     keys=[cli(i,'identity') for i in range(2)]
     for i in range(2):cli(i,'trust',keys[1-i],'Other')
     def daemon(i, fixture=True):
-        p=subprocess.Popen(command+['--data-dir',str(data[i]),'serve','--listen',f'127.0.0.1:{peers[i]}','--ui',f'127.0.0.1:{uis[i]}',
-            '--codex',str(fake_codex())]+(['--openrouter-endpoint',f'http://127.0.0.1:{provider.server_port}/chat'] if fixture else []),stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        p=subprocess.Popen(command+['--data-dir',str(data[i]),'serve','--listen',f'127.0.0.1:{peers[i]}','--ui',f'127.0.0.1:{uis[i]}']
+            +(['--openrouter-endpoint',f'http://127.0.0.1:{provider.server_port}/chat'] if fixture else []),stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
         processes.append(p);lines=[p.stdout.readline() for _ in range(3)];assert 'Local controls:' in lines[-1],lines
         return lines[-1].strip().split('#')[1]
     tokens=[daemon(i) for i in range(2)]

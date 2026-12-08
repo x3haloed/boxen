@@ -2,65 +2,39 @@
 """Versioned definitions, independent real resident activations and manual propagation."""
 import concurrent.futures
 import json
-import os
-import pathlib
 import secrets
 import shutil
-import socket
-import subprocess
-import sys
-import tempfile
 import time
-import urllib.error
-import urllib.request
+from smoke_helpers import DaemonCluster, fake_codex
 
-ROOT=pathlib.Path(__file__).resolve().parent.parent
-BINARY=pathlib.Path(sys.argv[1] if len(sys.argv)>1 else ROOT/'target/release/boxen').resolve()
-COMMAND=(['/bin/bash'] if BINARY.suffix=='.com' else [])+[str(BINARY)]
-def port():
-    with socket.socket() as s:s.bind(('127.0.0.1',0));return s.getsockname()[1]
-with tempfile.TemporaryDirectory(prefix='boxen-resident-class-') as temp:
-    root=pathlib.Path(temp);homes=[root/'a',root/'b'];processes=[];peers=[port(),port()];uis=[port(),port()]
-    fixture=ROOT/'tests/fake-codex.py'
-    if os.name=='nt':
-        wrapper=root/'fake-codex.cmd'
-        wrapper.write_text('@echo off\n"'+sys.executable+'" "'+str(fixture)+'" %*\n')
-        fixture=wrapper
-    else:fixture.chmod(0o755)
-    def cli(i,*parts):return subprocess.check_output(COMMAND+['--data-dir',str(homes[i]),*parts],text=True,timeout=15).strip()
-    keys=[cli(i,'identity') for i in range(2)]
-    for i in range(2):cli(i,'trust',keys[1-i],'Class fixture peer')
-    def daemon(i):
-        p=subprocess.Popen(COMMAND+['--data-dir',str(homes[i]),'serve','--listen',f'127.0.0.1:{peers[i]}','--ui',f'127.0.0.1:{uis[i]}','--codex',str(fixture)],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True)
-        processes.append(p);lines=[p.stdout.readline() for _ in range(3)];assert 'Local controls:' in lines[-1],lines
-        return p,lines[-1].strip().split('#')[1]
-    _,t0=daemon(0);remote,t1=daemon(1)
-    def api(request,foreign=False,local=False):
-        i=1 if foreign else 0;token=t1 if foreign else t0
-        r=urllib.request.Request(f'http://127.0.0.1:{uis[i]}/api/operation',headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'},data=json.dumps({'peer':keys[0] if local else keys[1],'address':'' if local else f'127.0.0.1:{peers[1]}','request':request}).encode())
-        return json.load(urllib.request.urlopen(r,timeout=15))
-    def classes(action,foreign=False,**args):return api({'op':'resident_definition','args':{'action':action,**args}},foreign)
-    def get(r):return api({'op':'resident_get','id':r})
-    def reject(call):
-        try:call()
-        except urllib.error.HTTPError as e:assert e.code==422,e.code;return
-        raise AssertionError('expected a rejected operation')
-    def activate(r,directions='RESIDENT_READ'):
-        run=api({'op':'resident_activate','id':r,'activation_id':secrets.token_hex(32),'directions':directions});assert run
-        ident=run['record']['spec']['id']
-        deadline=time.monotonic()+12
-        while time.monotonic()<deadline:
-            snapshot=api({'op':'get','id':ident})
-            if snapshot['status'] in ('completed','failed','interrupted','cancelled'):
-                assert snapshot['status']=='completed',snapshot;return snapshot
+with DaemonCluster(extra_args=['--codex', str(fake_codex())], prefix='boxen-resident-class-', peer_label='Class fixture peer') as cluster:
+    root = cluster.root
+    temp = str(root)
+    homes, peers, keys = cluster.dirs, cluster.peers, cluster.keys
+    def api(request, foreign=False, local=False):
+        i = 1 if foreign else 0
+        target = 0 if local else 1
+        address = '' if local else f'127.0.0.1:{peers[1]}'
+        return cluster.operation(request, i=i, target=target, address=address, timeout=15)
+    def classes(action, foreign=False, **args): return api({'op': 'resident_definition', 'args': {'action': action, **args}}, foreign)
+    def get(r): return api({'op': 'resident_get', 'id': r})
+    def reject(call): cluster.rejected(call)
+    def activate(r, directions='RESIDENT_READ'):
+        run = api({'op': 'resident_activate', 'id': r, 'activation_id': secrets.token_hex(32), 'directions': directions})
+        assert run
+        ident = run['record']['spec']['id']
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            snapshot = api({'op': 'get', 'id': ident})
+            if snapshot['status'] in ('completed', 'failed', 'interrupted', 'cancelled'):
+                assert snapshot['status'] == 'completed', snapshot
+                return snapshot
             time.sleep(.04)
         raise AssertionError('activation did not complete')
-    def patch(r,**values):return api({'op':'resident_update','id':r,'patch':{'expected_revision':get(r)['revision'],**values}})
-    def apply(r,version,fields,expected=None):return classes('apply',resident_id=r,definition_revision=version,fields=fields,expected_revision=expected if expected is not None else get(r)['revision'])
-    def restart():
-        global remote,t1
-        remote.kill();remote.wait(timeout=5);remote,t1=daemon(1)
-    try:
+    def patch(r, **values): return api({'op': 'resident_update', 'id': r, 'patch': {'expected_revision': get(r)['revision'], **values}})
+    def apply(r, version, fields, expected=None): return classes('apply', resident_id=r, definition_revision=version, fields=fields, expected_revision=expected if expected is not None else get(r)['revision'])
+    def restart(): cluster.restart(1, kill=True)
+    if True:
         log=root/'diagnostics.jsonl';api({'op':'log_file','path':str(log)})
         ident=secrets.token_hex(32);spec={'id':ident,'name':'Spec','identity':'CLASS_IDENTITY_ORIGINAL','memory':'CLASS_SEED_ORIGINAL','backend':'codex','cwd':temp,'model':'fixture','auto_activate':False}
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -152,9 +126,3 @@ with tempfile.TemporaryDirectory(prefix='boxen-resident-class-') as temp:
         text=log.read_text();assert 'resident_definition.created' in text and 'resident_definition.instantiated' in text and 'resident.definition_applied' in text
         assert 'CLASS_SEED_ORIGINAL' not in text and 'CLASS_IDENTITY_ORIGINAL' not in text
         print(json.dumps({'resident_classes':'passed','instances':3,'independent_memory_and_threads':True,'manual_field_application':True,'no_automatic_propagation':True,'immutable_revisions':True,'idempotent_creation':True,'runtime_pins':True,'quota_atomicity':True,'definition_failure_isolation':True,'backend':'controlled Codex fixture'}))
-    finally:
-        for process in processes:
-            if process.poll() is None:process.terminate()
-        for process in processes:
-            try:process.wait(timeout=5)
-            except subprocess.TimeoutExpired:process.kill();process.wait()

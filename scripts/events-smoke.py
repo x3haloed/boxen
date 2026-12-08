@@ -1,93 +1,68 @@
 #!/usr/bin/env python3
 """Real paired daemons, external adapter processes, bounded event delivery."""
 import hashlib
-from smoke_helpers import fake_codex, windows_cpu
 import json
-import pathlib
 import os
+import pathlib
 import secrets
-import socket
-import subprocess
 import sys
-import tempfile
 import time
-import urllib.error
-import urllib.request
+from smoke_helpers import DaemonCluster, fake_codex, process_cpu, until
 
-ROOT=pathlib.Path(__file__).resolve().parent.parent
-BINARY=pathlib.Path(sys.argv[1] if len(sys.argv)>1 else ROOT/'target/release/boxen').resolve()
-COMMAND=(['/bin/bash'] if BINARY.suffix=='.com' else [])+[str(BINARY)]
-def port():
-    with socket.socket() as s:s.bind(('127.0.0.1',0));return s.getsockname()[1]
-def now():return int(time.time()*1000)
-with tempfile.TemporaryDirectory(prefix='boxen-schedules-') as temporary:
-    directory=pathlib.Path(temporary);data=[directory/'a',directory/'b'];peers=[port(),port()];uis=[port(),port()];processes=[]
-    def cli(i,*args):return subprocess.check_output(COMMAND+['--data-dir',str(data[i]),*args],text=True,timeout=15).strip()
-    keys=[cli(i,'identity') for i in range(2)]
-    for i in range(2):cli(i,'trust',keys[1-i],'Schedule fixture peer')
-    def daemon(i):
-        p=subprocess.Popen(COMMAND+['--data-dir',str(data[i]),'serve','--listen',f'127.0.0.1:{peers[i]}','--ui',f'127.0.0.1:{uis[i]}','--codex',str(fake_codex())],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
-        processes.append(p);lines=[p.stdout.readline() for _ in range(3)];assert 'Local controls:' in lines[-1],lines
-        return p,lines[-1].strip().split('#')[1]
-    p0,t0=daemon(0);p1,t1=daemon(1)
-    def api(request,watch=False,local_owner=False):
-        index=1 if local_owner else 0;token=t1 if local_owner else t0
-        r=urllib.request.Request(f'http://127.0.0.1:{uis[index]}/api/'+('watch' if watch else 'operation'),headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'},data=json.dumps({'peer':keys[1],'address':f'127.0.0.1:{peers[1]}','request':request}).encode())
-        response=urllib.request.urlopen(r,timeout=15);return response if watch else json.load(response)
-    def schedule(action,**args):return api({'op':'schedule','args':{'action':action,**args}})
-    def wait(job,predicate,seconds=10):
-        deadline=time.monotonic()+seconds
-        while time.monotonic()<deadline:
-            value=schedule('get',id=job['definition']['id'])
-            if predicate(value):return value
-            time.sleep(.04)
-        raise AssertionError(('schedule timeout',value))
-    def collect(run,early=False):
-        events=[]
-        with api({'id':run['record']['spec']['id'],'after':0},True) as stream:
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+def now(): return int(time.time() * 1000)
+
+with DaemonCluster(extra_args=['--codex', str(fake_codex())], prefix='boxen-events-', peer_label='Events fixture peer') as cluster:
+    directory = cluster.root
+    temporary = str(directory)
+    data, peers, keys = cluster.dirs, cluster.peers, cluster.keys
+    cli = cluster.cli_out
+
+    def api(request, watch=False, local_owner=False):
+        i = 1 if local_owner else 0
+        if watch:
+            return cluster.watch(request, i=i, target=1, address=f'127.0.0.1:{peers[1]}', timeout=15)
+        return cluster.operation(request, i=i, target=1, address=f'127.0.0.1:{peers[1]}', timeout=15)
+
+    def collect(run, early=False):
+        events = []
+        with api({'id': run['record']['spec']['id'], 'after': 0}, True) as stream:
             for line in stream:
-                b=json.loads(line);assert 'error' not in b,b;events+=b['events']
-                if early and any(e['kind']=='backend' and e['data'].get('method')=='item/commandExecution/outputDelta' for e in events):
-                    assert not b['done'];return events,b['snapshot']
-                if b['done']:return events,b['snapshot']
+                b = json.loads(line)
+                assert 'error' not in b, b
+                events += b['events']
+                if early and any(e['kind'] == 'backend' and e['data'].get('method') == 'item/commandExecution/outputDelta' for e in events):
+                    assert not b['done']
+                    return events, b['snapshot']
+                if b['done']:
+                    return events, b['snapshot']
         raise AssertionError('stream ended without completion')
-    def start(prompt,thread=None):
-        ident=secrets.token_hex(32)
-        return api({'op':'start','spec':{'id':ident,'thread_id':thread or ident,'backend':'codex','cwd':temporary,'model':'fixture','prompt':prompt}})
-    def definition(thread,prompt='Scheduled request',at=None,interval=None,resident=False):
-        return {'id':secrets.token_hex(32),'name':'Timing proof','target':{'type':'resident' if resident else 'thread','id':thread},'directions':prompt,'at_ms':at or now()+350,'interval_ms':interval}
-    def accepted(job):return wait(job,lambda j:j['last'] and j['last']['outcome']=='dispatched' and j['last'].get('origin',{}).get('revision')==job['revision'])
-    def run_for(job):return api({'op':'get','id':job['last']['run_id']})
+
+    def start(prompt, thread=None):
+        ident = secrets.token_hex(32)
+        return api({'op': 'start', 'spec': {'id': ident, 'thread_id': thread or ident, 'backend': 'codex', 'cwd': temporary, 'model': 'fixture', 'prompt': prompt}})
+
     def restart():
-        global p1,t1
-        if p1.poll() is None:p1.kill();p1.wait(timeout=5)
-        p1,t1=daemon(1)
-    def journal(job):return data[1]/'schedules'/(job['definition']['id']+'.jsonl')
+        cluster.restart(1, kill=True)
+
     def rejected(call):
-        try:call();raise AssertionError('operation was accepted unexpectedly')
-        except urllib.error.HTTPError as e:assert e.code==422
-    def cpu(pid):
-        if os.name == 'nt':
-            assert pid == p1.pid
-            return windows_cpu(p1)
-        path=pathlib.Path(f'/proc/{pid}/stat')
-        if path.exists():
-            parts=path.read_text().rsplit(')',1)[1].split();return (int(parts[11])+int(parts[12]))/os.sysconf('SC_CLK_TCK')
-        value=subprocess.check_output(['ps','-p',str(pid),'-o','time='],text=True).strip();total=0
-        for part in value.split(':'):total=total*60+float(part)
-        return total
+        cluster.rejected(call)
+
     def idle_cpu():
-        start=cpu(p1.pid);begin=time.monotonic();time.sleep(1.4);elapsed=time.monotonic()-begin;used=cpu(p1.pid)-start
-        assert used<elapsed*.08+.01,('daemon busy loop',used,elapsed)
-        print(json.dumps({'daemon_idle_cpu_seconds':used,'wall_seconds':round(elapsed,3)}),flush=True)
-    def event(action,**args):return api({'op':'events','args':{'action':action,**args}})
-    def until(test,seconds=12):
-        deadline=time.monotonic()+seconds
-        while time.monotonic()<deadline:
-            value=test()
-            if value:return value
-            time.sleep(.05)
-        raise AssertionError('observation condition did not become true')
+        proc = cluster.processes[1]
+        start_cpu = process_cpu(proc)
+        begin = time.monotonic()
+        time.sleep(1.4)
+        elapsed = time.monotonic() - begin
+        used = process_cpu(proc) - start_cpu
+        assert used < elapsed * .08 + .01, ('daemon busy loop', used, elapsed)
+        print(json.dumps({'daemon_idle_cpu_seconds': used, 'wall_seconds': round(elapsed, 3)}), flush=True)
+
+    def event(action, **args):
+        return api({'op': 'events', 'args': {'action': action, **args}})
+
+    def schedule(action, **args):
+        return api({'op': 'schedule', 'args': {'action': action, **args}})
     def resident():return api({'op':'resident_create','spec':{'id':secrets.token_hex(32),'name':'Observation fixture','cwd':temporary,'auto_activate':False}})
     def source(command=None,mode='ordered',tools=None,interval=1000):
         spec={'id':secrets.token_hex(32),'name':'External source proof','cwd':temporary,'command':command or [],'interval_ms':interval,'mode':mode,'timeout_ms':1000,'tools':tools or []}
@@ -190,7 +165,7 @@ with tempfile.TemporaryDirectory(prefix='boxen-schedules-') as temporary:
         crash_sub=subscribe(effect,thread,kind='thread')
         crash=start('EVENT_CALL:'+json.dumps({'subscription_id':crash_sub['spec']['id'],'source_generation':1,'tool':'act','arguments':{}}),thread);assert tool_started(crash)
         until(lambda:action_control.with_suffix('.effect').read_text()=='3')
-        child_pid=int(action_control.with_suffix('.pid').read_text());p1.kill();p1.wait(timeout=5)
+        child_pid=int(action_control.with_suffix('.pid').read_text());cluster.stop(1, kill=True)
         # This deliberately uncooperative fixture outlives a killed daemon. Its
         # exact PID is private fixture output, so cleanup never targets a service.
         try:os.kill(child_pid,9)
@@ -213,5 +188,3 @@ with tempfile.TemporaryDirectory(prefix='boxen-schedules-') as temporary:
         print('PASS bounded internal timer history, isolated observation-store failure, idle CPU, no activation loop and repair/reload with diagnostics off',flush=True)
     finally:
         http.shutdown()
-        for p in processes:
-            if p.poll() is None:p.terminate();p.wait(timeout=5)

@@ -1,56 +1,15 @@
 #!/usr/bin/env python3
 """Exercise live computer/browser approval settings over the authenticated peer path."""
 import json
-import pathlib
 import secrets
-import socket
-import subprocess
-import sys
-import tempfile
 import time
-import urllib.request
+from smoke_helpers import DaemonCluster, fake_codex
 
-from smoke_helpers import fake_codex, PipeLines
-
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-binary = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / 'target/release/boxen').resolve()
-command = (['/bin/bash'] if binary.suffix == '.com' else []) + [str(binary)]
-
-
-def port():
-    with socket.socket() as sock:
-        sock.bind(('127.0.0.1', 0))
-        return sock.getsockname()[1]
-
-
-with tempfile.TemporaryDirectory(prefix='boxen-tool-approvals-') as directory:
-    homes = [pathlib.Path(directory) / str(index) for index in range(2)]
-    ports = [port(), port()]
-    controls = [port(), port()]
-    keys = []
-    processes = []
-    tokens = []
-    for home in homes:
-        keys.append(subprocess.check_output(command + ['--data-dir', str(home), 'identity'], text=True).strip())
-    for index, home in enumerate(homes):
-        subprocess.run(command + ['--data-dir', str(home), 'trust', keys[1-index], 'Fixture'], check=True, stdout=subprocess.DEVNULL)
-
-    def launch(index):
-        process = subprocess.Popen(command + ['--data-dir', str(homes[index]), 'serve',
-            '--listen', f'127.0.0.1:{ports[index]}', '--ui', f'127.0.0.1:{controls[index]}',
-            '--codex', str(fake_codex())], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        lines = PipeLines(process.stdout)
-        startup = [lines.get() for _ in range(3)]
-        assert 'Local controls:' in startup[-1], startup
-        return process, startup[-1].strip().split('#')[1]
+with DaemonCluster(extra_args=['--codex', str(fake_codex())], prefix='boxen-tool-approvals-', peer_label='Fixture') as cluster:
+    homes, keys = cluster.dirs, cluster.keys
 
     def operation(request):
-        body = {'peer': keys[1], 'address': f'127.0.0.1:{ports[1]}', 'request': request}
-        req = urllib.request.Request(f'http://127.0.0.1:{controls[0]}/api/operation',
-            headers={'Authorization': 'Bearer ' + tokens[0], 'Content-Type': 'application/json'},
-            data=json.dumps(body).encode())
-        with urllib.request.urlopen(req, timeout=8) as response:
-            return json.load(response)
+        return cluster.operation(request, timeout=8)
 
     def settings(**updates):
         return operation({'op': 'tool_approvals', 'args': {'action': 'set' if updates else 'get', **updates}})
@@ -78,11 +37,7 @@ with tempfile.TemporaryDirectory(prefix='boxen-tool-approvals-') as directory:
     def events(ident):
         return [json.loads(line) for line in (homes[1] / 'runs' / ident / 'events.jsonl').read_text().splitlines()]
 
-    try:
-        for index in range(2):
-            process, token = launch(index)
-            processes.append(process)
-            tokens.append(token)
+    if True:
         assert settings() == {'computer_use': True, 'browser_use': True}
         default = start([{'connector': 'computer-use'}, {'connector': 'browser-use'}])
         wait(default, 'completed')
@@ -129,9 +84,7 @@ with tempfile.TemporaryDirectory(prefix='boxen-tool-approvals-') as directory:
         assert not any(event['kind'] == 'tool_approval_decision' for event in events(other))
 
         settings(browser_use=False)
-        processes[1].terminate()
-        processes[1].wait(timeout=8)
-        processes[1], tokens[1] = launch(1)
+        cluster.restart(1)
         assert settings() == {'computer_use': True, 'browser_use': False}
         persisted = start([{'connector': 'browser-use'}])
         wait(persisted, 'waiting')
@@ -148,8 +101,3 @@ with tempfile.TemporaryDirectory(prefix='boxen-tool-approvals-') as directory:
         recovered = start([{'connector': 'computer-use'}])
         wait(recovered, 'completed')
         print('Default-on CU/browser approval, independent toggles, live updates, manual responses, replay, restart and invalid-setting recovery passed')
-    finally:
-        for process in processes:
-            if process.poll() is None:
-                process.terminate()
-                process.wait(timeout=8)

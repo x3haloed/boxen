@@ -14,11 +14,11 @@ model=sys.argv[3] if len(sys.argv)>3 else ('gpt-6-luna' if backend=='codex' else
 codex=sys.argv[4:5]
 def port():
     with socket.socket() as s:s.bind(('127.0.0.1',0));return s.getsockname()[1]
-with tempfile.TemporaryDirectory(prefix='boxen-scheduler-live-') as temporary:
+with tempfile.TemporaryDirectory(prefix='boxen-events-live-') as temporary:
     root=pathlib.Path(temporary);data=[root/'a',root/'b'];peers=[port(),port()];uis=[port(),port()];processes=[];tokens=[]
     def cli(i,*a):return subprocess.check_output(command+['--data-dir',str(data[i]),*a],text=True,timeout=15).strip()
     keys=[cli(i,'identity') for i in range(2)]
-    for i in range(2):cli(i,'trust',keys[1-i],'Live scheduling peer')
+    for i in range(2):cli(i,'trust',keys[1-i],'Live events peer')
     try:
         for i in range(2):
             p=subprocess.Popen(command+['--data-dir',str(data[i]),'serve','--listen',f'127.0.0.1:{peers[i]}','--ui',f'127.0.0.1:{uis[i]}','--openrouter-key-file',str(pathlib.Path.home()/'.boxen/credentials/openrouter.key')]+(['--codex',codex[0]] if codex else []),stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True);processes.append(p)
@@ -37,15 +37,6 @@ with tempfile.TemporaryDirectory(prefix='boxen-scheduler-live-') as temporary:
             raise AssertionError('stream closed early')
         def start(prompt,thread=None):
             ident=secrets.token_hex(32);return api({'op':'start','spec':{'id':ident,'thread_id':thread or ident,'backend':backend,'cwd':temporary,'model':model,'prompt':prompt}})
-        def wake(target,directions):
-            spec={'id':secrets.token_hex(32),'name':'Live one-time wake','target':target,'directions':directions,'at_ms':int(time.time()*1000)+700}
-            api({'op':'schedule','args':{'action':'create','spec':spec}})
-            deadline=time.monotonic()+30
-            while time.monotonic()<deadline:
-                job=api({'op':'schedule','args':{'action':'get','id':spec['id']}})
-                if job['last'] and job['last']['outcome']=='dispatched':return job,api({'op':'get','id':job['last']['run_id']})
-                time.sleep(.1)
-            raise AssertionError(('scheduled wake not accepted',job))
         project=pathlib.Path(__file__).resolve().parent.parent
         def event(action,**args):return api({'op':'events','args':{'action':action,**args}})
         seed=start('A disposable adapter integration test follows. A short acknowledgment is sufficient; no tool action is requested yet.')

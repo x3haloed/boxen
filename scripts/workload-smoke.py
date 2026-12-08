@@ -1,76 +1,40 @@
 #!/usr/bin/env python3
 """Test real daemons/transport/storage against a deterministic backend fixture."""
-from smoke_helpers import fake_codex
+from smoke_helpers import DaemonCluster, fake_codex
 import json
 import os
 import pathlib
 import secrets
-import socket
-import subprocess
 import sys
-import tempfile
 import time
 import urllib.error
-import urllib.request
 
-root = pathlib.Path(__file__).resolve().parent.parent
-binary = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else root / "target/release/boxen").resolve()
-command = (["/bin/bash"] if binary.suffix == ".com" else []) + [str(binary)]
 fixture = fake_codex()
+env = {**os.environ, "BOXEN_CODEX_RPC_TIMEOUT_MS": "1500"}
 
-
-def port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
-with tempfile.TemporaryDirectory(prefix="boxen-workloads-") as temporary:
-    directories = [str(pathlib.Path(temporary) / letter) for letter in "ab"]
-    processes, tokens = [], []
-    peers, uis = [port(), port()], [port(), port()]
-
-    def cli(i, *args):
-        return subprocess.check_output(command + ["--data-dir", directories[i], *args], text=True, timeout=10).strip()
+with DaemonCluster(extra_args=["--codex", str(fixture)], env=env, prefix="boxen-workloads-", peer_label="Peer") as cluster:
+    temporary = str(cluster.root)
+    directories = [str(d) for d in cluster.dirs]
+    peers, uis, keys, tokens, processes = cluster.peers, cluster.uis, cluster.keys, cluster.tokens, cluster.processes
+    target = cluster.target(1)
 
     def start_daemon(i, codex=fixture):
-        process = subprocess.Popen(command + ["--data-dir", directories[i], "serve", "--listen", f"127.0.0.1:{peers[i]}",
-                                   "--ui", f"127.0.0.1:{uis[i]}", "--codex", str(codex)], text=True,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        processes.append(process)
-        lines = [process.stdout.readline().strip() for _ in range(3)]
-        assert "Local controls:" in lines[-1], lines
-        return lines[-1].split("#")[1]
-
-    keys = [cli(i, "identity") for i in range(2)]
-    cli(0, "trust", keys[1], "B")
-    cli(1, "trust", keys[0], "A")
-    tokens = [start_daemon(i) for i in range(2)]
-    target = {"address": f"127.0.0.1:{peers[1]}", "peer": keys[1]}
+        return cluster.start(i, extra_args=["--codex", str(codex)])
 
     def request(operation, watch=False, i=0, destination=None):
-        req = urllib.request.Request(f"http://127.0.0.1:{uis[i]}/api/" + ("watch" if watch else "operation"),
-            headers={"Authorization": "Bearer " + tokens[i], "Content-Type": "application/json"},
-            data=json.dumps({**(destination or target), "request": operation}).encode())
-        response = urllib.request.urlopen(req, timeout=10)
-        return response if watch else json.load(response)
+        dest = destination or target
+        if watch:
+            return cluster.watch(operation, i=i, target=1 if dest["peer"] == keys[1] else 0, address=dest["address"], timeout=10)
+        return cluster.operation(operation, i=i, target=1 if dest["peer"] == keys[1] else 0, address=dest["address"], timeout=10)
 
     def spec(prompt, thread=None):
         ident = secrets.token_hex(32)
         return {"id": ident, "thread_id": thread or ident, "backend": "codex", "cwd": temporary, "model": "fixture", "prompt": prompt}
 
     def collect(ident, after=0):
-        events = []
-        with request({"id": ident, "after": after}, watch=True) as stream:
-            for line in stream:
-                batch = json.loads(line)
-                assert "error" not in batch, batch
-                events.extend(batch["events"])
-                if batch["done"]:
-                    return events, batch["snapshot"]
-        raise AssertionError("stream ended without a terminal state")
+        return cluster.collect(ident, after=after, timeout=10)
 
-    try:
+    if True:
         run = spec("SLOW LARGE")
         first = request({"op": "start", "spec": run})
         assert request({"op": "start", "spec": run})["record"] == first["record"]
@@ -293,14 +257,13 @@ with tempfile.TemporaryDirectory(prefix="boxen-workloads-") as temporary:
         startup=[e["data"] for e in events if e["kind"]=="backend_startup_phase"]
         assert [(row["phase"],row["outcome"]) for row in startup]==[
             ("discovery","completed"),("launch","completed"),("initialize","failed")]
-        assert startup[-1]["code"]=="timeout" and startup[-1]["elapsed_ms"]>=59000
+        assert startup[-1]["code"]=="timeout" and startup[-1]["elapsed_ms"]>=1400
         assert request({"op":"runtime_info","run_id":stalled["id"]})["startup"]==startup
 
-        processes[-1].terminate()
-        processes[-1].wait(timeout=5)
+        cluster.stop(1)
         # Exercise a direct spawn failure even on hosts with a login-session launcher.
         (pathlib.Path(directories[1])/"execution.json").write_text(json.dumps({"mode":"inherit"}))
-        tokens[1]=start_daemon(1,phase_dir/"missing-codex")
+        start_daemon(1,phase_dir/"missing-codex")
         assert request({"op":"runtime_info","run_id":stalled["id"]})["startup"]==startup
         missing=spec("Launch failure fixture")
         request({"op":"start","spec":missing})
@@ -310,9 +273,3 @@ with tempfile.TemporaryDirectory(prefix="boxen-workloads-") as temporary:
         assert [(row["phase"],row["outcome"],row["code"]) for row in startup]==[
             ("discovery","completed",None),("launch","failed","not_found")],startup
         print("PASS retained Codex phase durations distinguish a delayed handshake, initialize timeout, and process launch failure")
-
-    finally:
-        for process in processes:
-            if process.poll() is None:
-                process.terminate()
-            process.wait(timeout=5)

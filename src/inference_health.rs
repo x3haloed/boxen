@@ -119,6 +119,14 @@ pub(crate) fn context(runs: &[Arc<Run>]) -> Result<String> {
         json!(rows)
     ))
 }
+fn payment_cooldown_ms() -> u64 {
+    std::env::var("BOXEN_PAYMENT_COOLDOWN_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|ms| (500..=600_000).contains(ms))
+        .unwrap_or(60_000)
+}
+
 impl Jobs {
     pub(crate) fn payment_cooldown(
         &self,
@@ -129,14 +137,14 @@ impl Jobs {
         time: u64,
     ) -> Option<u64> {
         const WINDOW_MS: u64 = 10 * 60_000;
-        const COOLDOWN_MS: u64 = 60_000;
+        let cooldown_ms = payment_cooldown_ms();
         if !crate::runtime::is_inference(backend) {
             return None;
         }
         let mut latest = 0;
         let mut previous = 0;
         let mut completed = 0;
-        let cutoff = time.saturating_sub(WINDOW_MS + COOLDOWN_MS);
+        let cutoff = time.saturating_sub(WINDOW_MS + cooldown_ms);
         for run in self.thread_runs(thread) {
             let inner = run.inner.lock().unwrap();
             let record = &inner.snapshot.record;
@@ -163,7 +171,7 @@ impl Jobs {
                 }
             }
         }
-        let deadline = latest.saturating_add(COOLDOWN_MS);
+        let deadline = latest.saturating_add(cooldown_ms);
         (previous > completed && latest - previous <= WINDOW_MS && deadline > time)
             .then_some(deadline)
     }
