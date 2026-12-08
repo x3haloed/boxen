@@ -129,6 +129,10 @@ for line in sys.stdin:
         part('message_start', message={'usage': {
             'input_tokens': 31000, 'cache_creation_input_tokens': 3000, 'cache_read_input_tokens': 7000,
         }})
+    if prompt in ('ARRIVAL_FAIL_BEFORE_MODEL', 'ARRIVAL_RETRY', 'ARRIVAL_ALREADY_SEEN'):
+        assert ('Welcome to Boxen.' in context) == (prompt != 'ARRIVAL_ALREADY_SEEN')
+        if prompt == 'ARRIVAL_FAIL_BEFORE_MODEL':
+            sys.exit(3)
     if prompt in ('INTERRUPT', 'QUEUE_STEER'):
         continue
     if prompt == 'BROKEN':

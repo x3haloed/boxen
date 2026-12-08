@@ -419,6 +419,7 @@ impl Turn<'_> {
     fn stream_event(&mut self, event: &Value) -> Result<()> {
         let block = match event["type"].as_str() {
             Some("message_start") => {
+                self.run.record_managed_model_activity()?;
                 let usage = &event["message"]["usage"];
                 let input = usage["input_tokens"].as_u64().and_then(|input| {
                     ["cache_creation_input_tokens", "cache_read_input_tokens"]
@@ -694,7 +695,7 @@ pub fn execute(
         crate::agent_tools::daemon_tools(&jobs, private)
             .into_iter()
             .map(|tool| tool.name),
-    ) + &jobs.managed_context(&run, &record, &reconstruction, session)?;
+    )? + &jobs.managed_context(&run, &record, &reconstruction, session)?;
     run.record_start_events(&record)?;
     if run.cancellation_requested() {
         return Ok(RunOutcome::Cancelled(

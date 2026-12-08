@@ -331,6 +331,27 @@ with tempfile.TemporaryDirectory(prefix='boxen-claude-smoke-') as directory:
         assert finished['status'] == 'failed' and finished['backend_thread'] is None
         assert not any(event['kind'] in ('backend_session_rebuilt', 'backend_prompt_started') for event in replay)
 
+        retry_session = str(uuid.uuid4())
+        retry_thread = secrets.token_hex(32)
+        (project / (retry_session + '.jsonl')).write_text(json.dumps(
+            entry('retry-original', None, 'user', 'Imported arrival history') | {'sessionId':retry_session}) + '\n')
+        call({'op':'thread_import','spec':{'id':retry_thread,'backend':'claude',
+            'backend_thread_id':retry_session,'cwd':str(workspace)}})
+        (workspace / '.claude-fixture-session').write_text(retry_session)
+        no_model = start('ARRIVAL_FAIL_BEFORE_MODEL', thread=retry_thread)
+        rows, failed_arrival = collect(no_model['id'])
+        assert failed_arrival['status'] == 'interrupted'
+        assert any(event['kind'] == 'managed_arrival_offered' for event in rows)
+        assert not any(event['kind'] == 'managed_model_activity' for event in rows)
+        retry_arrival = start('ARRIVAL_RETRY', thread=retry_thread)
+        rows, delivered_arrival = collect(retry_arrival['id'])
+        assert delivered_arrival['status'] == 'completed'
+        assert any(event['kind'] == 'managed_arrival_offered' for event in rows)
+        later = start('ARRIVAL_ALREADY_SEEN', thread=retry_thread)
+        rows, settled = collect(later['id'])
+        assert settled['status'] == 'completed'
+        assert not any(event['kind'] == 'managed_arrival_offered' for event in rows)
+
         (workspace / '.claude-fixture-session').write_text(native)
         promotion = {'op':'resident_promote','spec':{'thread_id':ident,'name':'Promoted fixture',
             'identity':'Synthetic resident identity.','auto_activate':False}}

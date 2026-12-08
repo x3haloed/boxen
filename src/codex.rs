@@ -458,6 +458,19 @@ impl Rpc {
             return Ok(());
         }
         let item = &params["item"];
+        if matches!(
+            method,
+            "item/agentMessage/delta"
+                | "item/reasoning/textDelta"
+                | "item/reasoning/summaryTextDelta"
+        ) || (matches!(method, "item/started" | "item/completed")
+            && matches!(
+                item["type"].as_str(),
+                Some("agentMessage" | "reasoning" | "dynamicToolCall" | "mcpToolCall")
+            ))
+        {
+            self.run.record_managed_model_activity()?;
+        }
         match method {
             "turn/started" => {
                 if let Some(turn) = params["turn"]["id"].as_str() {
@@ -1010,7 +1023,7 @@ pub fn execute(
                 .as_object()
                 .into_iter()
                 .flat_map(|tools| tools.keys()),
-        );
+        )?;
         run.append(
             if promoted {
                 "resident_bridge_ready"

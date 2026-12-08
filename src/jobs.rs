@@ -1557,6 +1557,14 @@ impl Run {
         Ok(())
     }
 
+    pub(crate) fn record_managed_model_activity(&self) -> Result<()> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.journal.positions("managed_model_activity").is_empty() {
+            self.append_locked(&mut inner, "managed_model_activity", json!({}))?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn response_progress(
         &self,
         kind: &str,
@@ -2243,24 +2251,40 @@ impl Jobs {
         history: &History,
         connection: &str,
         tools: impl IntoIterator<Item = impl AsRef<str>>,
-    ) -> String {
-        let Some(previous) = history.runs.last() else {
-            return String::new();
-        };
-        let (source, retained) = {
+    ) -> Result<String> {
+        let mut imported_backend = None;
+        for previous in history.runs.iter().rev() {
             let inner = previous.inner.lock().unwrap();
             let record = &inner.snapshot.record;
-            if record.imported.is_none() {
-                return String::new();
+            if record.imported.is_some() {
+                imported_backend = Some(record.spec.backend.clone());
+                break;
             }
-            match record.spec.backend.as_str() {
-                "codex" => ("Codex", "The public turn history came along."),
-                "claude" => (
-                    "Claude Code",
-                    "The retained user and assistant text from the active branch came along.",
-                ),
-                _ => return String::new(),
+            let journal = &inner.journal;
+            if [
+                "managed_model_activity",
+                "backend_usage",
+                "assistant_delta",
+                "assistant_message",
+            ]
+            .into_iter()
+            .any(|kind| !journal.positions(kind).is_empty())
+            {
+                return Ok(String::new());
             }
+            for event in journal.read(journal.completed_items.iter().copied()) {
+                if assistant_text(&event?).is_some() {
+                    return Ok(String::new());
+                }
+            }
+        }
+        let (source, retained) = match imported_backend.as_deref() {
+            Some("codex") => ("Codex", "The public turn history came along."),
+            Some("claude") => (
+                "Claude Code",
+                "The retained user and assistant text from the active branch came along.",
+            ),
+            _ => return Ok(String::new()),
         };
         let label = self
             .network_state()
@@ -2280,10 +2304,11 @@ impl Jobs {
             || json!({"source":source,"machine":self.machine_id(),"tool_count":tools.len()}),
             || Value::Null,
         );
-        format!(
+        run.append("managed_arrival_offered", json!({"source":source}))?;
+        Ok(format!(
             "Welcome to Boxen. This conversation was imported from {source} and now runs here on {machine}. {retained} Tools from the previous app may be unavailable. Boxen tools for this run through {connection}: {}.\n",
             tools.join(", ")
-        )
+        ))
     }
 
     pub(crate) fn managed_context(
