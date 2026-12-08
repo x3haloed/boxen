@@ -51,10 +51,16 @@ pub(crate) enum Event {
     Send,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestKind {
+    Refresh,
+    Mutation,
+}
+
 #[derive(Default)]
 pub(crate) struct Campfire {
     status: Option<Status>,
-    inflight: bool,
+    inflight: Option<RequestKind>,
     due: Option<Instant>,
     error: Option<String>,
     operation_error: Option<String>,
@@ -77,6 +83,14 @@ impl Campfire {
 
     pub(crate) fn active(&self) -> bool {
         self.error.is_none() && self.room().is_some()
+    }
+
+    fn can_mutate(&self) -> bool {
+        self.inflight != Some(RequestKind::Mutation) && self.queued.is_none()
+    }
+
+    fn controls_available(&self) -> bool {
+        self.status.is_some() && self.error.is_none() && self.can_mutate()
     }
 
     fn room(&self) -> Option<&Room> {
@@ -104,6 +118,9 @@ impl Desktop {
 
     pub(crate) fn campfire_event(&mut self, event: Event) {
         let fire = &mut self.data.campfire;
+        if !matches!(event, Event::Open) && !fire.can_mutate() {
+            return;
+        }
         if matches!(event, Event::Open | Event::Join | Event::Toggle) {
             let workspace = &mut self.data.saved.workspace;
             let is_new = workspace.grid.as_ref().is_some_and(|grid| {
@@ -146,7 +163,7 @@ impl Desktop {
                 request
             }
         };
-        if fire.inflight && request["action"] != "status" {
+        if fire.inflight == Some(RequestKind::Refresh) && request["action"] != "status" {
             fire.queued = Some(request);
         } else {
             self.campfire_request(request);
@@ -155,7 +172,11 @@ impl Desktop {
 
     fn campfire_request(&mut self, mut args: Value) {
         let fire = &mut self.data.campfire;
-        let Some(client) = self.client.clone().filter(|_| self.ready && !fire.inflight) else {
+        let Some(client) = self
+            .client
+            .clone()
+            .filter(|_| self.ready && fire.inflight.is_none())
+        else {
             return;
         };
         if let Some(room) = fire.room() {
@@ -164,10 +185,14 @@ impl Desktop {
             }
             args["after"] = json!(room.next_after);
         }
-        fire.inflight = true;
+        let action = args["action"].as_str().unwrap_or("status").to_owned();
+        fire.inflight = Some(if action == "status" {
+            RequestKind::Refresh
+        } else {
+            RequestKind::Mutation
+        });
         fire.due = None;
         let publisher = self.bus.publisher();
-        let action = args["action"].as_str().unwrap_or("status").to_owned();
         std::thread::spawn(move || {
             let result = client.operation(&client.local(), json!({"op":"campfire","args":args}));
             publisher.send(Update::Campfire(action, result));
@@ -176,7 +201,7 @@ impl Desktop {
 
     pub(crate) fn campfire_received(&mut self, action: String, result: Result<Value, String>) {
         let fire = &mut self.data.campfire;
-        fire.inflight = false;
+        fire.inflight = None;
         match result
             .and_then(|value| serde_json::from_value::<Status>(value).map_err(|e| e.to_string()))
         {
@@ -243,11 +268,11 @@ impl Desktop {
 pub(crate) fn panel(ui: &mut egui::Ui, data: &mut Data, actions: &mut Vec<Action>) {
     let fire = &mut data.campfire;
     let enabled = fire.status.as_ref().is_some_and(|s| s.enabled);
-    let available = fire.status.is_some() && fire.error.is_none();
+    let available = fire.controls_available();
     ui.horizontal_wrapped(|ui| {
         if ui
             .add_enabled(
-                available && !fire.inflight,
+                available,
                 egui::Button::new(if enabled {
                     "Turn off campfire mode"
                 } else {
@@ -261,7 +286,7 @@ pub(crate) fn panel(ui: &mut egui::Ui, data: &mut Data, actions: &mut Vec<Action
         if enabled
             && ui
                 .add_enabled(
-                    available && !fire.inflight,
+                    available,
                     egui::Button::new(match fire.room() {
                         Some(room) if room.joined => "Leave",
                         Some(_) => "Join campfire",
@@ -285,7 +310,7 @@ pub(crate) fn panel(ui: &mut egui::Ui, data: &mut Data, actions: &mut Vec<Action
     let Some(room) = fire.status.as_ref().and_then(|status| status.room.as_ref()) else {
         ui.weak(if enabled {
             "The clearing is empty."
-        } else if fire.inflight {
+        } else if fire.status.is_none() && fire.inflight.is_some() {
             "Checking campfire mode…"
         } else {
             "Campfire mode is off."
@@ -358,7 +383,7 @@ pub(crate) fn panel(ui: &mut egui::Ui, data: &mut Data, actions: &mut Vec<Action
         );
         if ui
             .add_enabled(
-                available && !fire.inflight && (!fire.draft.is_empty() || fire.pending.is_some()),
+                available && (!fire.draft.is_empty() || fire.pending.is_some()),
                 egui::Button::new(if fire.pending.is_some() {
                     "Retry send"
                 } else {
@@ -635,4 +660,31 @@ fn scene<'a>(
     }
     ui.ctx().request_repaint_after(Duration::from_millis(55));
     picked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_refresh_keeps_campfire_controls_available() {
+        let mut fire = Campfire {
+            status: Some(Status {
+                enabled: true,
+                room: None,
+            }),
+            ..Default::default()
+        };
+        assert!(fire.controls_available());
+        fire.inflight = Some(RequestKind::Refresh);
+        assert!(fire.controls_available());
+
+        fire.queued = Some(json!({"action":"join"}));
+        assert!(!fire.controls_available());
+        fire.queued = None;
+        fire.inflight = Some(RequestKind::Mutation);
+        assert!(!fire.controls_available());
+        fire.inflight = None;
+        assert!(fire.controls_available());
+    }
 }

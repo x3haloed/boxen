@@ -1354,13 +1354,6 @@ impl Desktop {
                 ));
             }
         }
-        let query = self.query.to_lowercase();
-        let visible: Vec<_> = commands
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.0.to_lowercase().contains(&query))
-            .collect();
-        self.choice = self.choice.min(visible.len().saturating_sub(1));
         let mut picked = None;
         let mut entered = false;
         egui::Window::new("Command palette")
@@ -1375,19 +1368,29 @@ impl Desktop {
                         .hint_text("Search commands and threads…")
                         .desired_width(f32::INFINITY),
                 );
-                if self.palette_fresh {
+                let fresh = self.palette_fresh;
+                if fresh {
                     response.request_focus();
                     self.palette_fresh = false;
                 }
+                let query = self.query.to_lowercase();
+                let visible: Vec<_> = commands
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, command)| command.0.to_lowercase().contains(&query))
+                    .collect();
+                let previous_choice = self.choice;
                 if response.changed() {
-                    self.choice = 0
+                    self.choice = 0;
                 }
+                self.choice = self.choice.min(visible.len().saturating_sub(1));
                 if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
                     self.choice = (self.choice + 1).min(visible.len().saturating_sub(1));
                 }
                 if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
                     self.choice = self.choice.saturating_sub(1);
                 }
+                let reveal_choice = fresh || response.changed() || self.choice != previous_choice;
                 if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
                     if field::matches(&self.query) {
                         entered = true;
@@ -1400,8 +1403,8 @@ impl Desktop {
                     .show(ui, |ui| {
                         for (row, (index, (label, _))) in visible.iter().enumerate() {
                             let response = ui.selectable_label(row == self.choice, label);
-                            if row == self.choice {
-                                response.scroll_to_me(Some(egui::Align::Center));
+                            if reveal_choice && row == self.choice {
+                                response.scroll_to_me(None);
                             }
                             if response.clicked() {
                                 picked = Some(*index)
@@ -2027,6 +2030,52 @@ fn fixture_desktop(
         delivery_cursor: 0,
         ready: true,
         extra: None,
+    }
+}
+
+#[cfg(test)]
+mod palette_tests {
+    use super::*;
+
+    #[test]
+    fn idle_palette_leaves_a_fully_visible_list_unshaded() {
+        let ctx = egui::Context::default();
+        console_style::install(&ctx);
+        let mut desktop = fixture_desktop(
+            ctx.clone(),
+            Data::default(),
+            PathBuf::new(),
+            String::new(),
+            None,
+        );
+        desktop.open_palette();
+
+        // Start with the fixed command list, which fits without scrolling.
+        // A synthetic animation clock keeps the test independent of real repaint cadence.
+        for frame in 0..120 {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1100., 720.),
+                    )),
+                    time: Some(f64::from(frame) / 60.),
+                    ..Default::default()
+                },
+                |_| desktop.command_palette(&ctx),
+            );
+
+            if frame > 20 {
+                assert!(
+                    output.shapes.iter().all(|paint| !matches!(
+                        &paint.shape,
+                        egui::Shape::Mesh(mesh)
+                            if mesh.vertices.iter().any(|vertex| vertex.color == egui::Color32::TRANSPARENT)
+                    )),
+                    "the idle palette painted a scroll fade at frame {frame}"
+                );
+            }
+        }
     }
 }
 
