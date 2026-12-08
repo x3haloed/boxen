@@ -44,7 +44,7 @@ def answer(text):
 
 assert argument('--input-format') == 'stream-json'
 assert argument('--output-format') == 'stream-json'
-assert '--include-partial-messages' in sys.argv
+assert '--include-partial-messages' in sys.argv and '--replay-user-messages' in sys.argv
 stored = Path('.claude-fixture-session')
 resume = argument('--resume')
 session = resume or str(uuid.uuid4())
@@ -88,6 +88,14 @@ for line in sys.stdin:
         continue
 
     assert item['type'] == 'user' and not catalog
+    if 'uuid' in item:
+        answer('Initial turn finished.')
+        result('Initial turn finished.')
+        system('init', model=model)
+        emit('user', uuid=item['uuid'], parent_tool_use_id=None, message=item['message'])
+        answer('Queued update: ' + item['message']['content'][-1]['text'])
+        result('Queued turn finished.')
+        continue
     context, prompt = (block['text'] for block in item['message']['content'])
     assert context.endswith('\n\n--- Message from the request author ---\n')
     stored.write_text(session)
@@ -104,7 +112,7 @@ for line in sys.stdin:
         part('message_start', message={'usage': {
             'input_tokens': 31000, 'cache_creation_input_tokens': 3000, 'cache_read_input_tokens': 7000,
         }})
-    if prompt == 'INTERRUPT':
+    if prompt in ('INTERRUPT', 'QUEUE_STEER'):
         continue
     if prompt == 'BROKEN':
         part('message_start')

@@ -214,7 +214,7 @@ impl Backend {
                 LateActivity,
             ],
             Self::OpenRouter | Self::ChatCompletions => &[QueuedSteering],
-            Self::Claude => &[NativeSessionResume, LateActivity],
+            Self::Claude => &[NativeSessionResume, LateActivity, QueuedSteering],
             Self::Antigravity => &[
                 LiveSteering,
                 InputResponses,
@@ -267,7 +267,7 @@ impl Backend {
                 "model_selection":"native_session","controls":["cancel","steer_during_prompt","respond"]}),
             Self::Claude => json!({"kind":"managed","protocol":"stream_json","input":["text"],
                 "attachment_transport":"retained_file_path","tools":true,"full_access":true,"resident":true,
-                "model_selection":"native_session","controls":["cancel"]}),
+                "model_selection":"native_session","controls":["cancel","steer_queued"]}),
         };
         info["id"] = json!(self.id());
         info["configured"] = json!(configured);

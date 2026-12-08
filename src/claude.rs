@@ -81,6 +81,7 @@ impl Stream {
                 "--output-format",
                 "stream-json",
                 "--include-partial-messages",
+                "--replay-user-messages",
                 "--verbose",
                 "--strict-mcp-config",
             ])
@@ -253,6 +254,7 @@ struct Turn<'a> {
     session: Option<String>,
     expected_session: Option<&'a str>,
     answer: String,
+    answer_id: String,
     join_text: bool,
     tools: OutstandingWork,
     tasks: OutstandingWork,
@@ -284,7 +286,7 @@ impl Turn<'_> {
         let id = if reasoning {
             "claude-thinking"
         } else {
-            "claude-answer"
+            &self.answer_id
         };
         self.run
             .append_stream_delta(id, &text, reasoning, "claude", self.private)?;
@@ -474,20 +476,20 @@ impl Turn<'_> {
         if self.session.is_none() {
             return Err("Claude Code finished without identifying its native session".into());
         }
+        self.record_answer(result)?;
+        Ok(RunOutcome::Completed(
+            "Claude Code completed the prompt and its reported work".into(),
+        ))
+    }
+
+    fn record_answer(&self, result: &Value) -> Result<()> {
         let answer = if self.answer.is_empty() {
             self.redact(result["result"].as_str().unwrap_or(""))
         } else {
             self.answer.clone()
         };
-        self.run.append_assistant_message(
-            "claude-answer",
-            &answer,
-            Some("claude"),
-            self.private,
-        )?;
-        Ok(RunOutcome::Completed(
-            "Claude Code completed the prompt and its reported work".into(),
-        ))
+        self.run
+            .append_assistant_message(&self.answer_id, &answer, Some("claude"), self.private)
     }
 }
 
@@ -503,6 +505,50 @@ fn bounded_id(value: &Value) -> Result<&str> {
         .as_str()
         .filter(|id| !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control))
         .ok_or_else(|| "Claude Code returned an invalid native ID".into())
+}
+
+pub(crate) fn steering_error(update_id: &Option<String>, uncertain: bool) -> Value {
+    let (message, dispatch) = if uncertain {
+        (
+            "Claude Code did not acknowledge the queued message; its outcome is uncertain",
+            "uncertain",
+        )
+    } else {
+        (
+            "Claude Code steering requires an active prompt and an empty steering queue",
+            "not_sent",
+        )
+    };
+    json!({"message":message,"dispatch":dispatch,"update":{"update_id":update_id}})
+}
+
+fn steer_rejected(run: &Run, update_id: &Option<String>, uncertain: bool) -> Result<()> {
+    run.diagnostic(
+        Level::Info,
+        "claude.steering_rejected",
+        || json!({"update_id":update_id,"uncertain":uncertain}),
+        || Value::Null,
+    );
+    run.append("control_error", steering_error(update_id, uncertain))?;
+    Ok(())
+}
+
+struct Steer {
+    native_id: String,
+    update_id: Option<String>,
+    message: Value,
+}
+
+fn steering_id() -> Result<String> {
+    let hex = crate::state::random_hex()?;
+    Ok(format!(
+        "{}-{}-4{}-8{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[13..16],
+        &hex[17..20],
+        &hex[20..32]
+    ))
 }
 
 pub fn execute(
@@ -637,6 +683,7 @@ pub fn execute(
         session: None,
         expected_session: imported_session,
         answer: String::new(),
+        answer_id: "claude-answer".into(),
         join_text: false,
         tools: OutstandingWork::default(),
         tasks: OutstandingWork::default(),
@@ -646,120 +693,205 @@ pub fn execute(
     let mut stop = None;
     let mut stop_acknowledged = false;
     let mut task_stop_requests = HashSet::new();
-    loop {
-        if stop.is_none()
-            && (run.cancellation_requested()
-                || controls
-                    .try_iter()
-                    .any(|control| matches!(control, Control::Cancel)))
-        {
-            run.append("control", json!({"type":"cancel_requested"}))?;
-            if stream.input.is_some() {
-                stream.request("interrupt", json!({"subtype":"interrupt"}))?;
-            }
-            stop = Some(Instant::now() + STOP);
-        }
-        if stop.is_some() && stream.input.is_some() {
-            for task in turn.tasks.ids() {
-                if task_stop_requests.insert(task.to_owned()) {
-                    stream.request(
-                        &format!("stop-task:{task}"),
-                        json!({"subtype":"stop_task","task_id":task}),
-                    )?;
-                }
-            }
-        }
-        if stop.is_some_and(|deadline| Instant::now() >= deadline) {
-            return Ok(RunOutcome::Interrupted("Claude Code did not confirm that all work stopped. External effects may have occurred.".into()));
-        }
-
-        let frame = match stream.receive()? {
-            Frame::Data(frame) => frame,
-            Frame::Idle => continue,
-            Frame::Closed => {
-                if let Some(result) = &result
-                    && stop.is_none()
-                    && stream.input.is_none()
-                    && turn.tasks.is_empty()
-                    && turn.tools.is_empty()
+    let mut pending: Option<Steer> = None;
+    let mut waiting_after_result = None;
+    let mut prior_answer = None;
+    let outcome = (|| -> Result<RunOutcome> {
+        loop {
+            while let Ok(control) = controls.try_recv() {
+                if let Control::Steer {
+                    text,
+                    attachments,
+                    file_context,
+                    update_id,
+                } = control
                 {
-                    return turn.finish(result);
+                    if result.is_some()
+                        || stream.input.is_none()
+                        || pending.is_some()
+                        || run.cancellation_requested()
+                    {
+                        steer_rejected(&run, &update_id, false)?;
+                        continue;
+                    }
+                    let native_id = steering_id()?;
+                    let content = if file_context.is_empty() {
+                        vec![json!({"type":"text","text":text})]
+                    } else {
+                        crate::jobs::managed_prompt(&file_context, &text)
+                    };
+                    let message = json!({"text":text,"attachments":attachments,"steering":true,"update_id":update_id});
+                    pending = Some(Steer {
+                        native_id: native_id.clone(),
+                        update_id,
+                        message: message.clone(),
+                    });
+                    stream.send(json!({"type":"user","uuid":native_id,"message":{"role":"user","content":content},
+                    "parent_tool_use_id":null,"session_id":""}))?;
+                    run.append("control", json!({"type":"steer_queued","message":message}))?;
+                    run.diagnostic(
+                        Level::Info,
+                        "claude.steering_queued",
+                        || json!({"native_id":native_id}),
+                        || Value::Null,
+                    );
                 }
+            }
+            if waiting_after_result.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Ok(RunOutcome::Interrupted(
-                    "Claude Code closed its stream before confirming that all work ended. External effects may have occurred.".into(),
+                    "Claude Code did not start its queued prompt after the active prompt ended."
+                        .into(),
                 ));
             }
-        };
-        if frame["type"] == "control_request" && stream.input.is_some() {
-            stream.send(json!({"type":"control_response","response":{"subtype":"error",
-                "request_id":frame["request_id"],"error":"This Boxen connection does not provide this Claude Code control."}}))?;
-        }
-        if frame["type"] == "control_response" {
-            let reply = &frame["response"];
-            let accepted = reply["subtype"] == "success";
-            if reply["request_id"] == "interrupt" {
-                stop_acknowledged = accepted;
-                run.diagnostic(
-                    Level::Info,
-                    "claude.interrupt_reply",
-                    || json!({"accepted":accepted}),
-                    || Value::Null,
-                );
-            } else if let Some(task) = reply["request_id"]
-                .as_str()
-                .and_then(|id| id.strip_prefix("stop-task:"))
-                && task_stop_requests.contains(task)
+            if stop.is_none() && run.cancellation_requested() {
+                run.append("control", json!({"type":"cancel_requested"}))?;
+                if stream.input.is_some() {
+                    stream.request("interrupt", json!({"subtype":"interrupt"}))?;
+                }
+                stop = Some(Instant::now() + STOP);
+            }
+            if stop.is_some() && stream.input.is_some() {
+                for task in turn.tasks.ids() {
+                    if task_stop_requests.insert(task.to_owned()) {
+                        stream.request(
+                            &format!("stop-task:{task}"),
+                            json!({"subtype":"stop_task","task_id":task}),
+                        )?;
+                    }
+                }
+            }
+            if stop.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Ok(RunOutcome::Interrupted("Claude Code did not confirm that all work stopped. External effects may have occurred.".into()));
+            }
+
+            let frame = match stream.receive()? {
+                Frame::Data(frame) => frame,
+                Frame::Idle => continue,
+                Frame::Closed => {
+                    if let Some(result) = &result
+                        && stop.is_none()
+                        && stream.input.is_none()
+                        && turn.tasks.is_empty()
+                        && turn.tools.is_empty()
+                    {
+                        return turn.finish(result);
+                    }
+                    return Ok(RunOutcome::Interrupted(
+                    "Claude Code closed its stream before confirming that all work ended. External effects may have occurred.".into(),
+                ));
+                }
+            };
+            if frame["type"] == "user"
+                && frame["parent_tool_use_id"].is_null()
+                && pending
+                    .as_ref()
+                    .is_some_and(|steer| frame["uuid"] == steer.native_id)
             {
+                let steer = pending.take().unwrap();
+                waiting_after_result = None;
+                if let Some(previous) = prior_answer.take() {
+                    turn.record_answer(&previous)?;
+                    turn.answer.clear();
+                    turn.join_text = false;
+                    turn.answer_id = format!("claude-answer:{}", steer.native_id);
+                }
+                run.append("user_message", steer.message)?;
                 run.diagnostic(
                     Level::Info,
-                    "claude.stop_task_reply",
-                    || json!({"task_id":task,"accepted":accepted}),
+                    "claude.steering_acknowledged",
+                    || json!({"update_id":steer.update_id,"native_id":steer.native_id}),
                     || Value::Null,
                 );
             }
-        }
-        // A native task notification can cause another prompt even after stdin
-        // closes. Claude drains those prompts before closing its output.
-        if frame["type"] == "system" && frame["subtype"] == "init" && result.take().is_some() {
-            turn.join_text = !turn.answer.is_empty();
-            run.append(
-                "backend_prompt_started",
-                json!({"backend":"claude","source":"native_activity"}),
-            )?;
-        }
-        if frame["type"] == "result" {
-            run.append(
-                "backend_prompt_ended",
-                json!({"backend":"claude",
-                "stop_reason":frame["stop_reason"],"outstanding_tasks":turn.tasks.len()}),
-            )?;
-            run.diagnostic(
-                Level::Info,
-                "claude.prompt_ended",
-                || {
-                    json!({"subtype":frame["subtype"],
-                    "outstanding_tasks":turn.tasks.len(),"outstanding_tools":turn.tools.len()})
-                },
-                || Value::Null,
-            );
-            result = Some(frame.clone());
-        }
-        turn.project(&frame)?;
-        if let Some(result) = &result
-            && turn.tasks.is_empty()
-            && turn.tools.is_empty()
-        {
-            if stop.is_none() {
-                stream.input.take();
-            } else if stop_acknowledged {
-                return if turn.stopped_task || interrupted(result) {
-                    Ok(RunOutcome::Cancelled(
-                        "Claude Code confirmed interruption and its reported work ended".into(),
-                    ))
-                } else {
-                    turn.finish(result)
-                };
+            if frame["type"] == "control_request" && stream.input.is_some() {
+                stream.send(json!({"type":"control_response","response":{"subtype":"error",
+                "request_id":frame["request_id"],"error":"This Boxen connection does not provide this Claude Code control."}}))?;
             }
+            if frame["type"] == "control_response" {
+                let reply = &frame["response"];
+                let accepted = reply["subtype"] == "success";
+                if reply["request_id"] == "interrupt" {
+                    stop_acknowledged = accepted;
+                    run.diagnostic(
+                        Level::Info,
+                        "claude.interrupt_reply",
+                        || json!({"accepted":accepted}),
+                        || Value::Null,
+                    );
+                } else if let Some(task) = reply["request_id"]
+                    .as_str()
+                    .and_then(|id| id.strip_prefix("stop-task:"))
+                    && task_stop_requests.contains(task)
+                {
+                    run.diagnostic(
+                        Level::Info,
+                        "claude.stop_task_reply",
+                        || json!({"task_id":task,"accepted":accepted}),
+                        || Value::Null,
+                    );
+                }
+            }
+            // A native task notification can cause another prompt even after stdin
+            // closes. Claude drains those prompts before closing its output.
+            if frame["type"] == "system" && frame["subtype"] == "init" && result.take().is_some() {
+                turn.join_text = !turn.answer.is_empty();
+                run.append(
+                "backend_prompt_started",
+                json!({"backend":"claude","source":if pending.is_some() { "queued_or_native_activity" } else { "native_activity" }}),
+            )?;
+            }
+            if frame["type"] == "result" {
+                run.append(
+                    "backend_prompt_ended",
+                    json!({"backend":"claude",
+                "stop_reason":frame["stop_reason"],"outstanding_tasks":turn.tasks.len()}),
+                )?;
+                run.diagnostic(
+                    Level::Info,
+                    "claude.prompt_ended",
+                    || {
+                        json!({"subtype":frame["subtype"],
+                    "outstanding_tasks":turn.tasks.len(),"outstanding_tools":turn.tools.len()})
+                    },
+                    || Value::Null,
+                );
+                if pending.is_some() {
+                    prior_answer = Some(frame.clone());
+                }
+                result = Some(frame.clone());
+            }
+            turn.project(&frame)?;
+            if let Some(result) = &result
+                && turn.tasks.is_empty()
+                && turn.tools.is_empty()
+            {
+                if stop.is_none() {
+                    if pending.is_some() {
+                        waiting_after_result.get_or_insert_with(|| Instant::now() + STOP);
+                    } else {
+                        stream.input.take();
+                    }
+                } else if stop_acknowledged {
+                    return if turn.stopped_task || interrupted(result) {
+                        Ok(RunOutcome::Cancelled(
+                            "Claude Code confirmed interruption and its reported work ended".into(),
+                        ))
+                    } else {
+                        turn.finish(result)
+                    };
+                }
+            }
+        }
+    })();
+    // Close admission before draining any requests accepted in the last receive window.
+    run.append("claude_steering_closed", json!({}))?;
+    if let Some(steer) = pending {
+        steer_rejected(&run, &steer.update_id, true)?;
+    }
+    for control in controls.try_iter() {
+        if let Control::Steer { update_id, .. } = control {
+            steer_rejected(&run, &update_id, false)?;
         }
     }
+    outcome
 }

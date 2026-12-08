@@ -27,3 +27,5 @@ Managed prompts put Boxen context before the request author's words, with a boun
 The first accepted continuation of a native import brings a brief arrival note about the source, what history came along, and the current machine and Boxen connection. The retained first continuation consumes that occasion even if its runtime fails before inference.
 
 A person-authored request receives the executing host's local day and time in its current-run context. Boxen uses prior accepted messages and known source timestamps from native imports to report elapsed time. Scheduled wakes do not count as messages from the person.
+
+Claude Code can queue one steering message while a native prompt is active. The running prompt continues. Boxen records the message as conversation input when Claude acknowledges it and reports a refusal or uncertain dispatch separately. Resident activations use mailbox communication.

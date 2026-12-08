@@ -116,7 +116,7 @@ with tempfile.TemporaryDirectory(prefix='boxen-claude-smoke-') as directory:
             info = call({'op': 'runtime_info'}, local=local)
             runtime = next(backend for backend in info['backends'] if backend['id'] == 'claude')
             assert runtime['configured'] == (not local)
-            assert runtime['request_capabilities'] == ['native_session_resume', 'late_activity']
+            assert runtime['request_capabilities'] == ['native_session_resume', 'late_activity', 'queued_steering']
         expected_catalog = {'models': [{'model': 'fixture-default', 'label': 'Fixture Default'},
                                        {'model': 'fixture-other', 'label': 'Fixture Other'}]}
         assert call({'op': 'claude_models'}) == call({'op': 'claude_models'}) == expected_catalog
@@ -164,20 +164,33 @@ with tempfile.TemporaryDirectory(prefix='boxen-claude-smoke-') as directory:
         assert readings == [162000, 41000], readings
         assert collect(ctx_run['id'])[0] == context_rows
 
+        queued = start('QUEUE_STEER')
+        collect(queued['id'], stop_at='backend_thread')
+        update = secrets.token_hex(32)
+        assert call({'op':'control', 'id':queued['id'], 'action':{
+            'type':'steer', 'text':'Queued fixture', 'update_id':update}})['accepted']
+        rows, snapshot = collect(queued['id'])
+        assert snapshot['status'] == 'completed', rows
+        first_end = next(e['seq'] for e in rows if e['kind'] == 'backend_prompt_ended')
+        delivered = next(e for e in rows if e['kind'] == 'user_message' and e['data'].get('update_id') == update)
+        assert delivered['seq'] > first_end and delivered['data']['text'] == 'Queued fixture'
+        assert [e['data']['text'] for e in rows if e['kind'] == 'assistant_message'] == [
+            'Initial turn finished.', 'Queued update: Queued fixture']
+
         pending = start('INTERRUPT')
         collect(pending['id'], stop_at='backend_thread')
-        try:
-            call({'op': 'control', 'id': pending['id'], 'action': {'type': 'steer', 'text': 'Fixture'}})
-        except urllib.error.HTTPError as error:
-            assert error.code == 422 and 'cancellation only' in error.read().decode()
-        else:
-            raise AssertionError('Claude advertised an unsupported control')
         cli(0, 'cancel', *remote, pending['id'])
         _, snapshot = collect(pending['id'])
         assert snapshot['status'] == 'cancelled', snapshot
 
         background = start('STOP_TASK')
         collect(background['id'], stop_at='backend_prompt_ended')
+        late_update = secrets.token_hex(32)
+        assert call({'op':'control','id':background['id'],'action':{
+            'type':'steer','text':'Late fixture','update_id':late_update}})['accepted']
+        late_steer, _ = collect(background['id'], stop_at='control_error')
+        assert any(e['kind'] == 'control_error' and e['data']['dispatch'] == 'not_sent'
+                   and e['data']['update']['update_id'] == late_update for e in late_steer)
         cli(0, 'cancel', *remote, background['id'])
         stopped, snapshot = collect(background['id'])
         assert snapshot['status'] == 'cancelled', snapshot

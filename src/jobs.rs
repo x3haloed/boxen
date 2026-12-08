@@ -1539,13 +1539,28 @@ impl Run {
         }
         let mut inner = self.inner.lock().unwrap();
         let cancel = matches!(control, Control::Cancel);
-        if inner.snapshot.record.spec.backend == "claude" && !cancel {
-            return Err(
-                "Claude Code currently accepts cancellation only during a Boxen run".into(),
-            );
-        }
         if terminal(&inner.snapshot.status) {
             return Err("run is no longer active".into());
+        }
+        if inner.snapshot.record.spec.backend == "claude" {
+            match &control {
+                Control::Steer { update_id, .. }
+                    if inner.snapshot.native_prompt.as_deref() != Some("active")
+                        || inner.cancel_requested =>
+                {
+                    return self
+                        .append_locked(
+                            &mut inner,
+                            "control_error",
+                            crate::claude::steering_error(update_id, false),
+                        )
+                        .map(|_| ());
+                }
+                Control::Respond { .. } => {
+                    return Err("Claude Code has no addressable input requests".into());
+                }
+                _ => {}
+            }
         }
         let tx = inner.control.clone().ok_or("runtime is not available")?;
         if let Control::Respond {
@@ -1611,6 +1626,8 @@ fn project(snapshot: &mut Snapshot, event: &Event) {
         && matches!(event.data["backend"].as_str(), Some("claude" | "codex"))
     {
         snapshot.native_prompt = Some("active".into());
+    } else if event.kind == "claude_steering_closed" {
+        snapshot.native_prompt = Some("ended".into());
     } else if event.kind == "backend_prompt_ended"
         && matches!(
             event.data["backend"].as_str(),
