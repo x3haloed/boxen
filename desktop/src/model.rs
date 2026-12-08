@@ -965,18 +965,6 @@ mod tests {
     }
 
     #[test]
-    fn execution_context_replay_preserves_the_observed_account_and_session() {
-        let mut transcript = Transcript::default();
-        assert!(transcript.execution.is_none());
-        let observed = json!({"account":"owner","uid":1001,"elevated":false,"session":"Aqua","desktop_available":true,"cwd":"/fixture"});
-        let event = json!({"seq":1,"kind":"execution_context","data":observed});
-        transcript.apply(&event).unwrap();
-        transcript.apply(&event).unwrap();
-        assert_eq!(transcript.execution, Some(observed));
-        assert_eq!(transcript.seq, 1);
-        assert!(transcript.rows.is_empty());
-    }
-    #[test]
     fn backend_requests_survive_replay_and_clear_on_answer_or_resolution() {
         for method in [
             "mcpServer/elicitation/request",
@@ -1042,5 +1030,13 @@ mod tests {
         assert_eq!(t.rows[0].text, "whole");
         assert!(t.apply(&json!({"seq":4})).is_err());
         assert_eq!(t.seq, 2);
+
+        let observed = json!({"account":"owner","uid":1001,"elevated":false,"session":"Aqua","desktop_available":true,"cwd":"/fixture"});
+        let exec = json!({"seq":3,"kind":"execution_context","data":observed});
+        t.apply(&exec).unwrap();
+        t.apply(&exec).unwrap();
+        assert_eq!(t.execution, Some(observed));
+        assert_eq!(t.seq, 3);
+        assert_eq!(t.rows.len(), 1);
     }
 }

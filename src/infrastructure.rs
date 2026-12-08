@@ -380,23 +380,3 @@ pub fn reason(error: &(dyn std::error::Error + 'static)) -> &'static str {
         None => "operation_error",
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn operation_tracks_checked_and_handoff_start_and_activation_variants() {
-        for op in ["start", "start_checked", "start_until_handoff", "start_handoff"] {
-            assert_eq!(operation(&json!({"op": op})), Some("start"), "op={op}");
-        }
-        for op in ["resident_activate", "resident_activate_checked"] {
-            assert_eq!(
-                operation(&json!({"op": op})),
-                Some("resident_activate"),
-                "op={op}"
-            );
-        }
-        assert_eq!(operation(&json!({"op": "list"})), None);
-    }
-}

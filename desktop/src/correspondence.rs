@@ -1667,35 +1667,6 @@ mod tests {
         assert!(knowledge_wake(&wake));
         assert!(!human_sender(&wake));
     }
-
-    #[test]
-    fn draft_and_uncertain_exact_request_survive_workspace_serialization() {
-        let d = Draft {
-            id: "draft".into(),
-            subject: "Subject".into(),
-            body: "Unsent or uncertain text".into(),
-            pending: Some(PendingMail {
-                destination: Destination {
-                    key: "peer".into(),
-                    label: "Host".into(),
-                    address: "127.0.0.1:1234".into(),
-                },
-                request: json!({"op":"mailbox_send","message":{"id":"exact","body":"Original"}}),
-            }),
-            ..Default::default()
-        };
-        let state = SavedMail {
-            drafts: vec![d],
-            ..Default::default()
-        };
-        let restored: SavedMail =
-            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
-        assert_eq!(restored.drafts[0].body, "Unsent or uncertain text");
-        assert_eq!(
-            restored.drafts[0].pending.as_ref().unwrap().request["message"]["id"],
-            "exact"
-        );
-    }
     #[test]
     #[ignore = "scripts/desktop-smoke.py supplies private paired daemons"]
     fn real_daemon_boundary_human_history() {

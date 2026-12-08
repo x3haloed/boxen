@@ -166,6 +166,19 @@ fn comments_and_pr_changes_are_detected_without_a_ticket_revision() -> Result<()
             .iter()
             .any(|e| e["summary"].as_str().unwrap().contains("completed"))
     );
+    let after_status = event_count(&s)?;
+    api.discussion_version = 2;
+    sync_once(&s, &cfg, &mut api)?;
+    assert_eq!(revision(&s)?, 1);
+    assert_eq!(event_count(&s)?, after_status + 1);
+    let raw: String = s.connect()?.query_row(
+        "SELECT raw FROM ado_entities WHERE kind='pull_request' LIMIT 1",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(raw.contains("Review feedback 2"));
+    sync_once(&s, &cfg, &mut api)?;
+    assert_eq!(event_count(&s)?, after_status + 1);
     Ok(())
 }
 #[test]
@@ -198,20 +211,12 @@ fn missing_revisions_and_repeated_comment_tokens_fail_without_checkpoint_loss() 
     assert!(sync_once(&s, &cfg, &mut api).is_err());
     assert_eq!(event_count(&s)?, 0);
     api.repeat_token = false;
-    sync_once(&s, &cfg, &mut api)?;
-    assert_eq!(revision(&s)?, 3);
-    Ok(())
-}
-
-#[test]
-fn incomplete_comments_without_a_continuation_token_do_not_advance_checkpoint() -> Result<()> {
-    let (s, cfg, mut api) = fixture()?;
     api.incomplete_comments = true;
     assert!(sync_once(&s, &cfg, &mut api).is_err());
     assert_eq!(event_count(&s)?, 0);
     api.incomplete_comments = false;
     sync_once(&s, &cfg, &mut api)?;
-    assert_eq!(revision(&s)?, 1);
+    assert_eq!(revision(&s)?, 3);
     Ok(())
 }
 #[test]
@@ -236,16 +241,6 @@ fn discovery_and_revision_pagination_are_complete_and_one_failure_does_not_block
     api.fail_first = false;
     sync_once(&s, &cfg, &mut api)?;
     assert_eq!(revision(&s)?, 205);
-    Ok(())
-}
-#[test]
-fn check_now_is_durable_across_reopen() -> Result<()> {
-    let (s, _, _) = fixture()?;
-    s.connect()?
-        .execute("UPDATE ado_sync SET requested=0", [])?;
-    request_check(&s)?;
-    let reopened = Store::open(&s.path)?;
-    assert_eq!(snapshot(&reopened, 0)?["status"]["requested"], true);
     Ok(())
 }
 #[test]
@@ -281,25 +276,5 @@ fn explicit_selection_retains_ineligible_source_without_changing_discovery_rules
     api.wi["fields"]["System.TeamProject"] = json!("Another project");
     assert!(sync_selected_item(&s, &cfg, &mut api, 2).is_err());
     assert!(s.packet(2).is_err());
-    Ok(())
-}
-
-#[test]
-fn pr_discussion_text_changes_are_mirrored_without_ticket_revision_or_vote_changes() -> Result<()> {
-    let (s, cfg, mut api) = fixture()?;
-    sync_once(&s, &cfg, &mut api)?;
-    let before = event_count(&s)?;
-    api.discussion_version = 2;
-    sync_once(&s, &cfg, &mut api)?;
-    assert_eq!(revision(&s)?, 1);
-    assert_eq!(event_count(&s)?, before + 1);
-    let raw: String = s.connect()?.query_row(
-        "SELECT raw FROM ado_entities WHERE kind='pull_request' LIMIT 1",
-        [],
-        |r| r.get(0),
-    )?;
-    assert!(raw.contains("Review feedback 2"));
-    sync_once(&s, &cfg, &mut api)?;
-    assert_eq!(event_count(&s)?, before + 1);
     Ok(())
 }

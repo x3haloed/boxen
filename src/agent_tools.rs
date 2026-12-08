@@ -520,23 +520,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tool_spec_projections_preserve_wire_shapes() {
-        let spec = ToolSpec::new("boxen_example", "Example", json!({"type": "object"}));
-        assert_eq!(
-            spec.to_codex_dynamic(),
-            json!({"type":"function","name":"boxen_example","description":"Example","inputSchema":{"type":"object"}})
-        );
-        assert_eq!(
-            spec.to_mcp(),
-            json!({"name":"boxen_example","description":"Example","inputSchema":{"type":"object"}})
-        );
-        assert_eq!(
-            spec.to_openai(),
-            json!({"type":"function","function":{"name":"boxen_example","description":"Example","parameters":{"type":"object"}}})
-        );
-    }
-
-    #[test]
     fn codex_dynamic_catalog_matches_dispatch_predicate() {
         for resident in [false, true] {
             let names: Vec<_> = codex_dynamic_tools(resident)

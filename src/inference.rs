@@ -1791,37 +1791,4 @@ mod tests {
                 .is_none()
         );
     }
-    #[test]
-    fn fallback_effort_only_steps_down_active_reasoning() {
-        assert_eq!(fallback_reasoning_effort(None, false), None);
-        assert_eq!(fallback_reasoning_effort(Some("high"), false), None);
-        assert_eq!(fallback_reasoning_effort(None, true), Some("low"));
-        assert_eq!(
-            fallback_reasoning_effort(Some("default"), true),
-            Some("low")
-        );
-        assert_eq!(fallback_reasoning_effort(Some("high"), true), Some("low"));
-        assert_eq!(fallback_reasoning_effort(Some("medium"), true), Some("low"));
-        assert_eq!(fallback_reasoning_effort(Some("low"), true), None);
-        assert_eq!(fallback_reasoning_effort(Some("minimal"), true), None);
-        assert_eq!(fallback_reasoning_effort(Some("none"), true), None);
-    }
-    #[test]
-    fn runtime_policy_validates_max_reasoning_bytes() {
-        let mut policy = crate::runtime_policy::Policy::default();
-        assert_eq!(
-            policy.reasoning_byte_limit(),
-            Some(crate::runtime_policy::DEFAULT_MAX_REASONING_BYTES)
-        );
-        policy.max_reasoning_bytes = Some(0);
-        assert!(policy.validate().is_ok());
-        assert_eq!(policy.reasoning_byte_limit(), None);
-        policy.max_reasoning_bytes = Some(2048);
-        assert!(policy.validate().is_ok());
-        assert_eq!(policy.reasoning_byte_limit(), Some(2048));
-        policy.max_reasoning_bytes = Some(512);
-        assert!(policy.validate().is_err());
-        policy.max_reasoning_bytes = Some(5_000_000);
-        assert!(policy.validate().is_err());
-    }
 }

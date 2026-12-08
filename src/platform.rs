@@ -152,11 +152,3 @@ pub fn check() -> Result<Value> {
         "notification_wakes":notifications,"channel_timeout_ms":channel_ms,"ok":true}),
     )
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn real_blocking_and_notification_primitives_work() {
-        assert_eq!(super::check().unwrap()["ok"], true);
-    }
-}

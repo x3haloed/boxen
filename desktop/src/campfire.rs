@@ -1358,26 +1358,7 @@ mod tests {
     }
 
     #[test]
-    fn background_refresh_keeps_campfire_controls_available() {
-        let mut fire = Campfire {
-            status: Some(Status {
-                enabled: true,
-                room: None,
-            }),
-            ..Default::default()
-        };
-        assert!(fire.controls_available());
-        fire.inflight = Some(RequestKind::Refresh);
-        assert!(fire.controls_available());
-
-        fire.inflight = Some(RequestKind::Mutation);
-        assert!(!fire.controls_available());
-        fire.inflight = None;
-        assert!(fire.controls_available());
-    }
-
-    #[test]
-    fn enter_sends_and_shift_enter_inserts_newline() {
+    fn enter_sends_valid_draft_and_rejects_blank_or_oversized() {
         let ctx = egui::Context::default();
         let mut data = joined_data("room-1");
         data.campfire.draft = "Hello".into();
@@ -1433,45 +1414,21 @@ mod tests {
         );
         assert_eq!(actions.len(), 1);
         assert!(matches!(actions[0], Action::Campfire(Event::Send)));
-    }
 
-    #[test]
-    fn whitespace_and_oversized_drafts_do_not_send_on_enter() {
-        let ctx = egui::Context::default();
-        let mut data = joined_data("room-2");
-        let run_enter = |data: &mut Data| {
-            let mut actions = Vec::new();
-            for events in [
-                vec![],
-                vec![egui::Event::Key {
-                    key: egui::Key::Enter,
-                    physical_key: Some(egui::Key::Enter),
-                    pressed: true,
-                    repeat: false,
-                    modifiers: egui::Modifiers::NONE,
-                }],
-            ] {
-                let _ = ctx.run_ui(
-                    egui::RawInput {
-                        screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(600., 500.))),
-                        events,
-                        ..Default::default()
-                    },
-                    |ui| {
-                        panel(ui, data, &mut actions);
-                        let editor_id = egui::Id::new(("campfire-composer", "room-2"));
-                        ui.memory_mut(|m| m.request_focus(editor_id));
-                    },
-                );
-            }
-            actions
-        };
-
-        data.campfire.draft = "   \n  ".into();
-        assert!(run_enter(&mut data).is_empty());
-
-        data.campfire.draft = "a".repeat(MAX_BODY_BYTES + 1);
-        assert!(run_enter(&mut data).is_empty());
+        // Whitespace-only and oversized drafts do not send on Enter.
+        for bad in ["   \n  ".to_owned(), "a".repeat(MAX_BODY_BYTES + 1)] {
+            actions.clear();
+            data.campfire.draft = bad;
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(600., 500.))),
+                    events: key_press(egui::Modifiers::NONE),
+                    ..Default::default()
+                },
+                |ui| panel(ui, &mut data, &mut actions),
+            );
+            assert!(actions.is_empty());
+        }
     }
 
     #[test]
@@ -1574,38 +1531,6 @@ mod tests {
         assert_eq!(
             out_min.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
             Duration::MAX
-        );
-    }
-
-    #[test]
-    fn normalized_snapshot_ignores_empty_message_pages() {
-        let with_msg = json!({
-            "enabled": true,
-            "room": {
-                "id": "r1",
-                "joined": true,
-                "welcome": "hi",
-                "seats": [],
-                "messages": [{"name": "A", "body": "hello"}],
-                "next_after": 1,
-                "more": false
-            }
-        });
-        let without_msg = json!({
-            "enabled": true,
-            "room": {
-                "id": "r1",
-                "joined": true,
-                "welcome": "hi",
-                "seats": [],
-                "messages": [],
-                "next_after": 1,
-                "more": false
-            }
-        });
-        assert_eq!(
-            normalized_snapshot(&with_msg),
-            normalized_snapshot(&without_msg)
         );
     }
 

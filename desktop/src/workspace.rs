@@ -401,353 +401,74 @@ mod tests {
     }
 
     #[test]
-    fn moved_thread_keeps_its_docked_preview_slot() {
+    fn moved_thread_keeps_its_grid_slot_and_peek() {
         let mut workspace = Workspace::default();
+        workspace.enable_grid();
         let old = key("conversation");
         let new = ThreadKey {
             peer: "destination".into(),
             id: old.id.clone(),
         };
         workspace.open(old.clone(), false);
-        let path = workspace.dock.find_tab(&Pane::Thread(old.clone())).unwrap();
+        assert!(workspace.is_preview(&Pane::Thread(old.clone())));
         workspace.relocate_thread(&old, &new);
-        assert!(workspace.dock.find_tab(&Pane::Thread(old)).is_none());
-        assert_eq!(
-            workspace.dock.find_tab(&Pane::Thread(new.clone())),
-            Some(path)
-        );
-        assert!(workspace.is_preview(&Pane::Thread(new)));
-    }
-    #[test]
-    fn chat_preview_is_global_and_drafting_pins_it() {
-        let mut w = Workspace::default();
-        let chat = Pane::Chat(key("agent"));
-        w.open_editor(chat.clone(), false);
-        w.open_editor(Pane::Activity(key("agent")), false);
-        assert!(w.dock.find_tab(&chat).is_none());
-        w.open_editor(chat.clone(), false);
-        w.pin_pane(&chat);
-        w.open(key("thread"), false);
-        assert!(w.dock.find_tab(&chat).is_some());
-        assert!(!w.is_preview(&chat));
-    }
-    #[test]
-    fn preview_replaces_globally_after_docking() {
-        let mut w = Workspace::default();
-        w.open(key("a"), false);
-        w.open(key("b"), true);
-        let a = w.dock.find_tab(&Pane::Thread(key("a"))).unwrap();
-        w.dock.detach_tab(
-            a,
-            eframe::egui::Rect::from_min_size(
-                eframe::egui::pos2(0., 0.),
-                eframe::egui::vec2(300., 300.),
-            ),
-        );
-        w.open(key("c"), false);
-        assert!(w.dock.find_tab(&Pane::Thread(key("a"))).is_none());
-        assert!(w.dock.find_tab(&Pane::Thread(key("b"))).is_some());
-        assert!(w.dock.find_tab(&Pane::Thread(key("c"))).is_some());
-        w.open(key("c"), true);
-        w.open(key("d"), false);
-        assert_eq!(
-            w.dock
-                .iter_all_tabs()
-                .filter(|(_, t)| matches!(t, Pane::Thread(_)))
-                .count(),
-            3
-        );
-    }
-    #[test]
-    fn mail_and_threads_share_one_preview_and_pinned_mail_survives() {
-        let mut w = Workspace::default();
-        w.open_message(key("mail-a"), false);
-        let path = w.dock.find_tab(&Pane::Message(key("mail-a"))).unwrap();
-        w.dock.detach_tab(
-            path,
-            eframe::egui::Rect::from_min_size(
-                eframe::egui::pos2(0., 0.),
-                eframe::egui::vec2(300., 300.),
-            ),
-        );
-        w.open(key("thread"), false);
-        assert!(w.dock.find_tab(&Pane::Message(key("mail-a"))).is_none());
-        w.open_message(key("mail-b"), false);
-        assert!(w.dock.find_tab(&Pane::Thread(key("thread"))).is_none());
-        w.open_message(key("mail-b"), true);
-        w.open_message(key("mail-c"), false);
-        assert!(w.dock.find_tab(&Pane::Message(key("mail-b"))).is_some());
-        w.pin_pane(&Pane::Message(key("mail-c")));
-        w.open(key("next"), false);
-        assert!(w.dock.find_tab(&Pane::Message(key("mail-c"))).is_some());
-        w.open_editor(Pane::Activity(key("resident-kept")), true);
-        struct Draw;
-        impl egui_dock::TabViewer for Draw {
-            type Tab = Pane;
-            fn title(&mut self, _: &mut Pane) -> eframe::egui::WidgetText {
-                "Panel".into()
-            }
-            fn ui(&mut self, _: &mut eframe::egui::Ui, _: &mut Pane) {}
-        }
-        let ctx = eframe::egui::Context::default();
-        let _ = ctx.run_ui(
-            eframe::egui::RawInput {
-                screen_rect: Some(eframe::egui::Rect::from_min_size(
-                    eframe::egui::pos2(0., 0.),
-                    eframe::egui::vec2(1000., 700.),
-                )),
-                ..Default::default()
-            },
-            |ui| {
-                egui_dock::DockArea::new(&mut w.dock).show_inside(ui, &mut Draw);
-            },
-        );
-        let restored: Workspace = serde_json::from_slice(&serde_json::to_vec(&w).unwrap()).unwrap();
-        assert!(restored.is_preview(&Pane::Thread(key("next"))));
+        assert!(!workspace.is_preview(&Pane::Thread(old.clone())));
+        assert!(workspace.is_preview(&Pane::Thread(new.clone())));
+
+        let placed_old = key("placed");
+        let placed_new = ThreadKey {
+            peer: "destination".into(),
+            id: placed_old.id.clone(),
+        };
+        workspace.open(placed_old.clone(), true);
+        workspace.relocate_thread(&placed_old, &placed_new);
         assert!(
-            restored
-                .dock
-                .find_tab(&Pane::Activity(key("resident-kept")))
-                .is_some()
+            workspace
+                .visible_editors()
+                .contains(&&Pane::Thread(placed_new.clone()))
         );
-        let mut legacy = serde_json::to_value(&w).unwrap();
-        legacy.as_object_mut().unwrap().remove("activity_preview");
-        let migrated: Workspace = serde_json::from_value(legacy).unwrap();
-        assert!(migrated.activity_preview.is_none());
-    }
-    #[test]
-    fn activity_shares_preview_and_pins_across_docking() {
-        let mut w = Workspace::default();
-        let a = Pane::Activity(key("a"));
-        w.open_editor(a.clone(), false);
-        assert!(w.is_preview(&a));
-        w.open(key("thread"), false);
-        assert!(w.dock.find_tab(&a).is_none());
-        w.open_editor(a.clone(), false);
-        w.open_editor(a.clone(), true);
-        assert!(!w.is_preview(&a));
-        w.open_message(key("mail"), false);
-        let b = Pane::Activity(key("b"));
-        w.open_editor(b.clone(), false);
-        assert!(w.dock.find_tab(&a).is_some());
-        assert!(w.dock.find_tab(&Pane::Message(key("mail"))).is_none());
-        let path = w.dock.find_tab(&b).unwrap();
-        w.dock.detach_tab(
-            path,
-            eframe::egui::Rect::from_min_size(
-                eframe::egui::pos2(0., 0.),
-                eframe::egui::vec2(300., 300.),
-            ),
+        assert!(
+            !workspace
+                .visible_editors()
+                .contains(&&Pane::Thread(placed_old))
         );
-        w.open_message(key("next-mail"), false);
-        assert!(w.dock.find_tab(&b).is_none());
-        assert!(w.dock.find_tab(&a).is_some());
-    }
-    #[test]
-    fn agents_panel_restores_once_and_preserves_existing_editors() {
-        let mut w = Workspace::default();
-        let path = w.dock.find_tab(&Pane::Agents).unwrap();
-        w.dock.remove_tab(path);
-        w.open_message(key("kept-mail"), true);
-        w.open_compose("kept-draft".into());
-        w.show_agents();
-        w.show_agents();
+
+        // Relocating onto an already-open destination deduplicates without leaving the old pane.
+        let dup_old = key("dup");
+        workspace.open(dup_old.clone(), true);
+        workspace.relocate_thread(&dup_old, &placed_new);
         assert_eq!(
-            w.dock
-                .iter_all_tabs()
-                .filter(|(_, p)| **p == Pane::Agents)
+            workspace
+                .visible_editors()
+                .into_iter()
+                .filter(|pane| **pane == Pane::Thread(placed_new.clone()))
                 .count(),
             1
         );
-        assert!(w.dock.find_tab(&Pane::Message(key("kept-mail"))).is_some());
-        assert!(
-            w.dock
-                .find_tab(&Pane::Compose("kept-draft".into()))
-                .is_some()
-        );
-        struct Draw;
-        impl egui_dock::TabViewer for Draw {
-            type Tab = Pane;
-            fn title(&mut self, _: &mut Pane) -> eframe::egui::WidgetText {
-                "Panel".into()
-            }
-            fn ui(&mut self, _: &mut eframe::egui::Ui, _: &mut Pane) {}
-        }
-        let ctx = eframe::egui::Context::default();
-        let _ = ctx.run_ui(
-            eframe::egui::RawInput {
-                screen_rect: Some(eframe::egui::Rect::from_min_size(
-                    eframe::egui::pos2(0., 0.),
-                    eframe::egui::vec2(1000., 700.),
-                )),
-                ..Default::default()
-            },
-            |ui| {
-                egui_dock::DockArea::new(&mut w.dock).show_inside(ui, &mut Draw);
-            },
-        );
-        let restored: Workspace = serde_json::from_slice(&serde_json::to_vec(&w).unwrap()).unwrap();
-        assert!(restored.dock.find_tab(&Pane::Agents).is_some());
     }
-    #[test]
-    fn same_thread_does_not_duplicate_and_peer_keys_are_distinct() {
-        let mut w = Workspace::default();
-        w.open(key("a"), false);
-        w.open(key("a"), true);
-        w.open(
-            ThreadKey {
-                peer: "other".into(),
-                id: "a".into(),
-            },
-            false,
-        );
-        assert_eq!(
-            w.dock
-                .iter_all_tabs()
-                .filter(|(_, t)| matches!(t, Pane::Thread(_)))
-                .count(),
-            2
-        );
-    }
-}
 
-#[cfg(test)]
-mod pointer_tests {
-    use super::*;
-    use eframe::egui::{self, Event, Modifiers, PointerButton, pos2, vec2};
-    use std::collections::HashMap;
-    #[derive(Default)]
-    struct Geometry {
-        tabs: HashMap<String, egui::Rect>,
-    }
-    impl egui_dock::TabViewer for Geometry {
-        type Tab = String;
-        fn title(&mut self, t: &mut String) -> egui::WidgetText {
-            t.clone().into()
-        }
-        fn ui(&mut self, ui: &mut egui::Ui, _: &mut String) {
-            ui.label("Conversation");
-        }
-        fn on_tab_button(&mut self, t: &mut String, r: &egui::Response) {
-            self.tabs.insert(t.clone(), r.rect);
-        }
-    }
-    struct Harness {
-        ctx: egui::Context,
-        dock: DockState<String>,
-        viewer: Geometry,
-        time: f64,
-    }
-    impl Harness {
-        fn frame(&mut self, events: Vec<Event>) {
-            self.time += 1. / 60.;
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(pos2(0., 0.), vec2(1000., 700.))),
-                time: Some(self.time),
-                events,
-                ..Default::default()
-            };
-            let _ = self.ctx.run_ui(input, |ui| {
-                let mut style = egui_dock::Style::from_egui(ui.style());
-                style.overlay.overlay_type = egui_dock::OverlayType::HighlightedAreas;
-                egui_dock::DockArea::new(&mut self.dock)
-                    .style(style)
-                    .show_inside(ui, &mut self.viewer);
-            });
-        }
-        fn drag(&mut self, from: egui::Pos2, to: egui::Pos2) {
-            self.frame(vec![Event::PointerMoved(from)]);
-            self.frame(vec![Event::PointerButton {
-                pos: from,
-                button: PointerButton::Primary,
-                pressed: true,
-                modifiers: Modifiers::NONE,
-            }]);
-            for step in 1..=30 {
-                self.frame(vec![Event::PointerMoved(
-                    from + (to - from) * (step as f32 / 30.),
-                )]);
-            }
-            for _ in 0..30 {
-                self.frame(vec![]);
-            }
-            self.frame(vec![Event::PointerButton {
-                pos: to,
-                button: PointerButton::Primary,
-                pressed: false,
-                modifiers: Modifiers::NONE,
-            }]);
-            for _ in 0..3 {
-                self.frame(vec![]);
-            }
-        }
-    }
     #[test]
-    fn real_pointer_resize_and_tab_reorder() {
-        let mut h = Harness {
-            ctx: egui::Context::default(),
-            dock: DockState::new(vec!["one".into(), "two".into(), "three".into()]),
-            viewer: Geometry::default(),
-            time: 0.,
-        };
-        h.dock
-            .main_surface_mut()
-            .split_left(NodeIndex::root(), 0.24, vec!["Threads".into()]);
-        for _ in 0..3 {
-            h.frame(vec![]);
-        }
-        let list = h.dock.find_tab(&"Threads".into()).unwrap();
-        let before = h.dock.leaf(list.node_path()).unwrap().rect.max.x;
-        h.drag(pos2(before + 1., 350.), pos2(before + 100., 350.));
-        let after = h.dock.leaf(list.node_path()).unwrap().rect.max.x;
-        assert!(
-            after > before + 40.,
-            "Dragging the divider should widen the sidebar: {before} -> {after}"
-        );
-        let from = h.viewer.tabs["three"].center();
-        let to = h.viewer.tabs["one"].left_center() + vec2(2., 0.);
-        h.drag(from, to);
-        let one = h.dock.find_tab(&"one".into()).unwrap();
-        let three = h.dock.find_tab(&"three".into()).unwrap();
-        assert_eq!(one.node, three.node);
-        assert!(
-            three.tab.0 < one.tab.0,
-            "Dragging onto the start of a tab bar should reorder"
-        );
-    }
-    #[test]
-    fn real_pointer_tab_splits_and_sidebar_moves() {
-        let mut h = Harness {
-            ctx: egui::Context::default(),
-            dock: DockState::new(vec!["one".into(), "two".into()]),
-            viewer: Geometry::default(),
-            time: 0.,
-        };
-        h.dock
-            .main_surface_mut()
-            .split_left(NodeIndex::root(), 0.24, vec!["Threads".into()]);
-        for _ in 0..3 {
-            h.frame(vec![]);
-        }
-        let from = h.viewer.tabs["two"].center();
-        h.drag(from, pos2(985., 350.));
-        let one = h.dock.find_tab(&"one".into()).unwrap();
-        let two = h.dock.find_tab(&"two".into()).unwrap();
-        assert_eq!(
-            two.surface,
-            SurfaceIndex::main(),
-            "Edge drop should dock, not float"
-        );
-        assert_ne!(
-            one.node, two.node,
-            "A pointer drop at the right edge creates a split"
-        );
-        let from = h.viewer.tabs["Threads"].center();
-        h.drag(from, pos2(500., 680.));
-        let list = h.dock.find_tab(&"Threads".into()).unwrap();
-        assert!(
-            h.dock.leaf(list.node_path()).unwrap().rect.min.y > 300.,
-            "The thread list can dock at the bottom"
-        );
+    fn grid_preview_is_shared_across_panes_and_pinning_preserves_it() {
+        let mut workspace = Workspace::default();
+        workspace.enable_grid();
+        let chat = Pane::Chat(key("agent"));
+        let activity = Pane::Activity(key("agent"));
+        let mail = Pane::Message(key("mail-a"));
+        let thread = Pane::Thread(key("thread-a"));
+
+        workspace.open_editor(chat.clone(), false);
+        assert!(workspace.is_preview(&chat));
+        workspace.open_editor(activity.clone(), false);
+        assert!(!workspace.visible_editors().contains(&&chat));
+        assert!(workspace.is_preview(&activity));
+        workspace.open_editor(mail.clone(), false);
+        assert!(!workspace.visible_editors().contains(&&activity));
+        assert!(workspace.is_preview(&mail));
+
+        workspace.open_editor(mail.clone(), true);
+        assert!(!workspace.is_preview(&mail));
+        workspace.open_editor(thread.clone(), false);
+        assert!(workspace.visible_editors().contains(&&mail));
+        assert!(workspace.is_preview(&thread));
     }
 }

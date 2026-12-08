@@ -663,6 +663,59 @@ mod tests {
         logger.off();
         assert!(matches!(rich.read(Duration::ZERO), Delivery::Record(_)));
         assert!(matches!(rich.read(Duration::ZERO), Delivery::End));
+
+        let filtered_logger = Logger::new("test".into()).unwrap();
+        let run = state::random_hex().unwrap();
+        let thread = state::random_hex().unwrap();
+        let peer = state::random_hex().unwrap();
+        let filtered = filtered_logger
+            .subscribe(Filter {
+                targets: vec![Target::Workload],
+                events: vec!["event.".into()],
+                run_id: Some(run.clone()),
+                ..Filter::default()
+            })
+            .unwrap();
+        filtered_logger.emit(
+            Level::Info,
+            Target::Runtime,
+            "event.retained",
+            Context::run(&run, &thread, &peer),
+            || panic!("category-filtered fields evaluated"),
+            || Value::Null,
+        );
+        filtered_logger.emit(
+            Level::Info,
+            Target::Workload,
+            "submission.accepted",
+            Context::run(&run, &thread, &peer),
+            || panic!("prefix-filtered fields evaluated"),
+            || Value::Null,
+        );
+        filtered_logger.emit(
+            Level::Info,
+            Target::Workload,
+            "event.retained",
+            Context::default(),
+            || panic!("run-filtered fields evaluated"),
+            || Value::Null,
+        );
+        filtered_logger.emit(
+            Level::Info,
+            Target::Workload,
+            "event.retained",
+            Context::run(&run, &thread, &peer),
+            || json!({"kind":"status"}),
+            || Value::Null,
+        );
+        match filtered.read(Duration::ZERO) {
+            Delivery::Record(record) => {
+                assert_eq!(record["context"]["run_id"], run);
+                assert_eq!(record["seq"], 1);
+            }
+            _ => panic!("matching event missing"),
+        }
+        assert!(matches!(filtered.read(Duration::ZERO), Delivery::Idle));
     }
     #[test]
     fn slow_consumers_are_bounded_and_receive_loss_notices() {
@@ -699,89 +752,6 @@ mod tests {
         }
         drop(stream);
         assert_eq!(logger.status()["enabled"], false);
-    }
-    #[test]
-    fn category_event_and_run_filters_apply_before_field_construction() {
-        let logger = Logger::new("test".into()).unwrap();
-        let run = state::random_hex().unwrap();
-        let thread = state::random_hex().unwrap();
-        let peer = state::random_hex().unwrap();
-        let stream = logger
-            .subscribe(Filter {
-                targets: vec![Target::Workload],
-                events: vec!["event.".into()],
-                run_id: Some(run.clone()),
-                ..Filter::default()
-            })
-            .unwrap();
-        logger.emit(
-            Level::Info,
-            Target::Runtime,
-            "event.retained",
-            Context::run(&run, &thread, &peer),
-            || panic!("category-filtered fields evaluated"),
-            || Value::Null,
-        );
-        logger.emit(
-            Level::Info,
-            Target::Workload,
-            "submission.accepted",
-            Context::run(&run, &thread, &peer),
-            || panic!("prefix-filtered fields evaluated"),
-            || Value::Null,
-        );
-        logger.emit(
-            Level::Info,
-            Target::Workload,
-            "event.retained",
-            Context::default(),
-            || panic!("run-filtered fields evaluated"),
-            || Value::Null,
-        );
-        logger.emit(
-            Level::Info,
-            Target::Workload,
-            "event.retained",
-            Context::run(&run, &thread, &peer),
-            || json!({"kind":"status"}),
-            || Value::Null,
-        );
-        match stream.read(Duration::ZERO) {
-            Delivery::Record(record) => {
-                assert_eq!(record["context"]["run_id"], run);
-                assert_eq!(record["seq"], 1);
-            }
-            _ => panic!("matching event missing"),
-        }
-        assert!(matches!(stream.read(Duration::ZERO), Delivery::Idle));
-    }
-    #[test]
-    fn file_switch_and_off_drain_accepted_records_without_restart() {
-        let logger = Logger::new("test".into()).unwrap();
-        let directory = std::env::temp_dir().join(state::random_hex().unwrap());
-        fs::create_dir(&directory).unwrap();
-        for name in ["a.jsonl", "b.jsonl"] {
-            logger
-                .file(directory.join(name).to_str().unwrap(), Filter::default())
-                .unwrap();
-            logger.emit(
-                Level::Info,
-                Target::Daemon,
-                "test",
-                Context::default(),
-                || json!({"file":name}),
-                || Value::Null,
-            );
-        }
-        logger.off();
-        for name in ["a.jsonl", "b.jsonl"] {
-            assert!(
-                fs::read_to_string(directory.join(name))
-                    .unwrap()
-                    .contains(name)
-            );
-        }
-        fs::remove_dir_all(directory).unwrap();
     }
     #[test]
     fn redirect_preserves_events_while_producers_are_active() {

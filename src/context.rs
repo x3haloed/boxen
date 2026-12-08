@@ -1742,22 +1742,24 @@ mod tests {
             .plan(&opaque)
             .unwrap();
         assert_eq!(p2.selected.len(), 1);
-    }
-    #[test]
-    fn oversized_historical_plain_reasoning_reply_strips_reasoning_to_preserve_history() {
-        let s = source(vec![
+
+        // Non-empty visible replies with oversized plain reasoning strip reasoning to keep history.
+        let reply_src = source(vec![
             json!({"role":"user","content":"earlier question"}),
             json!({"role":"assistant","content":"concise visible answer","reasoning":"thought ".repeat(20_000)}),
             json!({"role":"user","content":"follow-up"}),
         ]);
-        let p = View::new(settings(), &s).unwrap().plan(&s).unwrap();
-        assert_eq!(p.selected.len(), 3);
+        let p3 = View::new(settings(), &reply_src)
+            .unwrap()
+            .plan(&reply_src)
+            .unwrap();
+        assert_eq!(p3.selected.len(), 3);
         assert!(
-            p.messages
+            p3.messages
                 .iter()
                 .any(|m| m["content"] == "earlier question")
         );
-        let reply = p
+        let reply = p3
             .messages
             .iter()
             .find(|m| m["content"] == "concise visible answer")

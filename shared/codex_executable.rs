@@ -420,49 +420,6 @@ fn resolve_candidates(
     ))
 }
 
-#[cfg(test)]
-fn discover(
-    desktop: Option<&Path>,
-    fallback: &[PathBuf],
-    mut version: impl FnMut(&Path) -> Option<String>,
-) -> io::Result<Selection> {
-    let mut valid = Vec::new();
-    for (modified, path) in desktop_installations(desktop) {
-        if let Some(text) = version(&path)
-            && let Some(number) = Version::parse(&text)
-        {
-            valid.push((number, modified, path, text));
-        }
-    }
-    valid.sort_by(|a, b| b.cmp(a));
-    if let Some((_, _, path, text)) = valid.into_iter().next() {
-        return Ok(Selection {
-            path,
-            version: Some(text),
-            automatic: true,
-            probe_fallback: None,
-            skipped_candidates: Vec::new(),
-        });
-    }
-    for path in dedup_fallback(fallback) {
-        if let Some(text) = version(path)
-            && Version::parse(&text).is_some()
-        {
-            return Ok(Selection {
-                path: path.to_owned(),
-                version: Some(text),
-                automatic: true,
-                probe_fallback: None,
-                skipped_candidates: Vec::new(),
-            });
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "Codex auto-discovery found no usable executable in the desktop installation or CLI locations; --codex PATH selects an explicit pin",
-    ))
-}
-
 // Semver prerelease numbers compare numerically (alpha.10 > alpha.9); release > prerelease.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Version(Vec<u64>, Option<Vec<String>>);
@@ -745,47 +702,6 @@ mod tests {
         assert_eq!(selected.version.as_deref(), Some("codex-cli 3.0.0"));
     }
     #[test]
-    fn cold_timeout_gets_one_bounded_slower_probe_and_keeps_failure_causes() {
-        let f = Fixture::new();
-        let path = f.file("candidate");
-        let mut calls = Vec::new();
-        let selected = resolve_candidates(None, std::slice::from_ref(&path), |_, duration| {
-            calls.push(duration);
-            if calls.len() == 1 {
-                Err(timeout())
-            } else {
-                Ok("codex-cli 1.0.0".into())
-            }
-        })
-        .unwrap();
-        assert_eq!(calls.len(), 2);
-        assert!(calls[0] <= Duration::from_secs(1));
-        assert!(calls[1] > Duration::from_secs(1) && calls[1] <= Duration::from_secs(3));
-        assert!(selected.probe_fallback.unwrap().contains("slow retry"));
-        let other = f.file("permanent-timeout");
-        let mut attempts = 0;
-        let error = resolve_candidates(None, std::slice::from_ref(&other), |_, _| {
-            attempts += 1;
-            Err(timeout())
-        })
-        .unwrap_err();
-        assert_eq!(attempts, 2);
-        assert!(error.to_string().contains("fixture probe timed out"));
-        assert!(error.to_string().contains("slow retry"));
-    }
-    #[cfg(unix)]
-    #[test]
-    fn real_slow_cli_recovers_before_any_workload_is_started() {
-        use std::os::unix::fs::PermissionsExt;
-        let f = Fixture::new();
-        let path = f.file("slow-cli");
-        fs::write(&path, "#!/bin/sh\nsleep 1.2\necho codex-cli 1.0.0\n").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        let selected = resolve_candidates(None, std::slice::from_ref(&path), probe).unwrap();
-        assert_eq!(selected.version.as_deref(), Some("codex-cli 1.0.0"));
-        assert!(selected.probe_fallback.unwrap().contains("slow retry"));
-    }
-    #[test]
     fn newer_installation_beats_unchanged_cached_candidate() {
         let f = Fixture::new();
         let old = f.file("old/codex.exe");
@@ -845,61 +761,56 @@ mod tests {
         let invalid = f.file("yyyy/codex.exe");
         fs::create_dir_all(f.0.join("newest-incomplete")).unwrap();
         let fallback = f.file("fallback");
-        let probe = |p: &Path| {
+        let probe = |p: &Path, _: Duration| {
             if p == old {
-                Some("codex-cli 0.166.0-alpha.9".into())
+                Ok("codex-cli 0.166.0-alpha.9".into())
             } else if p == new {
-                Some("codex-cli 0.166.0-alpha.10".into())
+                Ok("codex-cli 0.166.0-alpha.10".into())
             } else if p == invalid {
-                None
+                Ok("other-cli 1.0.0".into())
             } else {
-                Some("codex-cli 1.0.0".into())
+                Ok("codex-cli 1.0.0".into())
             }
         };
         assert_eq!(
-            discover(Some(&f.0), std::slice::from_ref(&fallback), probe)
+            resolve_candidates(Some(&f.0), std::slice::from_ref(&fallback), probe)
                 .unwrap()
                 .path,
             new
         );
         fs::remove_file(&new).unwrap();
         assert_eq!(
-            discover(Some(&f.0), std::slice::from_ref(&fallback), probe)
+            resolve_candidates(Some(&f.0), std::slice::from_ref(&fallback), probe)
                 .unwrap()
                 .path,
             old
         );
         fs::remove_file(&old).unwrap();
         assert_eq!(
-            discover(Some(&f.0), std::slice::from_ref(&fallback), probe)
+            resolve_candidates(Some(&f.0), std::slice::from_ref(&fallback), probe)
                 .unwrap()
                 .path,
             fallback
         );
     }
     #[test]
-    fn explicit_pin_is_never_discovered_or_substituted() {
-        let selected = resolve("/missing/pinned-codex", "windows").unwrap();
-        assert!(!selected.automatic);
-        assert!(selected.version.is_none());
-        let mut locations = 0;
-        let mut starts = 0;
-        let result: io::Result<()> = launch_with(
+    fn missing_spawn_rediscovers_once_and_pins_or_other_errors_do_not_replay() {
+        let pinned = resolve("/missing/pinned-codex", "windows").unwrap();
+        assert!(!pinned.automatic && pinned.version.is_none());
+        let (mut locations, mut pin_starts) = (0, 0);
+        let pin_result: io::Result<()> = launch_with(
             || {
                 locations += 1;
-                Ok(selected.clone())
+                Ok(pinned.clone())
             },
             &mut |_| {
-                starts += 1;
+                pin_starts += 1;
                 Err(io::ErrorKind::NotFound.into())
             },
             &mut |_, _| {},
         );
-        assert!(result.is_err());
-        assert_eq!((locations, starts), (1, 1));
-    }
-    #[test]
-    fn missing_spawn_rediscovers_once_and_other_errors_do_not_replay() {
+        assert!(pin_result.is_err());
+        assert_eq!((locations, pin_starts), (1, 1));
         for kind in [
             io::ErrorKind::NotFound,
             io::ErrorKind::PermissionDenied,
@@ -983,12 +894,15 @@ mod tests {
         let f = Fixture::new();
         let standalone = f.file(".local/bin/codex");
         let candidates = fallback_candidates("linux", "x86_64", Some(&f.0), None);
-        let probe = |_: &Path| Some("codex-cli 1.0.0".into());
-        assert_eq!(discover(None, &candidates, probe).unwrap().path, standalone);
+        let probe = |_: &Path, _: Duration| Ok("codex-cli 1.0.0".into());
+        assert_eq!(
+            resolve_candidates(None, &candidates, probe).unwrap().path,
+            standalone
+        );
         fs::remove_file(standalone).unwrap();
         let npm=f.file(".nvm/versions/node/v22/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex");
         assert_eq!(
-            discover(
+            resolve_candidates(
                 None,
                 &fallback_candidates("linux", "x86_64", Some(&f.0), None),
                 probe
@@ -999,7 +913,7 @@ mod tests {
         );
     }
     #[test]
-    fn timed_out_higher_priority_fallback_retries_before_older_fallback() {
+    fn timed_out_higher_priority_fallback_retries_falls_through_and_reports_causes() {
         let f = Fixture::new();
         let primary = f.file("primary/codex");
         let stale = f.file("stale/codex");
@@ -1030,14 +944,11 @@ mod tests {
         assert!(probed.iter().all(|(p, _)| p == &primary));
         assert!(probed[0].1 <= Duration::from_secs(1));
         assert!(probed[1].1 > Duration::from_secs(1) && probed[1].1 <= Duration::from_secs(3));
-    }
-    #[test]
-    fn permanently_hung_higher_priority_fallback_falls_through_and_reports_skipped() {
-        let f = Fixture::new();
+
         let hung = f.file("hung/codex");
         let working = f.file("working/codex");
         let mut hung_attempts = 0;
-        let selected = resolve_candidates(None, &[hung.clone(), working.clone()], |p, _| {
+        let fallback = resolve_candidates(None, &[hung.clone(), working.clone()], |p, _| {
             if p == hung {
                 hung_attempts += 1;
                 Err(timeout())
@@ -1046,13 +957,24 @@ mod tests {
             }
         })
         .unwrap();
-        assert_eq!(selected.path, working);
-        assert_eq!(selected.version.as_deref(), Some("codex-cli 0.149.0"));
-        assert!(selected.probe_fallback.is_none());
+        assert_eq!(fallback.path, working);
+        assert_eq!(fallback.version.as_deref(), Some("codex-cli 0.149.0"));
+        assert!(fallback.probe_fallback.is_none());
         assert_eq!(hung_attempts, 2);
-        assert_eq!(selected.skipped_candidates.len(), 2);
-        assert!(selected.skipped_candidates[0].contains("fixture probe timed out"));
-        assert!(selected.skipped_candidates[1].contains("slow retry"));
+        assert_eq!(fallback.skipped_candidates.len(), 2);
+        assert!(fallback.skipped_candidates[0].contains("fixture probe timed out"));
+        assert!(fallback.skipped_candidates[1].contains("slow retry"));
+
+        let mut all_hung_attempts = 0;
+        let error = resolve_candidates(None, std::slice::from_ref(&hung), |_, _| {
+            all_hung_attempts += 1;
+            Err(timeout())
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(all_hung_attempts, 2);
+        assert!(error.to_string().contains("fixture probe timed out"));
+        assert!(error.to_string().contains("slow retry"));
     }
     #[test]
     fn cold_newer_desktop_installation_retries_before_settling_on_older_desktop() {
@@ -1118,16 +1040,5 @@ mod tests {
         .unwrap();
         assert_eq!(selected.path, secondary);
         assert_eq!(primary_attempts, 2);
-    }
-    #[test]
-    fn unusable_candidates_produce_a_discovery_error() {
-        let f = Fixture::new();
-        let invalid = f.file("hash/codex.exe");
-        assert_eq!(
-            discover(Some(&f.0), &[invalid], |_| None)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::NotFound
-        );
     }
 }

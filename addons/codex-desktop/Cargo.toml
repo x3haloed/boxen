@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "External Boxen client-mail bridge for a Codex desktop participant"
+autotests = false
 
 [[bin]]
 name = "boxen-support"

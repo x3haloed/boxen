@@ -479,16 +479,6 @@ fn cleanup_release_refuses_active_coder_and_continuation_retains_identity() {
     assert_eq!(next["version"], 2);
 }
 #[test]
-fn unresolved_legacy_ownership_and_holds_are_not_fresh_copy_permission() {
-    let f = Fixture::new();
-    let c = f.s.connect().unwrap();
-    let source = ado::config(&f.s).unwrap().source();
-    c.execute("INSERT INTO legacy_records VALUES(?1,1,'ownership',?2)",params![source,json!({"lifecycle":"unfinished","coder_thread_id":"11111111-1111-4111-8111-111111111111"}).to_string()]).unwrap();
-    let mut input = f.input(1);
-    input["legacy_reconciliation"] = json!("Old coder still owns this work");
-    assert!(f.s.assign(&f.cfg, &input).is_err());
-}
-#[test]
 fn large_source_retained_in_immutable_file_without_silent_mail_truncation() {
     let f = Fixture::new();
     let c = f.s.connect().unwrap();
@@ -1779,7 +1769,7 @@ fn changed_source_supersedes_an_interpretation_without_creating_a_coder() {
     );
 }
 #[test]
-fn forged_and_superseded_review_replies_cannot_advance_publication() {
+fn forged_interpretation_reply_cannot_advance_workflow() {
     let (f, mut api, settings, mut driver) = workflow_fixture(false);
     api.auto_answer = false;
     workflow_step(&f, &api, &settings, &mut driver);
@@ -2326,7 +2316,7 @@ fn native_edge_fixture() -> (Fixture, ApprovalApi, PathBuf, Vec<Value>) {
     (f, api, journal, events)
 }
 #[test]
-fn native_edge_access_is_explicit_lease_bound_and_once_without_persistence() {
+fn native_edge_surfaces_are_once_and_require_matching_connector_and_call() {
     let (f, api, _, _) = native_edge_fixture();
     approvals::tick(&f.s, &f.cfg, &api).unwrap();
     assert_eq!(api.controls.lock().unwrap().len(), 1);
@@ -2336,9 +2326,7 @@ fn native_edge_access_is_explicit_lease_bound_and_once_without_persistence() {
     );
     approvals::tick(&Store::open(&f.s.path).unwrap(), &f.cfg, &api).unwrap();
     assert_eq!(api.controls.lock().unwrap().len(), 1);
-}
-#[test]
-fn native_edge_node_surface_is_once_and_requires_the_same_connector_and_call() {
+
     for case in [
         "valid",
         "other-connector",

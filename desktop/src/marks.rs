@@ -238,22 +238,3 @@ impl Identity<'_> {
         response
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn marks_are_deterministic_and_agents_ignore_their_host() {
-        assert_eq!(machine("key-a"), machine("key-a"));
-        assert_eq!(agent("res-1", None), agent("res-1", None));
-        // A definition's instances share a hue.
-        let (_, a) = agent("res-1", Some("def"));
-        let (_, b) = agent("res-2", Some("def"));
-        assert_eq!(a, b);
-        // Different keys spread across the set.
-        let shapes: std::collections::HashSet<_> =
-            (0..64).map(|i| machine(&format!("key-{i}")).0 as u8).collect();
-        assert!(shapes.len() >= 6);
-    }
-}

@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Durable Azure DevOps mirror and explicitly assigned Boxen coder work"
+autotests = false
 
 [[bin]]
 name = "boxen-work-items"

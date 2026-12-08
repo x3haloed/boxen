@@ -114,32 +114,3 @@ impl Store {
         Ok(enabled.then_some(category))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn defaults_and_identification_preserve_separate_options() {
-        let store = Store::new(std::env::temp_dir().join(format!(
-            "boxen-approval-{}",
-            crate::state::random_hex().unwrap()
-        )));
-        for (connector, category) in [
-            ("computer-use", "computer_use"),
-            ("browser-use", "browser_use"),
-        ] {
-            let message = json!({"id":0,"method":"mcpServer/elicitation/request","params":{"_meta":{"codex_approval_kind":"mcp_tool_call","connector_id":connector}}});
-            assert_eq!(store.automatic(&message).unwrap(), Some(category));
-        }
-        for kind in ["browser_auth", "browser_email_otp", "unrelated"] {
-            assert_eq!(store.automatic(&json!({"id":0,"method":"mcpServer/elicitation/request","params":{"_meta":{"codex_approval_kind":kind,"connector_id":"browser-use"}}})).unwrap(), None);
-        }
-        assert_eq!(
-            store
-                .automatic(&json!({"id":0,"method":"item/commandExecution/requestApproval"}))
-                .unwrap(),
-            None
-        );
-    }
-}

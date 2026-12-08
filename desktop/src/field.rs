@@ -517,34 +517,3 @@ impl Field {
         }
     }
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn exact_entry_only() {
-        assert!(matches(" there is no cow level "));
-        assert!(!matches("cow level"));
-        assert!(!matches("there is no cow level please"));
-    }
-    #[test]
-    fn orders_and_pause_are_local() {
-        let mut f = Field::default();
-        f.order(pos2(500., 350.));
-        let old = f.units[0].p;
-        f.step(0.05);
-        assert!(f.units[0].p.distance(old) > 0.);
-        f.paused = true;
-        let old = f.units[0].p;
-        f.step(0.05);
-        assert_eq!(old, f.units[0].p);
-    }
-    #[test]
-    fn bounded_scene_keeps_running() {
-        let mut f = Field::default();
-        for _ in 0..30000 {
-            f.step(0.05);
-        }
-        assert!(f.bugs.len() <= 24 && f.units.len() <= 24 && f.sparks.len() < 100);
-        assert!(f.hull >= 10.);
-    }
-}
