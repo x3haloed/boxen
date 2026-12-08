@@ -97,6 +97,23 @@ def work(prompt):
     notification("item/started", {"item": {"id": "thought", "type": "reasoning", "summary": []}})
     notification("item/reasoning/summaryTextDelta", {"itemId": "thought", "delta": "Checking the remote workspace."})
     notification("item/started", {"item": {"id": "command", "type": "commandExecution", "command": "fixture command", "status": "inProgress"}})
+    if prompt == 'New request after import':
+        def conversation(args, call_id):
+            return mcp_call('tools/call', {'name':'boxen_conversation','arguments':args}, ident=call_id)['result']
+        def page(args, call_id):
+            response = conversation(args, call_id)
+            assert not response['isError'], response
+            return json.loads(response['content'][0]['text'])
+        first = page({'limit':1}, 2000)
+        original = first['messages'][0]
+        assert original['role'] == 'user' and original['text'] == 'Original source question'
+        assert original['timestamp_ms'] == 1600000000000
+        second = page({'cursor':first['next_cursor'], 'limit':1}, 2001)
+        assert second['messages'][0]['text'] == 'Native historical answer 🐈'
+        search = page({'query':'historical answer'}, 2002)
+        assert search['messages'][0]['text'] == 'historical answer 🐈' and search['match']['byte'] == 7
+        assert conversation({'thread_id':'f'*64}, 2003)['isError']
+        assert conversation({'cursor':'f'*64 + ':1:0'}, 2004)['isError']
     if prompt.startswith('CAMPFIRE_GUEST:'):
         args = json.loads(prompt.split(':', 1)[1])
         reply = mcp_call('tools/call', {'name':'boxen_campfire','arguments':args})['result']

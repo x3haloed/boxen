@@ -122,6 +122,7 @@ with DaemonCluster(extra_args=['--codex', str(fixture)], prefix='boxen-thread-im
     assert any(e['kind'] == 'status' and e['data']['status'] == 'completed' for e in received)
     assert next(e['data']['id'] for e in received if e['kind'] == 'backend_thread') == NATIVE
     assert not any(e['kind'] == 'backend_session_rebuilt' for e in received)
+    assert sum(e['kind'] == 'resident_bridge_result' and e['data']['tool'] == 'boxen_conversation' for e in received) == 5
     assert operation(0, {'op': 'thread_result', 'id': follow_id})['response'] == 'Fixture result'
     assert all(r['params'].get('excludeTurns') is True for r in log() if r.get('method') == 'thread/resume')
     first_prompt = next(r['params']['input'] for r in log()

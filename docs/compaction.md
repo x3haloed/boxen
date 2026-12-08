@@ -27,3 +27,5 @@ Three external findings informed this design (results are task/model-specific an
 - **Append-only addressable observation stores** allow exact lookup by stable ID without re-executing tools, while demonstrating that archive retrievability and model attention remain separate concerns ([arXiv:2607.25066](https://arxiv.org/html/2607.25066v1)).
 
 Across existing runtimes (Codex native context compaction, Pi verbatim trees, OpenCode/Vercel message pruning, Claude context editing), the key lesson for Boxen is that a plausible-looking rewrite that drops a nuance or qualification is worse for a long-lived resident than an explicit, recoverable omission.
+
+Managed runtimes expose `boxen_conversation` on the current run's Boxen connection. Anonymous threads and residents can page or search their own journaled conversation, including original text captured by imports. It uses the calling run's canonical thread and remains available after native compaction or a conversation move. It returns retained text from the conversation; native content Boxen never captured stays outside that history.

@@ -177,6 +177,114 @@ fn parse_source_time(s: &str) -> Option<u64> {
     Some((((days * 24 + hour) * 60 + minute) * 60 + seconds) * 1000 + ms)
 }
 
+pub(crate) const OWN_CONVERSATION: &str = "boxen_conversation";
+
+pub(crate) fn own_conversation_tool() -> crate::agent_tools::ToolSpec {
+    crate::agent_tools::ToolSpec::new(
+        OWN_CONVERSATION,
+        "This read-only tool pages through this conversation's retained user and assistant text, including imported history, oldest first. Timestamps are Unix milliseconds when available. Long messages span pages with the same run_id and seq and consecutive byte offsets. cursor takes next_cursor from a prior page. An optional literal, case-sensitive query starts the page at the first matching message and returns the matching byte and next_match cursor. next_match with the same query continues the search; next_cursor without a query continues reading. This tool addresses only the conversation of the calling run.",
+        json!({"type":"object","properties":{"cursor":{"type":"string"},"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":40}},"additionalProperties":false}),
+    )
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnConversationRequest {
+    cursor: Option<String>,
+    query: Option<String>,
+    limit: Option<usize>,
+}
+
+pub(crate) fn own_conversation(jobs: &Jobs, caller: &Run, args: Value) -> Result<Value> {
+    let args: OwnConversationRequest = serde_json::from_value(args)?;
+    let query = args.query.as_deref();
+    if query.is_some_and(|q| q.is_empty() || q.len() > 1024) {
+        return Err("A conversation search has 1–1024 bytes of literal text".into());
+    }
+    let snapshot = caller.snapshot();
+    let runs = jobs.thread_runs(&snapshot.record.spec.thread_id);
+    let (first, seq, offset) = if let Some(cursor) = &args.cursor {
+        let (run, location) = cursor
+            .split_once(':')
+            .ok_or("Invalid conversation cursor")?;
+        let (seq, offset) = location
+            .split_once(':')
+            .ok_or("Invalid conversation cursor")?;
+        let first = runs
+            .iter()
+            .position(|r| r.context_run_id().as_ref() == run)
+            .ok_or("Cursor is unavailable in this conversation")?;
+        (first, seq.parse::<u64>()?, offset.parse::<usize>()?)
+    } else {
+        (0, 0, 0)
+    };
+    let limit = args.limit.unwrap_or(20).clamp(1, 40);
+    let mut messages = Vec::new();
+    let mut bytes = 0;
+    let mut next_cursor = None;
+    let mut hit = None;
+    let mut next_match = None;
+    let mut cursor_seen = seq == 0 && args.cursor.is_none();
+    for (index, run) in runs.into_iter().enumerate().skip(first) {
+        run.visit_conversation(|run_id, event, role, text, time| {
+            let start = if index == first && event.seq == seq {
+                if !text.is_char_boundary(offset) {
+                    return Err("Conversation cursor does not address a text boundary".into());
+                }
+                cursor_seen = true;
+                offset
+            } else if !cursor_seen {
+                return Ok(true);
+            } else {
+                0
+            };
+            let start = if let Some(query) = query.filter(|_| hit.is_none()) {
+                let Some(position) = text[start..].find(query) else {
+                    return Ok(true);
+                };
+                let found = start + position;
+                hit = Some(json!({"run_id":run_id,"seq":event.seq,"byte":found}));
+                next_match = Some(format!("{run_id}:{}:{}", event.seq, found + query.len()));
+                // A match deep in a long message remains visible in the first page.
+                found
+            } else {
+                start
+            };
+            if start == text.len() {
+                return Ok(true);
+            }
+            if messages.len() == limit || READ_BUDGET_BYTES - bytes < 1024 {
+                next_cursor = Some(format!("{run_id}:{}:{start}", event.seq));
+                return Ok(false);
+            }
+            // JSON string escaping can grow a byte to six. Reserve room for metadata.
+            let budget = (READ_BUDGET_BYTES - bytes - 512) / 6;
+            let mut end = (start + budget).min(text.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            let page = json!({"run_id":run_id,"seq":event.seq,"role":role,"timestamp_ms":time,
+                "byte_offset":start,"message_bytes":text.len(),"text":&text[start..end]});
+            bytes += serde_json::to_vec(&page)?.len() + 1;
+            messages.push(page);
+            if end < text.len() {
+                next_cursor = Some(format!("{run_id}:{}:{end}", event.seq));
+                return Ok(false);
+            }
+            Ok(true)
+        })?;
+        if !cursor_seen || next_cursor.is_some() {
+            break;
+        }
+    }
+    if !cursor_seen {
+        return Err("Cursor is unavailable in this conversation".into());
+    }
+    caller.diagnostic(Level::Debug, "conversation.page",
+        || json!({"search":query.is_some(),"messages":messages.len(),"has_more":next_cursor.is_some()}), || Value::Null);
+    Ok(json!({"messages":messages,"next_cursor":next_cursor,"match":hit,"next_match":next_match}))
+}
+
 /// Returns true if `thread_id` is registered as a resident OR if any retained run
 /// in that thread carries a resident attachment or resident_id.
 pub fn is_resident_thread(jobs: &Jobs, thread_id: &str) -> bool {

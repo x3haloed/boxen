@@ -691,7 +691,9 @@ fn read(jobs: &Arc<Jobs>, run: &Arc<Run>, machine: &Machine, args: &Value) -> Re
             .filter(|event| event["seq"] == seq)
             .ok_or("The selected retained event is unavailable")?;
         if event["kind"] == "held_followup" {
-            return Err("Pending operator follow-up details are available to network operators".into());
+            return Err(
+                "Pending operator follow-up details are available to network operators".into(),
+            );
         }
         let encoded = serde_json::to_string(event)?;
         let (text, next_offset) = text_page(&encoded, args["offset"].as_u64().unwrap_or(0))?;
@@ -868,7 +870,12 @@ fn files(jobs: &Arc<Jobs>, run: &Arc<Run>, args: &Value) -> Result<Value> {
 pub fn is_tool(name: &str) -> bool {
     matches!(
         name,
-        "boxen_machines" | "boxen_work" | "boxen_thread_files" | "boxen_threads" | crate::knowledge::TOOL
+        "boxen_machines"
+            | "boxen_work"
+            | "boxen_thread_files"
+            | "boxen_threads"
+            | crate::knowledge::TOOL
+            | thread_history::OWN_CONVERSATION
     )
 }
 
@@ -902,11 +909,15 @@ fn search_network(jobs: &Arc<Jobs>, run: &Run, args: &Value) -> Result<Value> {
         });
         for (machine, reply) in batch.iter().zip(replies) {
             let payload = reply.and_then(|mut reply| {
-                let searched = reply["searched_threads"].as_u64()
+                let searched = reply["searched_threads"]
+                    .as_u64()
                     .ok_or("Search response has no searched thread count")?;
-                let matches = reply["total_matches"].as_u64()
+                let matches = reply["total_matches"]
+                    .as_u64()
                     .ok_or("Search response has no match count")?;
-                let rows = reply["results"].as_array_mut().map(std::mem::take)
+                let rows = reply["results"]
+                    .as_array_mut()
+                    .map(std::mem::take)
                     .ok_or("Search response has no result rows")?;
                 Ok((searched, matches, rows))
             });
@@ -939,7 +950,9 @@ fn search_network(jobs: &Arc<Jobs>, run: &Run, args: &Value) -> Result<Value> {
         // coverage across hosts, then use each host's ordering as a tie-breaker.
         candidates.sort_by(|(rank_a, a), (rank_b, b)| {
             let terms = |row: &Value| row["matched_terms"].as_array().map_or(0, Vec::len);
-            b["phrase_match"].as_bool().unwrap_or(false)
+            b["phrase_match"]
+                .as_bool()
+                .unwrap_or(false)
                 .cmp(&a["phrase_match"].as_bool().unwrap_or(false))
                 .then_with(|| terms(b).cmp(&terms(a)))
                 .then_with(|| rank_a.cmp(rank_b))
@@ -971,8 +984,10 @@ fn search_network(jobs: &Arc<Jobs>, run: &Run, args: &Value) -> Result<Value> {
     run.diagnostic(
         crate::logging::Level::Debug,
         "thread_history.network_search",
-        || json!({"hosts_searched":result["hosts_searched"],"hosts_unavailable":unavailable_count,
-                  "returned":result["returned"],"total_matches":total_matches}),
+        || {
+            json!({"hosts_searched":result["hosts_searched"],"hosts_unavailable":unavailable_count,
+                  "returned":result["returned"],"total_matches":total_matches})
+        },
         || Value::Null,
     );
     Ok(result)
@@ -994,7 +1009,9 @@ fn threads(jobs: &Arc<Jobs>, run: &Arc<Run>, args: &Value) -> Result<Value> {
     }
     let selector = args["machine"].as_str();
     let mut forwarded = args.clone();
-    let obj = forwarded.as_object_mut().ok_or("History arguments must be an object")?;
+    let obj = forwarded
+        .as_object_mut()
+        .ok_or("History arguments must be an object")?;
     obj.remove("machine");
     if matches!(args["action"].as_str(), Some("list" | "search")) {
         obj.insert("exclude_thread_id".into(), json!(record.spec.thread_id));
@@ -1031,6 +1048,9 @@ pub fn call(
         match name {
             "boxen_machines" => inventory(jobs, &run.owner(), &args),
             "boxen_thread_files" => files(jobs, run, &args),
+            thread_history::OWN_CONVERSATION => {
+                thread_history::own_conversation(jobs, run, args.clone())
+            }
             "boxen_threads" => threads(jobs, run, &args),
             "boxen_work" => {
                 let machine = work_machine(jobs, run, &args)?;
@@ -1066,6 +1086,7 @@ pub fn tools_for(jobs: &Jobs, resident: bool) -> Vec<crate::agent_tools::ToolSpe
             json!({"type":"object","properties":{"action":{"type":"string","enum":["list","request","handoff","read","steer","cancel","respond"]},"machine":{"type":"string"},"request_id":{"type":"string"},"thread_id":{"type":"string"},"after_request_id":{"type":"string"},"cursor":{"type":"object"},"prompt":{"type":"string"},"backend":{"type":"string"},"required_capabilities":{"type":"array","items":{"type":"string","enum":crate::runtime::Capability::ALL}},"cwd":{"type":"string"},"model":{"type":"string"},"attachments":{"type":"array","items":{"type":"string"},"maxItems":8},"after":{"type":"integer","minimum":0},"event_seq":{"type":"integer","minimum":1},"offset":{"type":"integer","minimum":0},"response_offset":{"type":"integer","minimum":0},"wait_ms":{"type":"integer","minimum":0,"maximum":20000},"backend_request_id":{},"result":{}},"required":["action"],"additionalProperties":false}),
         ),
         crate::jobs::thread_workspace::tool(),
+        thread_history::own_conversation_tool(),
     ];
     list.extend(crate::knowledge::tool(jobs));
     if !resident && thread_history::agent_continuity_enabled() {

@@ -1501,6 +1501,62 @@ impl Run {
             .collect::<Result<Vec<_>>>()?;
         Ok((inner.snapshot.clone(), events))
     }
+    pub(crate) fn visit_conversation(
+        &self,
+        mut visit: impl FnMut(&str, &Event, &str, &str, Option<u64>) -> Result<bool>,
+    ) -> Result<()> {
+        let inner = self.inner.lock().unwrap();
+        let record = &inner.snapshot.record;
+        let imported = record.imported.is_some() || record.transcript_import.is_some();
+        let positions = Journal::ordered(
+            [
+                "user_message",
+                "assistant_message",
+                "codex_import_turn",
+                "inference_message",
+            ]
+            .into_iter()
+            .flat_map(|kind| inner.journal.positions(kind).iter().copied())
+            .chain(inner.journal.completed_items.iter().copied()),
+        );
+        let mut turn_time = None;
+        for event in inner.journal.read(positions.into_iter()) {
+            let event = event?;
+            let (role, text) = match event.kind.as_str() {
+                "codex_import_turn" => {
+                    turn_time = crate::thread_history::codex_turn_timestamp(&event);
+                    continue;
+                }
+                "user_message"
+                    if imported || record.is_person_request() || event.data["steering"] == true =>
+                {
+                    ("user", event.data["text"].as_str())
+                }
+                "inference_message" if record.transcript_import.is_some() => (
+                    event.data["role"].as_str().unwrap_or_default(),
+                    event.data["content"].as_str(),
+                ),
+                _ => (
+                    "assistant",
+                    assistant_text(&event).map(|text| match text {
+                        AssistantText::Final(text) | AssistantText::Commentary(text) => text,
+                    }),
+                ),
+            };
+            if let Some(text) = text.filter(|s| !s.is_empty()) {
+                let time = if imported {
+                    crate::thread_history::imported_timestamp(&event).or(turn_time)
+                } else {
+                    Some(event.at)
+                };
+                if !visit(&record.spec.id, &event, role, text, time)? {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn response_progress(
         &self,
         kind: &str,
