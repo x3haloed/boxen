@@ -243,17 +243,40 @@ with tempfile.TemporaryDirectory(prefix='boxen-claude-smoke-') as directory:
             return {'uuid': record_id, 'parentUuid': parent, 'sessionId': native, 'cwd': str(workspace),
                     'type': role, 'message': {'role': role, 'content': content}, **fields}
 
+        old_native = str(uuid.uuid4())
+        old_source = project / (old_native + '.jsonl')
+        previous = [
+            entry('user', None, 'user', 'Original user request'),
+            {**entry('rewound', 'user', 'assistant', 'Abandoned reply'),
+             'cwd': str(workspace / 'subdirectory')},
+            entry('earlier', 'user', 'assistant', 'Original answer'),
+            entry('preserved', 'earlier', 'user', 'Compaction prompt'),
+        ]
         rows = [
             {'type': 'custom-title', 'sessionId': native, 'customTitle': 'Imported fixture'},
-            entry('user', None, 'user', 'Original user request'),
-            entry('rewound', 'user', 'assistant', 'Abandoned reply'),
-            entry('tool', 'user', 'assistant', [{'type': 'tool_use', 'input': {'secret': 'Tool payload'}}]),
+            {'type': 'derived-from', 'sessionId': native, 'sessions': [
+                {'type': 'claude_code_session', 'id': old_native, 'via': 'launch', 'started': native},
+            ]},
+            entry('boundary', None, 'system', '', subtype='compact_boundary',
+                  logicalParentUuid='preserved'),
+            entry('summary', 'boundary', 'user', 'Compaction summary', isCompactSummary=True),
+            entry('preserved', 'summary', 'user', 'Compaction prompt'),
+            entry('tool', 'preserved', 'assistant', [{'type': 'tool_use', 'input': {'secret': 'Tool payload'}}]),
             entry('result', 'tool', 'user', [{'type': 'tool_result', 'content': 'Tool result'}]),
-            entry('answer', 'result', 'assistant', 'Original answer'),
+            entry('answer', 'result', 'assistant', 'Answer after compaction'),
             entry('hidden', 'answer', 'assistant', 'Sidechain response', isSidechain=True),
         ]
         source.write_text(''.join(json.dumps(row) + '\n' for row in rows))
         args = ('import-claude', *remote, native, str(workspace), '--id', ident)
+        try:
+            call({'op': 'thread_import', 'spec': {
+                'id': ident, 'backend': 'claude', 'backend_thread_id': native, 'cwd': str(workspace)}})
+        except urllib.error.HTTPError as error:
+            assert error.code == 422 and 'before a compaction boundary' in error.read().decode()
+        else:
+            raise AssertionError('A compacted session without its prefix was accepted')
+        old_source.write_text(''.join(json.dumps({**row, 'sessionId': old_native}) + '\n'
+                                      for row in previous))
         imported = json.loads(cli(0, *args))
         assert imported['backend_thread'] == native and imported['status'] == 'completed'
         assert imported['record']['spec']['backend'] == 'claude'
@@ -263,6 +286,7 @@ with tempfile.TemporaryDirectory(prefix='boxen-claude-smoke-') as directory:
         history, _ = collect(ident)
         assert [(event['kind'], event['data']['text']) for event in history if 'text' in event['data']] == [
             ('user_message', 'Original user request'), ('assistant_message', 'Original answer'),
+            ('user_message', 'Compaction prompt'), ('assistant_message', 'Answer after compaction'),
         ]
         assert call({'op': 'thread_result', 'id': ident})['response'] is None
         assert not any(event['kind'] == 'backend_prompt_started' for event in history)
@@ -284,6 +308,7 @@ with tempfile.TemporaryDirectory(prefix='boxen-claude-smoke-') as directory:
         processes[1].wait(timeout=5)
         processes[1], tokens[1] = boot(1)
         source.unlink()
+        old_source.unlink()
         assert json.loads(cli(0, *args)) == imported and collect(ident)[0] == history
         (workspace / '.claude-fixture-session').unlink()
         failed = start('Missing imported session', thread=ident)

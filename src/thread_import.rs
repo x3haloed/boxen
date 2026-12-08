@@ -159,7 +159,9 @@ impl Jobs {
                     Target::Runtime,
                     "thread_import.claude_history_read",
                     Context::run(&spec.id, &spec.id, owner),
-                    || json!({"backend_thread_id":spec.backend_thread_id,"turns":source.1.len()}),
+                    || json!({"backend_thread_id":spec.backend_thread_id,"turns":source.1.len(),
+                        "compaction_boundaries":source.0["compaction_boundaries"],
+                        "source_sessions":source.0["source_sessions"]}),
                     || Value::Null,
                 );
                 source
