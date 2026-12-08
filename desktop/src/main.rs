@@ -830,27 +830,27 @@ impl Desktop {
                                 let list = self.data.catalogs.entry(key.peer.clone()).or_default();
                                 if let Some(t) = list.iter_mut().find(|t| t.key == key) {
                                     if !t.runs.iter().any(|r| r["record"]["spec"]["id"] == id) {
-                                        t.runs.push(snapshot)
+                                        t.push_run(snapshot);
                                     }
                                 } else {
-                                    list.insert(
-                                        0,
-                                        Conversation {
-                                            key,
-                                            title: snapshot["record"]["spec"]["prompt"]
-                                                .as_str()
-                                                .and_then(|prompt| prompt.lines().next())
-                                                .filter(|line| !line.trim().is_empty())
-                                                .or_else(|| {
-                                                    p.spec["attachments"][0]["name"].as_str()
-                                                })
-                                                .unwrap_or("Untitled thread")
-                                                .chars()
-                                                .take(72)
-                                                .collect(),
-                                            runs: vec![snapshot],
-                                        },
-                                    );
+                                    let mut thread = Conversation {
+                                        key,
+                                        title: snapshot["record"]["spec"]["prompt"]
+                                            .as_str()
+                                            .and_then(|prompt| prompt.lines().next())
+                                            .filter(|line| !line.trim().is_empty())
+                                            .or_else(|| {
+                                                p.spec["attachments"][0]["name"].as_str()
+                                            })
+                                            .unwrap_or("Untitled thread")
+                                            .chars()
+                                            .take(72)
+                                            .collect(),
+                                        runs: Vec::new(),
+                                        index: model::RunIndex::default(),
+                                    };
+                                    thread.push_run(snapshot);
+                                    list.insert(0, thread);
                                 }
                                 self.accept_pending(&p);
                                 self.persist();
@@ -1007,14 +1007,30 @@ impl Desktop {
             }
         }
         for thread in self.data.catalogs.values().flatten() {
-            for run in &thread.runs {
-                let Some(id) = run["record"]["spec"]["id"].as_str() else {
-                    continue;
-                };
-                if !terminal(run) {
-                    self.data.saved.reply_watches.entry(thread.key.peer.clone()).or_default().insert(id.into());
-                } else if self.data.saved.reply_watches.get(&thread.key.peer).is_some_and(|runs| runs.contains(id)) {
-                    selected.push((thread.key.clone(), run.clone()));
+            for &idx in &thread.index.active {
+                if let Some(id) = thread
+                    .runs
+                    .get(idx)
+                    .and_then(|run| run["record"]["spec"]["id"].as_str())
+                {
+                    self.data
+                        .saved
+                        .reply_watches
+                        .entry(thread.key.peer.clone())
+                        .or_default()
+                        .insert(id.into());
+                }
+            }
+            if let Some(watched) = self.data.saved.reply_watches.get(&thread.key.peer)
+                && !watched.is_empty()
+            {
+                for run in &thread.runs {
+                    if let Some(id) = run["record"]["spec"]["id"].as_str()
+                        && terminal(run)
+                        && watched.contains(id)
+                    {
+                        selected.push((thread.key.clone(), run.clone()));
+                    }
                 }
             }
         }
@@ -1503,16 +1519,7 @@ fn thread_rows(
         }
     }
     // Most recently accepted work first, across machines.
-    threads.sort_by_key(|(_, thread)| {
-        std::cmp::Reverse(
-            thread
-                .runs
-                .iter()
-                .filter_map(|run| run["record"]["created_at"].as_u64())
-                .max()
-                .unwrap_or(0),
-        )
-    });
+    threads.sort_by_key(|(_, thread)| std::cmp::Reverse(thread.index.max_created_at.unwrap_or(0)));
     if threads.is_empty() {
         ui.weak("No anonymous threads.");
         return;
@@ -1525,7 +1532,7 @@ fn thread_rows(
         matches = true;
         let selected = data.selected_thread.as_ref() == Some(&thread.key);
         let latest = thread.runs.last();
-        let has_background = thread.runs.iter().rev().skip(1).any(|run| !terminal(run));
+        let has_background = thread.index.has_background;
         let state = if data.errors.contains_key(&dest.key) {
             "unseen"
         } else {
@@ -1541,7 +1548,7 @@ fn thread_rows(
                 _ => "unknown",
             }
         };
-        let observed = watchlist::latest_visible(data, &thread.key, &thread.runs);
+        let observed = watchlist::latest_visible_indexed(data, &thread.index.tags);
         let status = if has_background && state != "unseen" {
             format!("{state} +bg")
         } else {
@@ -1557,7 +1564,12 @@ fn thread_rows(
         let age = observed
             .as_ref()
             .map(|event| crate::pulse::age(event.at))
-            .or_else(|| watchlist::accepted_age(&thread.runs).map(|age| format!("~{age}")))
+            .or_else(|| {
+                thread
+                    .index
+                    .max_created_at
+                    .map(|at| format!("~{}", crate::pulse::age(at)))
+            })
             .unwrap_or_else(|| "—".into());
         let response = ui.push_id((&thread.key.peer, &thread.key.id), |ui| {
             watchlist::Row {

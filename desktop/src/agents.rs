@@ -45,6 +45,7 @@ struct Peer {
     incidents: Vec<Value>,
     latest: HashMap<String, Activity>,
     histories: HashMap<String, Vec<Value>>,
+    history_index: HashMap<String, crate::model::RunIndex>,
     metadata_error: Option<String>,
     runs_error: Option<String>,
     loaded: bool,
@@ -87,20 +88,20 @@ impl State {
                 .filter_map(|resident| {
                     let id = resident["id"].as_str()?;
                     let thread = resident["thread_id"].as_str().unwrap_or(id);
-                    Some((id, state.histories.get(thread)?))
+                    let runs = state.histories.get(thread)?;
+                    let index = state.history_index.get(thread)?;
+                    (!index.active.is_empty()).then_some((id, runs, index))
                 })
-                .flat_map(move |(id, runs)| {
-                    runs.iter()
-                        .filter(|run| !crate::model::terminal(run))
-                        .map(move |run| {
-                            (
-                                ThreadKey {
-                                    peer: peer.clone(),
-                                    id: id.into(),
-                                },
-                                run,
-                            )
-                        })
+                .flat_map(move |(id, runs, index)| {
+                    index.active.iter().filter_map(move |&i| {
+                        Some((
+                            ThreadKey {
+                                peer: peer.clone(),
+                                id: id.into(),
+                            },
+                            runs.get(i)?,
+                        ))
+                    })
                 })
         })
     }
@@ -152,6 +153,7 @@ impl State {
         p.runs_error = None;
         p.latest.clear();
         p.histories.clear();
+        p.history_index.clear();
         let identities: std::collections::HashSet<&str> = runs
             .iter()
             .filter(|r| {
@@ -174,7 +176,7 @@ impl State {
                 p.histories.entry(thread.into()).or_default().push(compact);
             }
         }
-        for history in p.histories.values_mut() {
+        for (thread, history) in &mut p.histories {
             history.sort_by_key(|r| {
                 (
                     r["record"]["created_at"].as_u64().unwrap_or(0),
@@ -184,6 +186,10 @@ impl State {
                         .to_owned(),
                 )
             });
+            p.history_index.insert(
+                thread.clone(),
+                crate::model::RunIndex::from_runs(peer, history),
+            );
         }
 
         for r in runs {
@@ -560,10 +566,19 @@ fn watch_resident(
         peer: destination.key.clone(),
         id: id.into(),
     };
-    let runs = data.agents.history(&key).unwrap_or_default();
+    let thread = resident["thread_id"].as_str().unwrap_or(id);
+    let runs = if peer.loaded {
+        peer.histories
+            .get(thread)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    } else {
+        &[]
+    };
+    let index = peer.loaded.then(|| peer.history_index.get(thread)).flatten();
     let (signal, line, detail) = status(peer, id);
     let offline = data.errors.contains_key(&key.peer) || peer.metadata_error.is_some();
-    let event = crate::watchlist::latest_visible(data, &key, runs);
+    let event = index.and_then(|idx| crate::watchlist::latest_visible_indexed(data, &idx.tags));
     let last = if offline {
         "offline"
     } else {
@@ -595,7 +610,11 @@ fn watch_resident(
                 age: &event
                     .as_ref()
                     .map(|event| crate::pulse::age(event.at))
-                    .or_else(|| crate::watchlist::accepted_age(runs).map(|age| format!("~{age}")))
+                    .or_else(|| {
+                        index
+                            .and_then(|idx| idx.max_created_at)
+                            .map(|at| format!("~{}", crate::pulse::age(at)))
+                    })
                     .unwrap_or_else(|| "—".into()),
                 selected: data.selected_thread.as_ref() == Some(&key),
                 muted: offline,

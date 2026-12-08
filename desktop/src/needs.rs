@@ -18,15 +18,13 @@ pub struct Active<'a> {
 
 pub fn active_runs(data: &Data) -> impl Iterator<Item = Active<'_>> {
     let threads = data.catalogs.values().flatten().flat_map(|thread| {
-        thread
-            .runs
-            .iter()
-            .filter(|run| !terminal(run))
-            .map(|run| Active {
+        thread.index.active.iter().filter_map(|&i| {
+            Some(Active {
                 key: thread.key.clone(),
-                run,
+                run: thread.runs.get(i)?,
                 resident: false,
             })
+        })
     });
     threads.chain(data.agents.active_runs().map(|(key, run)| Active {
         key,

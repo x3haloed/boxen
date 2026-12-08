@@ -194,38 +194,85 @@ pub fn opens(ui: &egui::Ui, response: &egui::Response) -> Option<bool> {
     }
 }
 
+fn consider_transcript<'a>(
+    t: &'a crate::model::Transcript,
+    latest: &mut Option<&'a Visible>,
+    activity: &mut Option<&'a Visible>,
+) {
+    if let Some((_, event)) = &t.latest_visible
+        && latest.is_none_or(|best| event.at >= best.at)
+    {
+        *latest = Some(event);
+    }
+    if let Some(event) = &t.latest_activity
+        && activity.is_none_or(|best| event.at >= best.at)
+    {
+        *activity = Some(event);
+    }
+}
+
 /// LAST names the latest activity (a status change only when nothing else
 /// was observed); AGE counts from the latest visible event, status included.
 pub fn latest_visible(data: &Data, key: &ThreadKey, runs: &[Value]) -> Option<Visible> {
-    let transcripts: Vec<_> = runs
-        .iter()
-        .filter_map(|run| {
-            let id = run["record"]["spec"]["id"].as_str()?;
-            data.transcripts.get(&run_key(&key.peer, id))
-        })
-        .collect();
-    let latest = transcripts
-        .iter()
-        .filter_map(|t| t.latest_visible.as_ref().map(|(_, event)| event))
-        .max_by_key(|event| event.at)?;
-    let label = transcripts
-        .iter()
-        .filter_map(|t| t.latest_activity.as_ref())
-        .max_by_key(|event| event.at)
-        .map_or(latest.label, |event| event.label);
+    if data.transcripts.is_empty() || runs.is_empty() {
+        return None;
+    }
+    let mut tag = String::with_capacity(key.peer.len() + 65);
+    tag.push_str(&key.peer);
+    tag.push(':');
+    let prefix = tag.len();
+    let mut latest = None;
+    let mut activity = None;
+    for run in runs {
+        let Some(id) = run["record"]["spec"]["id"].as_str() else {
+            continue;
+        };
+        tag.truncate(prefix);
+        tag.push_str(id);
+        if let Some(t) = data.transcripts.get(&tag) {
+            consider_transcript(t, &mut latest, &mut activity);
+        }
+    }
+    let latest = latest?;
+    let label = activity.map_or(latest.label, |event| event.label);
     Some(Visible {
         at: latest.at,
         label,
     })
 }
 
-/// AGE for rows this client has not observed: time since the latest run was
-/// accepted. Callers prefix it with `~`.
-pub fn accepted_age(runs: &[Value]) -> Option<String> {
-    runs.iter()
-        .filter_map(|run| run["record"]["created_at"].as_u64())
-        .max()
-        .map(pulse::age)
+/// Same projection as [`latest_visible`], using pre-indexed `peer:run_id` tags
+/// to avoid per-frame JSON traversal and string allocations.
+pub fn latest_visible_indexed(
+    data: &Data,
+    tags: &std::collections::HashSet<String>,
+) -> Option<Visible> {
+    if data.transcripts.is_empty() || tags.is_empty() {
+        return None;
+    }
+    let mut latest = None;
+    let mut activity = None;
+    if data.transcripts.len() <= tags.len() {
+        for (tag, transcript) in &data.transcripts {
+            if (transcript.latest_visible.is_some() || transcript.latest_activity.is_some())
+                && tags.contains(tag)
+            {
+                consider_transcript(transcript, &mut latest, &mut activity);
+            }
+        }
+    } else {
+        for tag in tags {
+            if let Some(transcript) = data.transcripts.get(tag) {
+                consider_transcript(transcript, &mut latest, &mut activity);
+            }
+        }
+    }
+    let latest = latest?;
+    let label = activity.map_or(latest.label, |event| event.label);
+    Some(Visible {
+        at: latest.at,
+        label,
+    })
 }
 
 pub struct RepoObservation {
@@ -569,5 +616,50 @@ mod tests {
         };
         frame(vec![egui::Event::PointerMoved(egui::pos2(270., pos.y)), edge(true)]);
         assert_eq!(frame(vec![edge(false)]).1, Some(false));
+    }
+
+    #[test]
+    fn indexed_latest_visible_and_run_index_match_direct_scan() {
+        let key = ThreadKey {
+            peer: "peer-a".into(),
+            id: "thread-1".into(),
+        };
+        let runs = vec![
+            serde_json::json!({"record":{"spec":{"id":"r1"},"created_at":100},"status":"running"}),
+            serde_json::json!({"record":{"spec":{"id":"r2"},"created_at":250},"status":"completed"}),
+            serde_json::json!({"record":{"spec":{"id":"r3"},"created_at":200},"status":"completed"}),
+        ];
+        let index = crate::model::RunIndex::from_runs(&key.peer, &runs);
+        assert_eq!(index.max_created_at, Some(250));
+        assert_eq!(index.active, vec![0]);
+        assert!(index.has_background);
+
+        let mut data = Data::default();
+        assert!(latest_visible_indexed(&data, &index.tags).is_none());
+
+        let mut t1 = crate::model::Transcript::default();
+        t1.latest_visible = Some((1, Visible { at: 150, label: "status" }));
+        t1.latest_activity = Some(Visible { at: 140, label: "tool" });
+        data.transcripts.insert(run_key(&key.peer, "r1"), t1);
+
+        // Fewer transcripts than tags branch.
+        let indexed = latest_visible_indexed(&data, &index.tags).unwrap();
+        let direct = latest_visible(&data, &key, &runs).unwrap();
+        assert_eq!((indexed.at, indexed.label), (direct.at, direct.label));
+        assert_eq!((indexed.at, indexed.label), (150, "tool"));
+
+        // More transcripts than tags branch (add unrelated entries).
+        for i in 0..5 {
+            data.transcripts
+                .insert(run_key("other", &format!("x{i}")), Default::default());
+        }
+        let mut t2 = crate::model::Transcript::default();
+        t2.latest_visible = Some((2, Visible { at: 300, label: "done" }));
+        data.transcripts.insert(run_key(&key.peer, "r2"), t2);
+
+        let indexed = latest_visible_indexed(&data, &index.tags).unwrap();
+        let direct = latest_visible(&data, &key, &runs).unwrap();
+        assert_eq!((indexed.at, indexed.label), (direct.at, direct.label));
+        assert_eq!((indexed.at, indexed.label), (300, "tool"));
     }
 }

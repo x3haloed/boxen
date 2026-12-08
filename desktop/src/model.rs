@@ -31,11 +31,57 @@ pub struct Destination {
     pub label: String,
     pub address: String,
 }
+#[derive(Clone, Debug, Default)]
+pub struct RunIndex {
+    pub tags: HashSet<String>,
+    pub active: Vec<usize>,
+    pub max_created_at: Option<u64>,
+    pub has_background: bool,
+}
+impl RunIndex {
+    pub fn from_runs(peer: &str, runs: &[Value]) -> Self {
+        let mut index = Self::default();
+        for (i, run) in runs.iter().enumerate() {
+            index.record(peer, i, run, i + 1 < runs.len());
+        }
+        index
+    }
+
+    pub fn push(&mut self, peer: &str, index: usize, run: &Value) {
+        if index > 0 && self.active.last() == Some(&(index - 1)) {
+            self.has_background = true;
+        }
+        self.record(peer, index, run, false);
+    }
+
+    fn record(&mut self, peer: &str, index: usize, run: &Value, is_background: bool) {
+        if let Some(id) = run["record"]["spec"]["id"].as_str() {
+            self.tags.insert(crate::client::run_key(peer, id));
+        }
+        if let Some(at) = run["record"]["created_at"].as_u64() {
+            self.max_created_at = Some(self.max_created_at.map_or(at, |prev| prev.max(at)));
+        }
+        if !terminal(run) {
+            self.active.push(index);
+            if is_background {
+                self.has_background = true;
+            }
+        }
+    }
+}
 #[derive(Clone, Debug)]
 pub struct Conversation {
     pub key: ThreadKey,
     pub title: String,
     pub runs: Vec<Value>,
+    pub index: RunIndex,
+}
+impl Conversation {
+    pub fn push_run(&mut self, run: Value) {
+        let idx = self.runs.len();
+        self.index.push(&self.key.peer, idx, &run);
+        self.runs.push(run);
+    }
 }
 pub fn catalog(peer: &str, runs: &[Value]) -> Vec<Conversation> {
     // Any identity attachment excludes the whole conversation, including older runs.
@@ -55,7 +101,7 @@ pub fn catalog(peer: &str, runs: &[Value]) -> Vec<Conversation> {
             continue;
         }
         if let Some(thread) = out.iter_mut().find(|t| t.key.id == id) {
-            thread.runs.push(run.clone());
+            thread.push_run(run.clone());
         } else {
             let prompt = run["title"]
                 .as_str()
@@ -67,7 +113,7 @@ pub fn catalog(peer: &str, runs: &[Value]) -> Vec<Conversation> {
                 })
                 .or_else(|| run["record"]["spec"]["attachments"][0]["name"].as_str())
                 .unwrap_or("Untitled thread");
-            out.push(Conversation {
+            let mut thread = Conversation {
                 key: ThreadKey {
                     peer: peer.into(),
                     id: id.into(),
@@ -79,8 +125,11 @@ pub fn catalog(peer: &str, runs: &[Value]) -> Vec<Conversation> {
                     .chars()
                     .take(72)
                     .collect(),
-                runs: vec![run.clone()],
-            });
+                runs: Vec::new(),
+                index: RunIndex::default(),
+            };
+            thread.push_run(run.clone());
+            out.push(thread);
         }
     }
     out.reverse();
