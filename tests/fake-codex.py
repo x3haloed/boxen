@@ -508,8 +508,8 @@ for line in sys.stdin:
         result = {"config": {"model_reasoning_effort": "medium"}}
     elif method == "turn/start":
         params = request["params"]
-        assert params["input"][0]["text"].endswith("\n\n--- Message from the request author ---\n")
         prompt = params["input"][-1]["text"]
+        assert params["input"][0]["text"].endswith('\n\n--- Activation from Boxen ---\n' if prompt.startswith('Message activation') else '\n\n--- Message from the request author ---\n')
         if prompt == "TERMINAL_BEFORE_START_ACK":
             notification("turn/started", {"turn": {"id": "fixture-turn"}})
             notification("item/agentMessage/delta", {"itemId": "answer", "delta": "Early response."})

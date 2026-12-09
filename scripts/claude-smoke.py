@@ -353,6 +353,7 @@ with tempfile.TemporaryDirectory(prefix='boxen-claude-smoke-') as directory:
         assert not any(event['kind'] == 'managed_arrival_offered' for event in rows)
 
         (workspace / '.claude-fixture-session').write_text(native)
+        (homes[1] / 'person-name').write_text('Fixture Person\n')
         promotion = {'op':'resident_promote','spec':{'thread_id':ident,'name':'Promoted fixture',
             'identity':'Synthetic resident identity.','auto_activate':False}}
         resident = call(promotion)

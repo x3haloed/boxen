@@ -115,7 +115,7 @@ for line in sys.stdin:
         result('Queued turn finished.')
         continue
     context, prompt = (block['text'] for block in item['message']['content'])
-    assert context.endswith('\n\n--- Message from the request author ---\n')
+    assert context.endswith('\n\n--- Activation from Boxen ---\n' if prompt.startswith('Message activation') else '\n\n--- Message from the request author ---\n')
     stored.write_text(session)
     system('init', model=model)
     if prompt == 'HELD_FOLLOWUP_GATE':
@@ -216,7 +216,7 @@ for line in sys.stdin:
             assert 'Synthetic resident identity.' in context
             assert re.search(r'It is \w+, \d{1,2}:\d{2} [AP]M\.', context)
             if 'MAIL_TIMING_FIXTURE' in prompt:
-                assert 'The previous message from ' in context
+                assert 'The previous message from Fixture Person ' in context
             assert {'boxen_mailbox','boxen_send_message','boxen_conversation'} <= names
             assert not call('tools/call', {'name':'boxen_mailbox','arguments':{}})['isError']
             if 'PROJECTION_FIXTURE:' in prompt:
@@ -227,7 +227,7 @@ for line in sys.stdin:
                     'body':'Explicit words from the promoted resident.'})
                 assert success
                 assertions = [
-                    ('The previous thread message counts.', 'mail_received', 'Paired fixture'),
+                    ('The previous thread message counts.', 'mail_received', 'Fixture Person'),
                     ('Aster wrote these words.', 'mail_received', 'Aster fixture'),
                     ('Explicit words from the promoted resident.', 'mail_sent', 'Promoted fixture'),
                     ('Private promoted reply.', 'private_narration', 'Promoted fixture'),

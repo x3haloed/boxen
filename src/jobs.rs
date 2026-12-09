@@ -47,16 +47,20 @@ mod tests {
     #[test]
     fn native_prompt_retains_only_the_authors_words() {
         let authored = "  First line.\nSecond line.  ";
-        let blocks = managed_prompt("Synthetic execution metadata.", authored);
+        let blocks = managed_prompt("Synthetic execution metadata.", authored, false);
         let parts: Vec<_> = blocks
             .iter()
             .map(|block| block["text"].as_str().unwrap())
             .collect();
         assert_eq!(native_user_text(parts.iter().copied()), authored);
         assert_eq!(native_user_text([parts.concat().as_str()]), authored);
+        let activation = managed_prompt("Synthetic execution metadata.", "Mail envelope", true);
+        let context = activation[0]["text"].as_str().unwrap();
+        assert!(!context.contains(PERSON_MESSAGE_HEADER));
+        assert_eq!(native_user_text([context, "Mail envelope"]), "Mail envelope");
         let quotation =
             "Boxen-authored runtime context, separate from the request author:\nquoted by the user";
-        let quoted = managed_prompt("Synthetic execution metadata.", quotation);
+        let quoted = managed_prompt("Synthetic execution metadata.", quotation, false);
         assert_eq!(
             native_user_text(quoted.iter().map(|block| block["text"].as_str().unwrap())),
             quotation
@@ -556,10 +560,18 @@ impl Record {
 const MANAGED_CONTEXT_HEADER: &str =
     "Boxen-authored runtime context, separate from the request author:\n";
 const PERSON_MESSAGE_HEADER: &str = "\n\n--- Message from the request author ---\n";
+const ACTIVATION_HEADER: &str = "\n\n--- Activation from Boxen ---\n";
 
-pub(crate) fn managed_prompt(context: &str, prompt: &str) -> Vec<Value> {
+/// A mailbox activation is Boxen's envelope around other people's mail, so its
+/// boundary attributes it to Boxen rather than to a request author.
+pub(crate) fn managed_prompt(context: &str, prompt: &str, activation: bool) -> Vec<Value> {
+    let header = if activation {
+        ACTIVATION_HEADER
+    } else {
+        PERSON_MESSAGE_HEADER
+    };
     vec![
-        json!({"type":"text","text":format!("{MANAGED_CONTEXT_HEADER}{}{PERSON_MESSAGE_HEADER}", context.trim())}),
+        json!({"type":"text","text":format!("{MANAGED_CONTEXT_HEADER}{}{header}", context.trim())}),
         json!({"type":"text","text":prompt}),
     ]
 }
@@ -572,12 +584,16 @@ pub(crate) fn native_user_text<'a>(parts: impl IntoIterator<Item = &'a str>) -> 
         .first()
         .filter(|first| first.starts_with(MANAGED_CONTEXT_HEADER))
     {
-        if first.ends_with(PERSON_MESSAGE_HEADER) {
-            return parts[1..].join("\n");
+        for header in [PERSON_MESSAGE_HEADER, ACTIVATION_HEADER] {
+            if first.ends_with(header) {
+                return parts[1..].join("\n");
+            }
         }
-        if let Some((_, user)) = first.split_once(PERSON_MESSAGE_HEADER) {
-            parts[0] = user;
-            return parts.join("\n");
+        for header in [PERSON_MESSAGE_HEADER, ACTIVATION_HEADER] {
+            if let Some((_, user)) = first.split_once(header) {
+                parts[0] = user;
+                return parts.join("\n");
+            }
         }
     }
     if parts.len() > 1 && parts.last().is_some_and(|last| {
@@ -2303,9 +2319,20 @@ impl Jobs {
             return None;
         };
         let state = self.network_state().ok()?;
-        crate::network::member(&state, machine)
-            .ok()
-            .map(|member| member.label)
+        let member = crate::network::member(&state, machine).ok()?;
+        Some(self.person_name().unwrap_or(member.label))
+    }
+
+    /// One person operates a Boxen network. An optional host-local file supplies
+    /// their name, which a machine label otherwise stands in for.
+    fn person_name(&self) -> Option<String> {
+        let path = self.directory.parent()?.join("person-name");
+        if fs::metadata(&path).ok()?.len() > 256 {
+            return None;
+        }
+        let text = fs::read_to_string(path).ok()?;
+        let name = text.trim();
+        (!name.is_empty() && !name.contains(char::is_control)).then(|| name.to_owned())
     }
 
     pub(crate) fn correspondence_author_name(&self, message: &Message) -> Option<String> {

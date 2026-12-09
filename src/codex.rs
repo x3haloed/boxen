@@ -1091,6 +1091,7 @@ pub fn execute(
             + &execution_context
             + &rpc.jobs.attachments.context(&spec.attachments)),
         &spec.prompt,
+        record.mailbox.is_some(),
     );
     // An omitted turn override resumes the previous effort. Explicit reset therefore
     // resolves and sends a fresh default without changing the native thread.

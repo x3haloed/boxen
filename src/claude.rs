@@ -708,7 +708,7 @@ pub fn execute(
         json!({"backend":"claude","source":"request"}),
     )?;
     stream.send(json!({"type":"user","message":{"role":"user","content":
-        crate::jobs::managed_prompt(&context, &spec.prompt)
+        crate::jobs::managed_prompt(&context, &spec.prompt, record.mailbox.is_some())
     },"parent_tool_use_id":null,"session_id":""}))?;
 
     let mut turn = Turn {
@@ -753,7 +753,7 @@ pub fn execute(
                     let content = if file_context.is_empty() {
                         vec![json!({"type":"text","text":text})]
                     } else {
-                        crate::jobs::managed_prompt(&file_context, &text)
+                        crate::jobs::managed_prompt(&file_context, &text, false)
                     };
                     let message = json!({"text":text,"attachments":attachments,"steering":true,"update_id":update_id});
                     pending = Some(Steer {

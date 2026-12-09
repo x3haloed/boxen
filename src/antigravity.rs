@@ -988,7 +988,7 @@ fn begin_prompt(
     run.status("running", "Antigravity is executing on this machine")?;
     let prompt = rpc.call(
         "session/prompt",
-        json!({"sessionId":session,"prompt":crate::jobs::managed_prompt(&context, &spec.prompt)}),
+        json!({"sessionId":session,"prompt":crate::jobs::managed_prompt(&context, &spec.prompt, record.mailbox.is_some())}),
     )?;
     run.append("antigravity_prompt_state", json!({"state":"active"}))?;
     Ok(Some(Turn {

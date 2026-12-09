@@ -93,7 +93,7 @@ for line in sys.stdin:
         parts = [part['text'] for part in params['prompt']]
         if parts[0].startswith('Boxen-authored runtime context,'):
             context, prompt = parts
-            assert context.endswith('\n\n--- Message from the request author ---\n')
+            assert context.endswith('\n\n--- Activation from Boxen ---\n' if prompt.startswith('Message activation') else '\n\n--- Message from the request author ---\n')
             additional = [context]
         else:
             prompt, *additional = parts

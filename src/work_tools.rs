@@ -56,9 +56,14 @@ impl Machine {
 
 fn machines(jobs: &Jobs) -> Result<Vec<Machine>> {
     let network = jobs.network.lock().unwrap().clone();
+    // Other members know this machine by its shared name, so it answers to that too.
+    let label = network
+        .as_ref()
+        .and_then(|state| crate::network::member(state, jobs.machine_id()).ok())
+        .map_or_else(|| "This machine".into(), |member| member.label);
     let mut machines = vec![Machine {
         key: jobs.machine_id().into(),
-        label: "This machine".into(),
+        label,
         address: String::new(),
         local: true,
         network: network.clone(),
