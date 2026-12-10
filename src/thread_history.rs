@@ -14,11 +14,10 @@ use std::{
 const READ_BUDGET_BYTES: usize = 24 * 1024;
 const SEARCH_BUDGET_BYTES: usize = 24 * 1024;
 pub(crate) const MAX_SEARCH_RESULTS: usize = 20;
+pub(crate) const MAX_SEARCH_QUERIES: usize = 3;
 const LIST_BUDGET_BYTES: usize = 24 * 1024;
-
-pub(crate) fn agent_continuity_enabled() -> bool {
-    std::env::var_os("BOXEN_EXPERIMENTAL_THREAD_CONTINUITY").is_some_and(|value| value == "1")
-}
+const BM25_K1: f64 = 1.2;
+const BM25_B: f64 = 0.45;
 
 fn clip(text: &str, limit: usize) -> (String, bool) {
     if text.len() <= limit {
@@ -835,9 +834,9 @@ fn collect_eligible_threads(
     threads
 }
 
-fn load_thread_turns(jobs: &Jobs, group: &ThreadGroup) -> Vec<ExtractedTurn> {
+fn load_runs_turns(jobs: &Jobs, runs: &[Snapshot]) -> Vec<ExtractedTurn> {
     let mut turns = Vec::new();
-    for snap in &group.runs {
+    for snap in runs {
         if let Ok(run) = jobs.operator_run(&snap.record.spec.id)
             && let Ok(mut extracted) = extract_run_turns(&run, turns.len())
         {
@@ -847,46 +846,271 @@ fn load_thread_turns(jobs: &Jobs, group: &ThreadGroup) -> Vec<ExtractedTurn> {
     turns
 }
 
-fn stem_token(token: &str) -> String {
-    let t = token.to_ascii_lowercase();
-    if t.len() <= 3 {
-        return t;
-    }
-    for suffix in ["ing", "ied", "ies", "ed", "es", "s"] {
-        if let Some(stem) = t.strip_suffix(suffix)
-            && stem.len() >= 3
-        {
-            if suffix == "ies" || suffix == "ied" {
-                return format!("{stem}y");
-            }
-            return stem.to_owned();
+fn load_thread_turns(jobs: &Jobs, group: &ThreadGroup) -> Vec<ExtractedTurn> {
+    load_runs_turns(jobs, &group.runs)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ThreadSignature {
+    run_count: usize,
+    latest_run_id: String,
+    latest_last_seq: u64,
+    latest_status: String,
+    started_at: u64,
+    updated_at: u64,
+    cwd: String,
+}
+
+impl ThreadSignature {
+    fn from_runs(runs: &[Snapshot]) -> Self {
+        let first = runs.first();
+        let last = runs.last();
+        Self {
+            run_count: runs.len(),
+            latest_run_id: last.map(|s| s.record.spec.id.clone()).unwrap_or_default(),
+            latest_last_seq: last.map_or(0, |s| s.last_seq),
+            latest_status: last
+                .map(|s| s.status.clone())
+                .unwrap_or_else(|| "unknown".into()),
+            started_at: first.map_or(0, |s| s.record.created_at),
+            updated_at: last.map_or(0, |s| s.record.created_at),
+            cwd: last.map(|s| s.record.spec.cwd.clone()).unwrap_or_default(),
         }
     }
-    t
+}
+
+struct IndexedThread {
+    sig: ThreadSignature,
+    conv_len: f64,
+    conv_terms: Vec<String>,
+    tool_terms: Vec<String>,
+}
+
+/// Disposable, lazily-synced in-memory BM25F inverted index over non-resident threads.
+/// Starts empty (zero cold-start cost and zero RAM until the first search) and synchronizes
+/// incrementally against authoritative `Jobs` snapshots so moved, imported, updated, or
+/// resident-promoted threads never drift.
+#[derive(Default)]
+pub(crate) struct ThreadIndex {
+    entries: HashMap<String, IndexedThread>,
+    conv_inv: HashMap<String, HashMap<String, f64>>,
+    tool_inv: HashMap<String, HashMap<String, f64>>,
+}
+
+impl ThreadIndex {
+    fn remove_thread(&mut self, tid: &str) {
+        let Some(old) = self.entries.remove(tid) else {
+            return;
+        };
+        for tok in old.conv_terms {
+            if let Some(postings) = self.conv_inv.get_mut(&tok) {
+                postings.remove(tid);
+                if postings.is_empty() {
+                    self.conv_inv.remove(&tok);
+                }
+            }
+        }
+        for tok in old.tool_terms {
+            if let Some(postings) = self.tool_inv.get_mut(&tok) {
+                postings.remove(tid);
+                if postings.is_empty() {
+                    self.tool_inv.remove(&tok);
+                }
+            }
+        }
+    }
+
+    fn index_thread(&mut self, tid: String, sig: ThreadSignature, turns: &[ExtractedTurn]) {
+        self.remove_thread(&tid);
+        let n_turns = turns.len();
+        let mut conv_tf: HashMap<String, f64> = HashMap::new();
+        let mut tool_tf: HashMap<String, f64> = HashMap::new();
+        let mut conv_len = 0usize;
+
+        for (idx, turn) in turns.iter().enumerate() {
+            // Final two turns of multi-turn threads carry higher weight so late decisions
+            // and reversals outrank superseded early discussion.
+            let turn_w = if n_turns >= 3 && idx >= n_turns - 2 {
+                2.0
+            } else {
+                1.2
+            };
+            for text in std::iter::once(turn.user.as_str())
+                .chain(turn.steers.iter().map(String::as_str))
+                .chain(std::iter::once(turn.assistant.as_str()))
+                .chain(turn.attachments.iter().map(String::as_str))
+            {
+                let toks = tokenize_doc_lean(text);
+                conv_len += toks.len();
+                for tok in toks {
+                    *conv_tf.entry(tok).or_default() += turn_w;
+                }
+            }
+            for tool in &turn.tools {
+                let mut cmd_text = tool.name.clone();
+                if let Some(cmd) = &tool.command {
+                    cmd_text.push(' ');
+                    cmd_text.push_str(cmd);
+                }
+                for tok in tokenize_doc_lean(&cmd_text) {
+                    *tool_tf.entry(tok).or_default() += 0.6;
+                }
+                let (preview, _) = clip(&tool.output, 1500);
+                for tok in tokenize_doc_lean(&preview) {
+                    *tool_tf.entry(tok).or_default() += 0.15;
+                }
+            }
+        }
+        for tok in tokenize_doc_lean(&sig.cwd) {
+            *conv_tf.entry(tok).or_default() += 0.7;
+        }
+
+        let mut conv_terms = Vec::with_capacity(conv_tf.len());
+        for (tok, wtf) in conv_tf {
+            self.conv_inv
+                .entry(tok.clone())
+                .or_default()
+                .insert(tid.clone(), wtf);
+            conv_terms.push(tok);
+        }
+        let mut tool_terms = Vec::with_capacity(tool_tf.len());
+        for (tok, wtf) in tool_tf {
+            self.tool_inv
+                .entry(tok.clone())
+                .or_default()
+                .insert(tid.clone(), wtf.min(1.8));
+            tool_terms.push(tok);
+        }
+        self.entries.insert(
+            tid,
+            IndexedThread {
+                sig,
+                conv_len: (conv_len as f64).max(10.0),
+                conv_terms,
+                tool_terms,
+            },
+        );
+    }
+
+    fn sync(
+        &mut self,
+        jobs: &Jobs,
+        all_snapshots: &[Snapshot],
+        excluded: &HashSet<String>,
+    ) -> (usize, usize, usize) {
+        let mut grouped: HashMap<String, Vec<Snapshot>> = HashMap::new();
+        for snap in all_snapshots {
+            let tid = &snap.record.spec.thread_id;
+            if excluded.contains(tid) {
+                continue;
+            }
+            grouped.entry(tid.clone()).or_default().push(snap.clone());
+        }
+
+        let stale: Vec<String> = self
+            .entries
+            .keys()
+            .filter(|tid| !grouped.contains_key(*tid))
+            .cloned()
+            .collect();
+        let evicted = stale.len();
+        for tid in stale {
+            self.remove_thread(&tid);
+        }
+
+        let mut reindexed = 0usize;
+        let mut unchanged = 0usize;
+        for (tid, mut runs) in grouped {
+            runs.sort_by_key(|s| (s.record.created_at, s.record.spec.id.clone()));
+            let sig = ThreadSignature::from_runs(&runs);
+            if self.entries.get(&tid).is_some_and(|e| e.sig == sig) {
+                unchanged += 1;
+                continue;
+            }
+            let turns = load_runs_turns(jobs, &runs);
+            self.index_thread(tid, sig, &turns);
+            reindexed += 1;
+        }
+        (reindexed, evicted, unchanged)
+    }
+}
+
+/// Fast deterministic Porter-lite English stemmer that leaves code/ID tokens containing digits intact.
+fn light_stem(word: &str) -> String {
+    let w = word.to_ascii_lowercase();
+    if w.len() <= 3 || w.bytes().any(|b| b.is_ascii_digit()) {
+        return w;
+    }
+    const SUFFIXES: &[(&str, &str)] = &[
+        ("ization", "ize"),
+        ("ational", "ate"),
+        ("fulness", "ful"),
+        ("iveness", "ive"),
+        ("ilities", "il"),
+        ("ability", "abl"),
+        ("ement", "e"),
+        ("ation", "at"),
+        ("ition", "it"),
+        ("ments", "ment"),
+        ("ingly", ""),
+        ("edly", ""),
+        ("ting", "t"),
+        ("ning", "n"),
+        ("ring", "r"),
+        ("ing", ""),
+        ("ies", "y"),
+        ("ied", "y"),
+        ("ers", "er"),
+        ("ed", ""),
+        ("es", ""),
+        ("ly", ""),
+        ("s", ""),
+    ];
+    for &(suf, rep) in SUFFIXES {
+        if let Some(stem) = w.strip_suffix(suf)
+            && stem.len() >= 3
+        {
+            return format!("{stem}{rep}");
+        }
+    }
+    w
 }
 
 fn is_stop_word(w: &str) -> bool {
     matches!(
         w,
-        "a" | "an"
+        "a" | "about"
+            | "after"
+            | "also"
+            | "an"
             | "and"
+            | "any"
             | "are"
             | "as"
             | "at"
             | "be"
+            | "because"
             | "been"
+            | "before"
             | "but"
             | "by"
             | "can"
             | "could"
             | "did"
+            | "discussed"
             | "do"
             | "does"
+            | "don"
+            | "dont"
+            | "even"
             | "for"
             | "from"
+            | "get"
+            | "got"
             | "had"
             | "has"
             | "have"
+            | "here"
             | "how"
             | "i"
             | "if"
@@ -896,25 +1120,44 @@ fn is_stop_word(w: &str) -> bool {
             | "it"
             | "its"
             | "just"
+            | "like"
+            | "make"
+            | "may"
             | "me"
+            | "might"
+            | "more"
+            | "most"
             | "my"
+            | "need"
+            | "needs"
             | "of"
             | "oh"
             | "on"
+            | "only"
             | "or"
+            | "other"
             | "our"
+            | "out"
+            | "over"
             | "project"
+            | "really"
             | "remind"
             | "right"
+            | "same"
             | "should"
             | "so"
             | "some"
             | "something"
+            | "still"
+            | "such"
+            | "take"
             | "talking"
+            | "than"
             | "that"
             | "the"
             | "their"
             | "them"
+            | "then"
             | "there"
             | "these"
             | "they"
@@ -922,78 +1165,269 @@ fn is_stop_word(w: &str) -> bool {
             | "this"
             | "those"
             | "thread"
+            | "through"
             | "to"
+            | "under"
+            | "until"
             | "us"
+            | "use"
+            | "used"
+            | "using"
+            | "very"
+            | "want"
             | "was"
+            | "way"
             | "we"
+            | "well"
             | "were"
             | "what"
             | "when"
             | "where"
             | "which"
+            | "while"
             | "who"
+            | "will"
             | "with"
+            | "work"
             | "would"
+            | "yet"
             | "you"
             | "your"
-            | "about"
-            | "discussed"
     )
 }
 
-/// Tokenize text into normalized stems and exact compound identifiers (preserving hyphens/underscores/dots).
-fn tokenize(text: &str, filter_stops: bool) -> Vec<String> {
-    let mut raw_tokens = Vec::new();
-    let lower = text.to_ascii_lowercase();
-    for piece in lower.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '.'))
-    {
-        let trimmed = piece.trim_matches(|c: char| matches!(c, '-' | '_' | '.'));
-        if trimmed.is_empty() {
-            continue;
-        }
-        raw_tokens.push(trimmed.to_owned());
-        if trimmed.contains(['-', '_', '.']) {
-            for sub in trimmed.split(['-', '_', '.']) {
-                if !sub.is_empty() {
-                    raw_tokens.push(sub.to_owned());
-                }
-            }
-        }
-    }
-    let filtered: Vec<String> = raw_tokens
-        .iter()
-        .filter(|t| !filter_stops || !is_stop_word(t))
-        .map(|t| stem_token(t))
-        .collect();
-    if filtered.is_empty() && filter_stops {
-        raw_tokens.into_iter().map(|t| stem_token(&t)).collect()
-    } else {
-        filtered
-    }
+fn is_compound_delim(c: char) -> bool {
+    matches!(c, '_' | '-' | '.' | '/' | ':')
 }
 
-fn excerpt_around(text: &str, query_terms: &[String], max_bytes: usize) -> String {
+fn extract_compounds(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for piece in text.split(|c: char| !c.is_alphanumeric() && !is_compound_delim(c)) {
+        let trimmed = piece.trim_matches(is_compound_delim);
+        if !trimmed.is_empty() {
+            out.push(trimmed);
+        }
+    }
+    out
+}
+
+fn has_camel_case(raw: &str) -> bool {
+    let mut chars = raw.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let mut saw_lower = first.is_ascii_lowercase();
+    let mut saw_inner_upper = false;
+    for c in chars {
+        if c.is_ascii_uppercase() {
+            saw_inner_upper = true;
+        } else if c.is_ascii_lowercase() {
+            saw_lower = true;
+        }
+    }
+    saw_lower && saw_inner_upper
+}
+
+fn is_code_or_id_token(raw: &str) -> bool {
+    raw.bytes().any(|b| b.is_ascii_digit())
+        || raw.chars().any(is_compound_delim)
+        || has_camel_case(raw)
+}
+
+fn split_camel_and_delims(raw: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    for seg in raw.split(is_compound_delim) {
+        if seg.is_empty() {
+            continue;
+        }
+        let chars: Vec<char> = seg.chars().collect();
+        let mut start = 0usize;
+        for i in 1..chars.len() {
+            let prev = chars[i - 1];
+            let cur = chars[i];
+            let next = chars.get(i + 1).copied();
+            let boundary = ((prev.is_ascii_lowercase() || prev.is_ascii_digit())
+                && cur.is_ascii_uppercase())
+                || (prev.is_ascii_uppercase()
+                    && cur.is_ascii_uppercase()
+                    && next.is_some_and(|n| n.is_ascii_lowercase()));
+            if boundary {
+                let s: String = chars[start..i].iter().collect();
+                if !s.is_empty() {
+                    parts.push(s);
+                }
+                start = i;
+            }
+        }
+        let tail: String = chars[start..].iter().collect();
+        if !tail.is_empty() {
+            parts.push(tail);
+        }
+    }
+    parts
+}
+
+/// Lean code+prose document tokenizer aligned with `tokenize_query_weighted`:
+/// preserves exact compound identifiers and splits camelCase/snake_case/kebab/dotted sub-tokens.
+fn tokenize_doc_lean(text: &str) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for raw in extract_compounds(text) {
+        let low = raw.to_lowercase();
+        if is_stop_word(&low) {
+            continue;
+        }
+        let has_delim = raw.chars().any(is_compound_delim);
+        let has_camel = has_camel_case(raw);
+        if has_delim || has_camel {
+            out.push(low);
+            for sub in split_camel_and_delims(raw) {
+                let sl = sub.to_lowercase();
+                if sl.len() < 2 || is_stop_word(&sl) {
+                    continue;
+                }
+                out.push(light_stem(&sl));
+            }
+        } else {
+            out.push(light_stem(&low));
+        }
+    }
+    out
+}
+
+/// Return unique `(token, weight)` pairs for a query, boosting exact code/ID/compound tokens
+/// while keeping one canonical entry per query concept for OOV-calibrated scoring.
+pub(crate) fn tokenize_query_weighted(text: &str) -> Vec<(String, f64)> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut order: Vec<(String, f64)> = Vec::new();
+    let mut idx_map: HashMap<String, usize> = HashMap::new();
+    fn upsert(
+        order: &mut Vec<(String, f64)>,
+        idx_map: &mut HashMap<String, usize>,
+        tok: String,
+        w: f64,
+    ) {
+        if let Some(&idx) = idx_map.get(&tok) {
+            if w > order[idx].1 {
+                order[idx].1 = w;
+            }
+        } else {
+            idx_map.insert(tok.clone(), order.len());
+            order.push((tok, w));
+        }
+    }
+    for raw in extract_compounds(text) {
+        let low = raw.to_lowercase();
+        if is_stop_word(&low) {
+            continue;
+        }
+        let is_code = is_code_or_id_token(raw);
+        let has_delim = raw.chars().any(is_compound_delim);
+        let has_camel = has_camel_case(raw);
+        if has_delim || has_camel {
+            upsert(&mut order, &mut idx_map, low, 1.45);
+            for sub in split_camel_and_delims(raw) {
+                let sl = sub.to_lowercase();
+                if sl.len() < 2 || is_stop_word(&sl) {
+                    continue;
+                }
+                upsert(&mut order, &mut idx_map, light_stem(&sl), 0.75);
+            }
+        } else {
+            let st = light_stem(&low);
+            let w = if is_code { 1.35 } else { 1.0 };
+            upsert(&mut order, &mut idx_map, st, w);
+        }
+    }
+    if order.is_empty() {
+        for raw in extract_compounds(text) {
+            upsert(&mut order, &mut idx_map, light_stem(&raw.to_lowercase()), 1.0);
+        }
+    }
+    order
+}
+
+/// Select the highest-IDF matching window in `text` so long prefixes do not hide the answer.
+fn anchor_excerpt_idf(
+    text: &str,
+    query_terms: &[String],
+    tok_idf: &HashMap<String, f64>,
+    max_bytes: usize,
+) -> String {
     let trimmed = text.trim();
     if trimmed.len() <= max_bytes {
         return trimmed.to_owned();
     }
     let lower = trimmed.to_ascii_lowercase();
-    let mut best_pos = None;
+    let mut positions: Vec<(usize, f64)> = Vec::new();
     for term in query_terms {
-        if let Some(pos) = lower.find(term.as_str()) {
-            best_pos = Some(best_pos.map_or(pos, |old: usize| old.min(pos)));
+        if term.len() < 2 {
+            continue;
+        }
+        let t_low = term.to_ascii_lowercase();
+        let w = tok_idf
+            .get(&t_low)
+            .or_else(|| tok_idf.get(&light_stem(&t_low)))
+            .copied()
+            .unwrap_or(1.5);
+        let mut cursor = 0usize;
+        let mut hits = 0usize;
+        while hits < 4 && cursor < lower.len() {
+            let Some(rel) = lower[cursor..].find(&t_low) else {
+                break;
+            };
+            let pos = cursor + rel;
+            positions.push((pos, w));
+            cursor = pos + t_low.len().max(1);
+            hits += 1;
         }
     }
-    let anchor = best_pos.unwrap_or(0);
-    let mut start = anchor.saturating_sub(max_bytes / 3);
+    if positions.is_empty() {
+        let half = (max_bytes / 2).saturating_sub(4).max(16);
+        let (head, _) = clip(trimmed, half);
+        let mut tail_start = trimmed.len().saturating_sub(half);
+        while tail_start < trimmed.len() && !trimmed.is_char_boundary(tail_start) {
+            tail_start += 1;
+        }
+        return format!("{} … {}", head.trim_end(), trimmed[tail_start..].trim_start());
+    }
+
+    positions.sort_by_key(|(pos, _)| *pos);
+    let mut best_score = -1.0_f64;
+    let mut best_center = positions[0].0;
+    for &(pos, _) in &positions {
+        let w_start = pos.saturating_sub(max_bytes / 3);
+        let w_end = w_start.saturating_add(max_bytes);
+        let sc: f64 = positions
+            .iter()
+            .filter(|&&(p2, _)| p2 >= w_start && p2 <= w_end)
+            .map(|&(_, wt)| wt)
+            .sum();
+        if sc > best_score {
+            best_score = sc;
+            best_center = pos;
+        }
+    }
+
+    let mut start = best_center.saturating_sub(max_bytes / 3);
     while start < trimmed.len() && !trimmed.is_char_boundary(start) {
         start += 1;
     }
-    // Snap to a word/line boundary if reasonable
-    if start > 0
-        && let Some(ws) = trimmed[start..anchor.min(trimmed.len())].find(char::is_whitespace)
-    {
-        start += ws + 1;
+    if start > 0 {
+        let snap_end = (start + 40).min(best_center).min(trimmed.len());
+        let mut safe_snap = snap_end;
+        while safe_snap > start && !trimmed.is_char_boundary(safe_snap) {
+            safe_snap -= 1;
+        }
+        if safe_snap > start
+            && let Some(ws) = trimmed[start..safe_snap].find(char::is_whitespace)
+        {
+            start += ws + 1;
+        }
     }
     let mut end = (start + max_bytes).min(trimmed.len());
     while end > start && !trimmed.is_char_boundary(end) {
@@ -1094,25 +1528,67 @@ fn list_action(jobs: &Jobs, args: &Value, exclude_thread: Option<&str>) -> Resul
     }))
 }
 
-pub(crate) fn search_query(args: &Value) -> Result<(&str, Vec<String>)> {
-    let query = args["query"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or("Search requires a non-empty query string")?;
-    if query.len() > 2048 {
-        return Err("Search query exceeds 2048 bytes".into());
-    }
-    let mut terms = Vec::new();
-    for term in tokenize(query, true) {
-        if !terms.contains(&term) {
-            terms.push(term);
+pub(crate) type WeightedTerms = Vec<(String, f64)>;
+pub(crate) type ParsedQuery = (String, WeightedTerms);
+
+pub(crate) fn search_queries(args: &Value) -> Result<Vec<ParsedQuery>> {
+    let mut raw_queries: Vec<String> = Vec::new();
+    if let Some(q) = args.get("query").and_then(Value::as_str) {
+        let trimmed = q.trim();
+        if !trimmed.is_empty() {
+            if trimmed.len() > 2048 {
+                return Err("Search query exceeds 2048 bytes".into());
+            }
+            raw_queries.push(trimmed.to_owned());
         }
     }
-    if terms.is_empty() {
+    if let Some(arr) = args.get("queries") {
+        let items = arr
+            .as_array()
+            .ok_or("Search queries accepts an array of 1 to 3 non-empty strings")?;
+        if items.is_empty() && raw_queries.is_empty() {
+            return Err("Search requires a non-empty query or 1 to 3 strings in queries".into());
+        }
+        if items.len() > MAX_SEARCH_QUERIES {
+            return Err(format!(
+                "Search accepts at most {MAX_SEARCH_QUERIES} query variants in queries"
+            )
+            .into());
+        }
+        for item in items {
+            let s = item
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("Each entry in queries is a non-empty string")?;
+            if s.len() > 2048 {
+                return Err("Search query exceeds 2048 bytes".into());
+            }
+            if !raw_queries.iter().any(|existing| existing == s) {
+                raw_queries.push(s.to_owned());
+            }
+        }
+        if raw_queries.len() > MAX_SEARCH_QUERIES {
+            return Err(format!(
+                "Search accepts at most {MAX_SEARCH_QUERIES} combined query variants"
+            )
+            .into());
+        }
+    }
+    if raw_queries.is_empty() {
+        return Err("Search requires a non-empty query string or queries array".into());
+    }
+    let mut parsed = Vec::with_capacity(raw_queries.len());
+    for q in raw_queries {
+        let weighted = tokenize_query_weighted(&q);
+        if !weighted.is_empty() {
+            parsed.push((q, weighted));
+        }
+    }
+    if parsed.is_empty() {
         return Err("Search query contains no searchable terms".into());
     }
-    Ok((query, terms))
+    Ok(parsed)
 }
 
 pub(crate) fn search_budget(args: &Value) -> usize {
@@ -1129,15 +1605,317 @@ pub(crate) fn search_limit(args: &Value) -> usize {
         .clamp(1, MAX_SEARCH_RESULTS as u64) as usize
 }
 
-fn search_action(jobs: &Jobs, args: &Value, exclude_thread: Option<&str>) -> Result<Value> {
-    let (query, query_terms) = search_query(args)?;
+pub(crate) fn compute_tok_idf(
+    all_tokens: &[String],
+    df_map: &HashMap<String, u64>,
+    n_docs: f64,
+) -> (HashMap<String, f64>, f64) {
+    let n = n_docs.max(1.0);
+    let max_idf = ((n + 0.5) / 1.5 + 1.0).ln();
+    let mut tok_idf = HashMap::with_capacity(all_tokens.len());
+    for tok in all_tokens {
+        let df = df_map.get(tok).copied().unwrap_or(0) as f64;
+        let idf = if df > 0.0 {
+            ((n - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.05)
+        } else {
+            // OOV query terms retain max_idf so unseen terms stay in the normalizing denominator.
+            max_idf
+        };
+        tok_idf.insert(tok.clone(), idf);
+    }
+    (tok_idf, max_idf)
+}
+
+/// Score a candidate thread across 1..=3 query variants using OOV-calibrated BM25F (`F1e`).
+/// Shared identically by local single-host search and cross-peer Global IDF Merge.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn score_f1e_variants(
+    variants: &[Vec<(String, f64)>],
+    tok_idf: &HashMap<String, f64>,
+    max_idf: f64,
+    conv_tf: &HashMap<String, f64>,
+    tool_tf: &HashMap<String, f64>,
+    conv_len: f64,
+    avg_len: f64,
+    has_phrase: bool,
+    now_ms: u64,
+    updated_at_ms: u64,
+) -> Option<(bool, f64, Vec<String>)> {
+    let mut best: Option<(bool, f64)> = None;
+    let mut matched_terms: Vec<String> = Vec::new();
+    let mut matched_seen: HashSet<&str> = HashSet::new();
+    let len_norm = BM25_K1 * (1.0 - BM25_B + BM25_B * (conv_len.max(10.0) / avg_len.max(15.0)));
+
+    for q_pairs in variants {
+        let total_q_idf: f64 = q_pairs
+            .iter()
+            .map(|(tok, qw)| qw * tok_idf.get(tok).copied().unwrap_or(max_idf))
+            .sum::<f64>()
+            .max(1e-6);
+        let mut c_sc = 0.0_f64;
+        let mut t_sc = 0.0_f64;
+        let mut m_idf = 0.0_f64;
+        let mut has_conv = false;
+        let mut has_any = false;
+
+        for (tok, qw) in q_pairs {
+            let idf = tok_idf.get(tok).copied().unwrap_or(max_idf);
+            if let Some(&wtf_c) = conv_tf.get(tok)
+                && wtf_c > 0.0
+            {
+                let tfn = (wtf_c * (BM25_K1 + 1.0)) / (wtf_c + len_norm);
+                c_sc += qw * idf * tfn;
+                m_idf += qw * idf;
+                has_conv = true;
+                has_any = true;
+                if matched_seen.insert(tok.as_str()) {
+                    matched_terms.push(tok.clone());
+                }
+            }
+            if let Some(&wtf_t) = tool_tf.get(tok)
+                && wtf_t > 0.0
+            {
+                let tfn = 0.14 * (wtf_t / (wtf_t + 1.2));
+                t_sc += qw * idf * tfn;
+                has_any = true;
+                if matched_seen.insert(tok.as_str()) {
+                    matched_terms.push(tok.clone());
+                }
+            }
+        }
+        if !has_any {
+            continue;
+        }
+        let c_norm = c_sc / (total_q_idf * (BM25_K1 + 1.0));
+        let t_norm = t_sc / (total_q_idf * (BM25_K1 + 1.0));
+        let idf_cov = m_idf / total_q_idf;
+        let cov_gate = 0.65 + 0.35 * idf_cov;
+        let mut sc = (0.55 * c_norm + 0.45 * idf_cov + 0.25 * t_norm) * cov_gate;
+        if has_phrase && has_conv && q_pairs.len() >= 2 {
+            sc += 0.10;
+        }
+        if !has_conv {
+            sc *= 0.25;
+        }
+        match best {
+            None => best = Some((has_conv, sc)),
+            Some((prev_conv, prev_sc)) => {
+                if (has_conv && !prev_conv) || (has_conv == prev_conv && sc > prev_sc) {
+                    best = Some((has_conv, sc));
+                }
+            }
+        }
+    }
+
+    let (has_conv, mut best_sc) = best?;
+    let age_days = (now_ms.saturating_sub(updated_at_ms) as f64) / 86_400_000.0;
+    best_sc += 0.01 / (1.0 + age_days / 7.0);
+    Some((has_conv, best_sc, matched_terms))
+}
+
+fn round5(v: f64) -> f64 {
+    (v * 100_000.0).round() / 100_000.0
+}
+
+fn value_to_f64_map(v: &Value) -> Option<HashMap<String, f64>> {
+    let obj = v.as_object()?;
+    let mut map = HashMap::with_capacity(obj.len());
+    for (k, val) in obj {
+        if let Some(f) = val.as_f64() {
+            map.insert(k.clone(), f);
+        }
+    }
+    Some(map)
+}
+
+/// Exact zero-extra-RTT Global IDF + Global Avg-Len Merge across responding peers.
+/// Aggregates per-term DFs, total corpus size, and total conversation length across hosts,
+/// recomputes global OOV-calibrated `F1e` scores per candidate hit, falls back cleanly for
+/// older peers lacking TF vectors, and strips internal wire fields before returning.
+pub(crate) fn merge_peer_results(
+    parsed_queries: &[ParsedQuery],
+    peer_replies: Vec<(String, Value)>,
+    limit: usize,
+    now_ms: u64,
+) -> (u64, u64, Vec<Value>) {
+    let mut all_q_tokens: Vec<String> = Vec::new();
+    let mut seen_q: HashSet<String> = HashSet::new();
+    for (_, pairs) in parsed_queries {
+        for (tok, _) in pairs {
+            if seen_q.insert(tok.clone()) {
+                all_q_tokens.push(tok.clone());
+            }
+        }
+    }
+    let variants: Vec<Vec<(String, f64)>> = parsed_queries
+        .iter()
+        .map(|(_, pairs)| pairs.clone())
+        .collect();
+
+    let mut searched_threads = 0u64;
+    let mut total_matches = 0u64;
+    let mut global_total_conv_len = 0.0_f64;
+    let mut global_df: HashMap<String, u64> = HashMap::new();
+    let mut raw_candidates: Vec<(usize, Value)> = Vec::new();
+
+    for (machine_key, mut reply) in peer_replies {
+        let searched = reply["searched_threads"].as_u64().unwrap_or(0);
+        let matches = reply["total_matches"].as_u64().unwrap_or(0);
+        searched_threads = searched_threads.saturating_add(searched);
+        total_matches = total_matches.saturating_add(matches);
+        global_total_conv_len += reply["peer_total_conv_len"]
+            .as_f64()
+            .unwrap_or((searched as f64) * 30.0);
+        if let Some(df_obj) = reply["peer_query_df"].as_object() {
+            for (tok, count) in df_obj {
+                if let Some(c) = count.as_u64() {
+                    *global_df.entry(tok.clone()).or_default() += c;
+                }
+            }
+        }
+        if let Some(rows) = reply["results"].as_array_mut() {
+            for (rank, mut row) in std::mem::take(rows)
+                .into_iter()
+                .take(MAX_SEARCH_RESULTS)
+                .enumerate()
+            {
+                if row["thread_id"].as_str().is_some() {
+                    row["machine"] = json!(machine_key);
+                    raw_candidates.push((rank, row));
+                }
+            }
+        }
+    }
+
+    let global_n = (searched_threads as f64).max(1.0);
+    let global_avg_len = (global_total_conv_len / global_n).max(15.0);
+    let (tok_idf, max_idf) = compute_tok_idf(&all_q_tokens, &global_df, global_n);
+
+    struct MergedRow {
+        has_conv: bool,
+        score: f64,
+        updated_at_ms: u64,
+        rank: usize,
+        row: Value,
+    }
+
+    let mut merged: Vec<MergedRow> = Vec::with_capacity(raw_candidates.len());
+    for (rank, mut row) in raw_candidates {
+        let updated_at_ms = row["updated_at_ms"].as_u64().unwrap_or(0);
+        let has_phrase = row["phrase_match"].as_bool().unwrap_or(false);
+        let (has_conv, score) = if let (Some(conv_tf), Some(tool_tf), Some(conv_len)) = (
+            value_to_f64_map(&row["conv_tf"]),
+            value_to_f64_map(&row["tool_tf"]),
+            row["conv_len"].as_f64(),
+        ) {
+            if let Some((hc, sc, matched_terms)) = score_f1e_variants(
+                &variants,
+                &tok_idf,
+                max_idf,
+                &conv_tf,
+                &tool_tf,
+                conv_len,
+                global_avg_len,
+                has_phrase,
+                now_ms,
+                updated_at_ms,
+            ) {
+                row["score"] = json!(round5(sc));
+                row["has_conv"] = json!(hc);
+                row["matched_terms"] = json!(matched_terms);
+                (hc, sc)
+            } else {
+                (
+                    row["has_conv"].as_bool().unwrap_or(false),
+                    row["score"].as_f64().unwrap_or(0.0),
+                )
+            }
+        } else {
+            (
+                row["has_conv"].as_bool().unwrap_or(true),
+                row["score"].as_f64().unwrap_or(0.0),
+            )
+        };
+        if let Some(obj) = row.as_object_mut() {
+            obj.remove("conv_tf");
+            obj.remove("tool_tf");
+            obj.remove("conv_len");
+            obj.remove("updated_at_ms");
+        }
+        merged.push(MergedRow {
+            has_conv,
+            score,
+            updated_at_ms,
+            rank,
+            row,
+        });
+    }
+
+    merged.sort_by(|a, b| {
+        b.has_conv
+            .cmp(&a.has_conv)
+            .then_with(|| b.score.total_cmp(&a.score))
+            .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+            .then_with(|| {
+                b.row["updated_at"]
+                    .as_str()
+                    .cmp(&a.row["updated_at"].as_str())
+            })
+            .then_with(|| a.rank.cmp(&b.rank))
+            .then_with(|| a.row["machine"].as_str().cmp(&b.row["machine"].as_str()))
+            .then_with(|| {
+                a.row["thread_id"]
+                    .as_str()
+                    .cmp(&b.row["thread_id"].as_str())
+            })
+    });
+    merged.truncate(limit);
+    (
+        searched_threads,
+        total_matches,
+        merged.into_iter().map(|m| m.row).collect(),
+    )
+}
+
+fn search_action(
+    jobs: &Jobs,
+    actor: &str,
+    args: &Value,
+    exclude_thread: Option<&str>,
+) -> Result<Value> {
+    let parsed_queries = search_queries(args)?;
     let now_ms = crate::jobs::now();
     let since_hours = args["since_hours"].as_f64();
     let until_hours = args["until_hours"].as_f64();
     let cwd_filter = args["cwd"].as_str().filter(|s| !s.is_empty());
     let limit = search_limit(args);
     let budget = search_budget(args);
-    let phrase_low = query.to_ascii_lowercase();
+    let include_merge_stats = args["include_merge_stats"].as_bool().unwrap_or(false);
+
+    let all_snapshots = jobs.operator_list();
+    let excluded = excluded_resident_threads(jobs, &all_snapshots);
+
+    // Sync disposable in-memory index lazily before filtering/scoring.
+    let (reindexed, evicted, unchanged) = {
+        let mut index = jobs.thread_index.lock().unwrap();
+        index.sync(jobs, &all_snapshots, &excluded)
+    };
+    if reindexed > 0 || evicted > 0 {
+        logging::record(
+            Level::Debug,
+            Target::Workload,
+            "thread_history.index_sync",
+            Context::peer(actor),
+            || {
+                json!({
+                    "reindexed": reindexed,
+                    "evicted": evicted,
+                    "unchanged": unchanged,
+                })
+            },
+            || Value::Null,
+        );
+    }
 
     let threads = collect_eligible_threads(
         jobs,
@@ -1148,132 +1926,199 @@ fn search_action(jobs: &Jobs, args: &Value, exclude_thread: Option<&str>) -> Res
         now_ms,
     );
     let total_corpus = threads.len();
+    let group_by_id: HashMap<&str, &ThreadGroup> = threads
+        .iter()
+        .map(|g| (g.thread_id.as_str(), g))
+        .collect();
 
-    // Load turns and compute document frequency per query term
-    struct Doc<'a> {
-        group: &'a ThreadGroup,
-        turns: Vec<ExtractedTurn>,
-        conv_tf: HashMap<String, usize>,
-        tool_tf: HashMap<String, usize>,
-        conv_len: usize,
-        has_phrase: bool,
+    let mut all_q_tokens: Vec<String> = Vec::new();
+    let mut seen_q: HashSet<String> = HashSet::new();
+    for (_, pairs) in &parsed_queries {
+        for (tok, _) in pairs {
+            if seen_q.insert(tok.clone()) {
+                all_q_tokens.push(tok.clone());
+            }
+        }
+    }
+    let variants: Vec<Vec<(String, f64)>> = parsed_queries
+        .iter()
+        .map(|(_, pairs)| pairs.clone())
+        .collect();
+
+    struct ScoredCandidate {
+        thread_id: String,
+        has_conv: bool,
+        score: f64,
+        updated_at: u64,
+        conv_len: f64,
+        matched_terms: Vec<String>,
+        conv_tf: HashMap<String, f64>,
+        tool_tf: HashMap<String, f64>,
     }
 
-    let mut docs = Vec::with_capacity(threads.len());
-    let mut df: HashMap<String, usize> = HashMap::new();
+    let (peer_query_df, peer_total_conv_len, tok_idf, max_idf, avg_len, mut scored) = {
+        let index = jobs.thread_index.lock().unwrap();
+        let n_docs = (total_corpus as f64).max(1.0);
+        let total_conv_len: f64 = threads
+            .iter()
+            .map(|g| index.entries.get(&g.thread_id).map_or(10.0, |e| e.conv_len))
+            .sum();
+        let avg_len = (total_conv_len / n_docs).max(15.0);
 
-    for group in &threads {
-        let turns = load_thread_turns(jobs, group);
-        let mut conv_tf: HashMap<String, usize> = HashMap::new();
-        let mut tool_tf: HashMap<String, usize> = HashMap::new();
-        let mut conv_len = 0usize;
-        let mut has_phrase = false;
-        let mut seen_in_doc: HashSet<String> = HashSet::new();
-
-        for turn in &turns {
-            if !has_phrase
-                && (turn.user.to_ascii_lowercase().contains(&phrase_low)
-                    || turn.assistant.to_ascii_lowercase().contains(&phrase_low))
-            {
-                has_phrase = true;
-            }
-            for text in std::iter::once(turn.user.as_str())
-                .chain(turn.steers.iter().map(String::as_str))
-                .chain(std::iter::once(turn.assistant.as_str()))
-                .chain(turn.attachments.iter().map(String::as_str))
-            {
-                let toks = tokenize(text, false);
-                conv_len += toks.len();
-                for tok in toks {
-                    if query_terms.contains(&tok) {
-                        *conv_tf.entry(tok.clone()).or_default() += 1;
-                        seen_in_doc.insert(tok);
+        let mut df_map: HashMap<String, u64> = HashMap::with_capacity(all_q_tokens.len());
+        let mut cand_ids: HashSet<String> = HashSet::new();
+        for tok in &all_q_tokens {
+            let mut doc_set: HashSet<&str> = HashSet::new();
+            if let Some(postings) = index.conv_inv.get(tok) {
+                for tid in postings.keys() {
+                    if group_by_id.contains_key(tid.as_str()) {
+                        doc_set.insert(tid.as_str());
+                        cand_ids.insert(tid.clone());
                     }
                 }
             }
-            for tool in &turn.tools {
-                let mut tool_text = tool.name.clone();
-                if let Some(cmd) = &tool.command {
-                    tool_text.push(' ');
-                    tool_text.push_str(cmd);
-                }
-                // Cap tool output scanned per call so bulky logs don't dominate
-                let (preview, _) = clip(&tool.output, 2048);
-                tool_text.push(' ');
-                tool_text.push_str(&preview);
-                for tok in tokenize(&tool_text, false) {
-                    if query_terms.contains(&tok) {
-                        *tool_tf.entry(tok.clone()).or_default() += 1;
-                        seen_in_doc.insert(tok);
+            if let Some(postings) = index.tool_inv.get(tok) {
+                for tid in postings.keys() {
+                    if group_by_id.contains_key(tid.as_str()) {
+                        doc_set.insert(tid.as_str());
+                        cand_ids.insert(tid.clone());
                     }
                 }
             }
+            df_map.insert(tok.clone(), doc_set.len() as u64);
         }
-        for tok in seen_in_doc {
-            *df.entry(tok).or_default() += 1;
-        }
-        docs.push(Doc {
-            group,
-            turns,
-            conv_tf,
-            tool_tf,
-            conv_len,
-            has_phrase,
-        });
-    }
 
-    let n_docs = (docs.len() as f64).max(1.0);
-    let avg_len = (docs.iter().map(|d| d.conv_len).sum::<usize>() as f64 / n_docs).max(20.0);
-
-    let mut scored: Vec<(f64, Vec<String>, &Doc<'_>)> = Vec::new();
-    for doc in &docs {
-        let mut score = 0.0_f64;
-        let mut matched_terms = Vec::new();
-        for term in &query_terms {
-            let tf_conv = *doc.conv_tf.get(term).unwrap_or(&0) as f64;
-            let tf_tool = (*doc.tool_tf.get(term).unwrap_or(&0) as f64).min(3.0) * 0.35;
-            let tf = tf_conv + tf_tool;
-            if tf <= 0.0 {
+        let (tok_idf, max_idf) = compute_tok_idf(&all_q_tokens, &df_map, n_docs);
+        let mut scored: Vec<ScoredCandidate> = Vec::with_capacity(cand_ids.len());
+        for tid in cand_ids {
+            let Some(group) = group_by_id.get(tid.as_str()) else {
                 continue;
+            };
+            let dl = index.entries.get(&tid).map_or(10.0, |e| e.conv_len);
+            let mut conv_tf: HashMap<String, f64> = HashMap::new();
+            let mut tool_tf: HashMap<String, f64> = HashMap::new();
+            for tok in &all_q_tokens {
+                if let Some(&wtf_c) = index.conv_inv.get(tok).and_then(|p| p.get(&tid))
+                    && wtf_c > 0.0
+                {
+                    conv_tf.insert(tok.clone(), wtf_c);
+                }
+                if let Some(&wtf_t) = index.tool_inv.get(tok).and_then(|p| p.get(&tid))
+                    && wtf_t > 0.0
+                {
+                    tool_tf.insert(tok.clone(), wtf_t);
+                }
             }
-            matched_terms.push(term.clone());
-            let doc_freq = *df.get(term).unwrap_or(&1) as f64;
-            let idf = ((n_docs - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0)
-                .ln()
-                .max(0.2);
-            let k1 = 1.2;
-            let b = 0.5;
-            let denom = tf + k1 * (1.0 - b + b * (doc.conv_len as f64 / avg_len));
-            score += idf * ((tf * (k1 + 1.0)) / denom);
+            if let Some((has_conv, score, matched_terms)) = score_f1e_variants(
+                &variants,
+                &tok_idf,
+                max_idf,
+                &conv_tf,
+                &tool_tf,
+                dl,
+                avg_len,
+                false,
+                now_ms,
+                group.updated_at,
+            ) {
+                scored.push(ScoredCandidate {
+                    thread_id: tid,
+                    has_conv,
+                    score,
+                    updated_at: group.updated_at,
+                    conv_len: dl,
+                    matched_terms,
+                    conv_tf,
+                    tool_tf,
+                });
+            }
         }
-        if matched_terms.is_empty() {
-            continue;
-        }
-        // Strong multi-term coverage bonus so specific matches outrank partial near-misses
-        let coverage = matched_terms.len() as f64 / query_terms.len() as f64;
-        score *= 0.6 + 0.9 * coverage;
-        if doc.has_phrase {
-            score += 2.0;
-        }
-        // Mild recency tie-breaker (bounded within +0.25 so topical precision always dominates)
-        let age_days = (now_ms.saturating_sub(doc.group.updated_at) as f64) / 86_400_000.0;
-        score += 0.25 / (1.0 + age_days / 7.0);
-        scored.push((score, matched_terms, doc));
-    }
+        (df_map, total_conv_len, tok_idf, max_idf, avg_len, scored)
+    };
 
     scored.sort_by(|a, b| {
-        b.0.total_cmp(&a.0)
-            .then_with(|| b.2.group.updated_at.cmp(&a.2.group.updated_at))
+        b.has_conv
+            .cmp(&a.has_conv)
+            .then_with(|| b.score.total_cmp(&a.score))
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.thread_id.cmp(&b.thread_id))
     });
 
     let total_matches = scored.len();
+    let phrase_lows: Vec<String> = parsed_queries
+        .iter()
+        .map(|(q, _)| q.to_ascii_lowercase())
+        .collect();
+    let mut raw_q_terms: Vec<String> = Vec::new();
+    for (q, _) in &parsed_queries {
+        for raw in extract_compounds(q) {
+            let low = raw.to_ascii_lowercase();
+            if !raw_q_terms.contains(&low) {
+                raw_q_terms.push(low);
+            }
+        }
+    }
+    for tok in &all_q_tokens {
+        if !raw_q_terms.contains(tok) {
+            raw_q_terms.push(tok.clone());
+        }
+    }
+
+    // Refine top candidates with exact phrase proximity before final cut to `limit`.
+    let rerank_pool = limit.max(20);
+    let mut refined: Vec<(ScoredCandidate, Vec<ExtractedTurn>, bool)> = Vec::new();
+    for mut cand in scored.into_iter().take(rerank_pool) {
+        let Some(group) = group_by_id.get(cand.thread_id.as_str()) else {
+            continue;
+        };
+        let turns = load_thread_turns(jobs, group);
+        let has_phrase = turns.iter().any(|turn| {
+            let u_low = turn.user.to_ascii_lowercase();
+            let a_low = turn.assistant.to_ascii_lowercase();
+            phrase_lows
+                .iter()
+                .any(|p| !p.is_empty() && (u_low.contains(p) || a_low.contains(p)))
+        });
+        if has_phrase
+            && let Some((hc, sc, mt)) = score_f1e_variants(
+                &variants,
+                &tok_idf,
+                max_idf,
+                &cand.conv_tf,
+                &cand.tool_tf,
+                cand.conv_len,
+                avg_len,
+                true,
+                now_ms,
+                cand.updated_at,
+            )
+        {
+            cand.has_conv = hc;
+            cand.score = sc;
+            cand.matched_terms = mt;
+        }
+        refined.push((cand, turns, has_phrase));
+    }
+    refined.sort_by(|(a, _, _), (b, _, _)| {
+        b.has_conv
+            .cmp(&a.has_conv)
+            .then_with(|| b.score.total_cmp(&a.score))
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.thread_id.cmp(&b.thread_id))
+    });
+
     let mut rows = Vec::new();
     let mut bytes = 0usize;
 
-    for (score, matched_terms, doc) in scored.into_iter().take(limit) {
-        // Pick up to 3 best-matching turn excerpts (favoring later turns on ties)
-        let mut turn_hits: Vec<(usize, usize, String, String, u64)> = Vec::new();
-        for turn in &doc.turns {
+    for (cand, turns, has_phrase) in refined.into_iter().take(limit) {
+        let Some(group) = group_by_id.get(cand.thread_id.as_str()) else {
+            continue;
+        };
+        let n_t = turns.len();
+
+        let mut turn_hits: Vec<(f64, usize, String, String, u64)> = Vec::new();
+        for (idx, turn) in turns.iter().enumerate() {
+            let late_bonus = 1.0 + 0.65 * (idx as f64 / n_t.saturating_sub(1).max(1) as f64);
             for (speaker, text) in [
                 ("user", turn.user.as_str()),
                 ("assistant", turn.assistant.as_str()),
@@ -1281,22 +2126,31 @@ fn search_action(jobs: &Jobs, args: &Value, exclude_thread: Option<&str>) -> Res
                 if text.trim().is_empty() {
                     continue;
                 }
-                let toks: HashSet<String> = tokenize(text, false).into_iter().collect();
-                let hits = query_terms.iter().filter(|q| toks.contains(*q)).count();
-                if hits > 0 {
+                let toks: HashSet<String> = tokenize_doc_lean(text).into_iter().collect();
+                let hits_w: f64 = all_q_tokens
+                    .iter()
+                    .filter(|q| toks.contains(*q))
+                    .map(|q| tok_idf.get(q).copied().unwrap_or(1.0))
+                    .sum();
+                if hits_w > 0.0 {
                     turn_hits.push((
-                        hits,
+                        hits_w * late_bonus,
                         turn.turn_index,
                         speaker.into(),
-                        excerpt_around(text, &matched_terms, 320),
+                        anchor_excerpt_idf(text, &raw_q_terms, &tok_idf, 300),
                         turn.created_at,
                     ));
                 }
             }
             if let Some(tool) = turn.tools.iter().find(|t| {
-                let s = format!("{} {}", t.command.as_deref().unwrap_or(""), t.output);
-                let toks: HashSet<String> = tokenize(&s, false).into_iter().collect();
-                query_terms.iter().any(|q| toks.contains(q))
+                let s = format!(
+                    "{} {} {}",
+                    t.name,
+                    t.command.as_deref().unwrap_or(""),
+                    clip(&t.output, 1500).0
+                );
+                let toks: HashSet<String> = tokenize_doc_lean(&s).into_iter().collect();
+                all_q_tokens.iter().any(|q| toks.contains(q))
             }) {
                 let s = format!(
                     "{}: {}",
@@ -1304,18 +2158,18 @@ fn search_action(jobs: &Jobs, args: &Value, exclude_thread: Option<&str>) -> Res
                     tool.output
                 );
                 turn_hits.push((
-                    1,
+                    0.25,
                     turn.turn_index,
                     "tool".into(),
-                    excerpt_around(&s, &matched_terms, 240),
+                    anchor_excerpt_idf(&s, &raw_q_terms, &tok_idf, 220),
                     turn.created_at,
                 ));
             }
         }
-        turn_hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        let snippets: Vec<Value> = turn_hits
+        turn_hits.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let mut snippets: Vec<Value> = turn_hits
             .into_iter()
-            .take(3)
+            .take(2)
             .map(|(_, idx, speaker, excerpt, ts)| {
                 json!({
                     "turn_index": idx,
@@ -1326,8 +2180,31 @@ fn search_action(jobs: &Jobs, args: &Value, exclude_thread: Option<&str>) -> Res
             })
             .collect();
 
-        let latest_preview = doc
-            .turns
+        // On multi-turn threads (>=3 turns), always surface the final assistant turn if not
+        // already covered so late decisions and reversals are visible on the search hit.
+        if n_t >= 3
+            && let Some(last_turn) = turns.last()
+        {
+            let final_asst = last_turn.assistant.trim();
+            if !final_asst.is_empty() {
+                let (head_check, _) = clip(final_asst, 60);
+                let already_shown = snippets.iter().any(|sn| {
+                    sn["excerpt"]
+                        .as_str()
+                        .is_some_and(|ex| ex.contains(&head_check))
+                });
+                if !already_shown {
+                    snippets.push(json!({
+                        "turn_index": last_turn.turn_index,
+                        "speaker": "assistant",
+                        "age_human": format_age(now_ms, last_turn.created_at),
+                        "excerpt": format!("[final turn] {}", clip_preview(final_asst, 240)),
+                    }));
+                }
+            }
+        }
+
+        let latest_preview = turns
             .last()
             .map(|t| {
                 if !t.assistant.trim().is_empty() {
@@ -1340,22 +2217,39 @@ fn search_action(jobs: &Jobs, args: &Value, exclude_thread: Option<&str>) -> Res
             })
             .unwrap_or_default();
 
-        let item = json!({
-            "thread_id": doc.group.thread_id,
-            "score": (score * 100.0).round() / 100.0,
-            "phrase_match": doc.has_phrase,
-            "matched_terms": matched_terms,
-            "run_count": doc.group.runs.len(),
-            "turn_count": doc.turns.len(),
-            "latest_status": doc.group.latest_status,
-            "started_at": format_utc(doc.group.started_at),
-            "updated_at": format_utc(doc.group.updated_at),
-            "age_human": format_age(now_ms, doc.group.updated_at),
-            "cwd": doc.group.cwd,
-            "opening_prompt": doc.turns.first().map(|t| clip_preview(&t.user, 160)).unwrap_or_default(),
+        let mut item = json!({
+            "thread_id": group.thread_id,
+            "score": round5(cand.score),
+            "has_conv": cand.has_conv,
+            "phrase_match": has_phrase,
+            "matched_terms": cand.matched_terms,
+            "run_count": group.runs.len(),
+            "turn_count": turns.len(),
+            "latest_status": group.latest_status,
+            "started_at": format_utc(group.started_at),
+            "updated_at": format_utc(group.updated_at),
+            "age_human": format_age(now_ms, group.updated_at),
+            "cwd": group.cwd,
+            "opening_prompt": turns.first().map(|t| clip_preview(&t.user, 160)).unwrap_or_default(),
             "latest_turn_preview": latest_preview,
             "matches": snippets,
         });
+        if include_merge_stats {
+            let conv_map: serde_json::Map<String, Value> = cand
+                .conv_tf
+                .into_iter()
+                .map(|(k, v)| (k, json!(round5(v))))
+                .collect();
+            let tool_map: serde_json::Map<String, Value> = cand
+                .tool_tf
+                .into_iter()
+                .map(|(k, v)| (k, json!(round5(v))))
+                .collect();
+            item["conv_tf"] = Value::Object(conv_map);
+            item["tool_tf"] = Value::Object(tool_map);
+            item["conv_len"] = json!(round5(cand.conv_len));
+            item["updated_at_ms"] = json!(group.updated_at);
+        }
         let size = item.to_string().len();
         if bytes + size > budget && !rows.is_empty() {
             break;
@@ -1364,16 +2258,25 @@ fn search_action(jobs: &Jobs, args: &Value, exclude_thread: Option<&str>) -> Res
         rows.push(item);
     }
 
-    Ok(json!({
+    let query_strings: Vec<&str> = parsed_queries.iter().map(|(q, _)| q.as_str()).collect();
+    let mut out = json!({
         "action": "search",
         "scope": "non_resident_threads",
         "now_utc": format_utc(now_ms),
-        "query": query,
+        "query": query_strings[0],
         "searched_threads": total_corpus,
         "total_matches": total_matches,
         "returned": rows.len(),
         "results": rows,
-    }))
+    });
+    if query_strings.len() > 1 || args.get("queries").is_some() {
+        out["queries"] = json!(query_strings);
+    }
+    if include_merge_stats {
+        out["peer_query_df"] = json!(peer_query_df);
+        out["peer_total_conv_len"] = json!(round5(peer_total_conv_len));
+    }
+    Ok(out)
 }
 
 fn render_turn(turn: &ExtractedTurn, now_ms: u64, include_tool_output: bool) -> Value {
@@ -1595,7 +2498,7 @@ pub fn operation(jobs: &Jobs, actor: &str, request: &Value) -> Result<Value> {
     let action = args["action"].as_str().unwrap_or("");
     let result = match action {
         "list" => list_action(jobs, args, exclude),
-        "search" => search_action(jobs, args, exclude),
+        "search" => search_action(jobs, actor, args, exclude),
         "read" => read_action(jobs, args),
         _ => Err("thread_history actions are list, search, or read".into()),
     };
@@ -2042,5 +2945,261 @@ mod tests {
 
         drop(jobs);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn code_tokenization_tool_damping_late_reversal_and_multi_query() {
+        let root = std::env::temp_dir().join(format!(
+            "boxen-thread-f1e-test-{}",
+            crate::state::random_hex().unwrap()
+        ));
+        let owner = hex_id(20);
+        let t_conv = hex_id(21);
+        let t_tool_noise = hex_id(22);
+        let t_reversal = hex_id(23);
+        let r_rev_2 = hex_id(24);
+        let r_rev_3 = hex_id(25);
+        let now = crate::jobs::now();
+
+        // 1. Conversational camelCase + exact compound match
+        seed_run(
+            &root,
+            &owner,
+            &t_conv,
+            &t_conv,
+            "Debug EditItemRecordAsync failing with ERR_QUOTA_429",
+            "Root cause was missing retry jitter in EditItemRecordAsync.",
+            now - 30_000,
+            "completed",
+            None,
+        );
+
+        // 2. Tool-only CI noise thread repeating the exact tokens 40 times in stdout
+        let noise_dir = root.join("runs").join(&t_tool_noise);
+        fs::create_dir_all(&noise_dir).unwrap();
+        let noise_record = json!({
+            "spec": {
+                "id": t_tool_noise,
+                "thread_id": t_tool_noise,
+                "backend": "codex",
+                "cwd": "/tmp/ci",
+                "model": "gpt-6.1-sol",
+                "prompt": "Check CI build output",
+            },
+            "owner": owner,
+            "created_at": now - 10_000,
+            "resident": null,
+        });
+        fs::write(
+            noise_dir.join("record.json"),
+            serde_json::to_vec(&noise_record).unwrap(),
+        )
+        .unwrap();
+        let spam = "EditItemRecordAsync ERR_QUOTA_429 ".repeat(40);
+        let noise_events = [
+            json!({"seq":1,"at":now-10_000,"kind":"status","data":{"status":"starting","detail":"Accepted"}}),
+            json!({"seq":2,"at":now-9_990,"kind":"user_message","data":{"text":"Check CI build output","attachments":[]}}),
+            json!({"seq":3,"at":now-9_980,"kind":"backend","data":{"method":"item/completed","params":{"item":{"type":"commandExecution","command":"grep -R quota logs/","status":"completed","aggregatedOutput":spam}}}}),
+            json!({"seq":4,"at":now-9_970,"kind":"backend","data":{"method":"item/completed","params":{"item":{"id":"m1","type":"agentMessage","phase":"final_answer","text":"The log archive is clean."}}}}),
+            json!({"seq":5,"at":now-9_960,"kind":"status","data":{"status":"completed","detail":"Done"}}),
+        ];
+        let noise_body = noise_events
+            .iter()
+            .map(|ev| serde_json::to_string(ev).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        fs::write(noise_dir.join("events.jsonl"), noise_body).unwrap();
+
+        // 3. 3-turn thread where turn 3 reverses the early decision
+        seed_run(
+            &root,
+            &owner,
+            &t_reversal,
+            &t_reversal,
+            "Choose queue transport for invoice batching",
+            "Let us start with RabbitMQ for invoice batching.",
+            now - 50_000,
+            "completed",
+            None,
+        );
+        seed_run(
+            &root,
+            &owner,
+            &r_rev_2,
+            &t_reversal,
+            "Benchmark invoice batching throughput",
+            "Measured 400 msg/s in staging.",
+            now - 40_000,
+            "completed",
+            None,
+        );
+        seed_run(
+            &root,
+            &owner,
+            &r_rev_3,
+            &t_reversal,
+            "Final verdict?",
+            "REVERSAL: Switched to Postgres LISTEN/NOTIFY instead of a separate broker.",
+            now - 20_000,
+            "completed",
+            None,
+        );
+
+        let jobs = Jobs::open(root.join("runs"), "missing-codex".into(), owner.clone()).unwrap();
+
+        // CamelCase sub-token + exact ID query beats bulky tool-only spam
+        let res = operation(
+            &jobs,
+            &owner,
+            &json!({"action":"search","query":"edit item record ERR_QUOTA_429"}),
+        )
+        .unwrap();
+        let rows = res["results"].as_array().unwrap();
+        assert_eq!(rows[0]["thread_id"], t_conv);
+        assert_eq!(rows[0]["has_conv"], true);
+        if rows.len() > 1 {
+            assert_eq!(rows[1]["thread_id"], t_tool_noise);
+            assert_eq!(rows[1]["has_conv"], false);
+            assert!(rows[0]["score"].as_f64().unwrap() > rows[1]["score"].as_f64().unwrap() * 2.0);
+        }
+
+        // Late-reversal thread surfaces [final turn] in search snippets even when query matches turn 0
+        let rev = operation(
+            &jobs,
+            &owner,
+            &json!({"action":"search","query":"RabbitMQ invoice batching"}),
+        )
+        .unwrap();
+        assert_eq!(rev["results"][0]["thread_id"], t_reversal);
+        let excerpts: Vec<&str> = rev["results"][0]["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["excerpt"].as_str())
+            .collect();
+        assert!(
+            excerpts
+                .iter()
+                .any(|e| e.contains("[final turn]") && e.contains("Postgres LISTEN/NOTIFY")),
+            "expected [final turn] reversal snippet, got: {excerpts:?}"
+        );
+
+        // Multi-query (`queries`) bridges synonym gap and rejects >3 variants
+        let mq = operation(
+            &jobs,
+            &owner,
+            &json!({"action":"search","queries":["unmatched jargon xyz","EditItemRecordAsync retry jitter"]}),
+        )
+        .unwrap();
+        assert_eq!(mq["results"][0]["thread_id"], t_conv);
+        assert_eq!(mq["queries"].as_array().unwrap().len(), 2);
+        assert!(
+            operation(
+                &jobs,
+                &owner,
+                &json!({"action":"search","queries":["a","b","c","d"]})
+            )
+            .is_err()
+        );
+
+        drop(jobs);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn global_idf_merge_corrects_skewed_peers_and_strips_wire_stats() {
+        let now = crate::jobs::now();
+        let root_small = std::env::temp_dir().join(format!(
+            "boxen-thread-merge-small-{}",
+            crate::state::random_hex().unwrap()
+        ));
+        let root_large = std::env::temp_dir().join(format!(
+            "boxen-thread-merge-large-{}",
+            crate::state::random_hex().unwrap()
+        ));
+        let owner = hex_id(30);
+        let t_small_partial = hex_id(31);
+        let t_large_exact = hex_id(32);
+
+        // Small peer: 1 thread that only matches the generic word "webhook"
+        seed_run(
+            &root_small,
+            &owner,
+            &t_small_partial,
+            &t_small_partial,
+            "Webhook health check notes",
+            "Routine webhook check passed.",
+            now - 1_000,
+            "completed",
+            None,
+        );
+
+        // Large peer: 15 background threads + 1 exact target thread
+        seed_run(
+            &root_large,
+            &owner,
+            &t_large_exact,
+            &t_large_exact,
+            "Webhook signature rotation for billing settlement",
+            "Set X-Settle-Sig-V3 with 12h overlap.",
+            now - 10_000,
+            "completed",
+            None,
+        );
+        for i in 0u8..15 {
+            let tid = hex_id(40 + i);
+            seed_run(
+                &root_large,
+                &owner,
+                &tid,
+                &tid,
+                &format!("Webhook retry log sample {i}"),
+                "Standard retry schedule unchanged.",
+                now - 20_000 - u64::from(i) * 1000,
+                "completed",
+                None,
+            );
+        }
+
+        let jobs_small =
+            Jobs::open(root_small.join("runs"), "missing-codex".into(), owner.clone()).unwrap();
+        let jobs_large =
+            Jobs::open(root_large.join("runs"), "missing-codex".into(), owner.clone()).unwrap();
+
+        let args = json!({
+            "action": "search",
+            "query": "webhook signature rotation billing settlement",
+            "include_merge_stats": true
+        });
+        let parsed = search_queries(&args).unwrap();
+        let reply_small = operation(&jobs_small, &owner, &args).unwrap();
+        let reply_large = operation(&jobs_large, &owner, &args).unwrap();
+        assert!(reply_small.get("peer_query_df").is_some());
+        assert!(reply_small.get("peer_total_conv_len").is_some());
+        assert!(reply_large["results"][0].get("conv_tf").is_some());
+
+        let (searched, _matches, rows) = merge_peer_results(
+            &parsed,
+            vec![
+                ("peer-small".into(), reply_small),
+                ("peer-large".into(), reply_large),
+            ],
+            5,
+            now,
+        );
+        assert_eq!(searched, 17);
+        assert_eq!(rows[0]["thread_id"], t_large_exact);
+        assert_eq!(rows[0]["machine"], "peer-large");
+        // Wire stats must be stripped from agent-facing merged rows
+        assert!(rows[0].get("conv_tf").is_none());
+        assert!(rows[0].get("tool_tf").is_none());
+        assert!(rows[0].get("conv_len").is_none());
+        assert!(rows[0].get("updated_at_ms").is_none());
+
+        drop(jobs_small);
+        drop(jobs_large);
+        let _ = fs::remove_dir_all(root_small);
+        let _ = fs::remove_dir_all(root_large);
     }
 }

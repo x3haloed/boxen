@@ -429,10 +429,7 @@ mod tests {
         assert!(anon_names.iter().any(|n| n == "boxen_observations"));
         assert!(anon_names.iter().any(|n| n == "boxen_adapter"));
         assert!(anon_names.iter().any(|n| n == "boxen_work"));
-        assert_eq!(
-            anon_names.iter().any(|n| n == "boxen_threads"),
-            crate::thread_history::agent_continuity_enabled()
-        );
+        assert!(anon_names.iter().any(|n| n == "boxen_threads"));
         assert!(!anon_names.iter().any(|n| n == "boxen_continuity"));
         assert!(anon.allows("boxen_observations"));
         assert!(anon.allows("boxen_adapter"));
@@ -470,10 +467,7 @@ mod tests {
             .into_iter()
             .map(|t| t["name"].as_str().unwrap().to_owned())
             .collect();
-        assert_eq!(
-            caw_names.iter().any(|n| n == "boxen_threads"),
-            crate::thread_history::agent_continuity_enabled()
-        );
+        assert!(caw_names.iter().any(|n| n == "boxen_threads"));
 
         assert!(codex_anon_work.allows("boxen_campfire"));
         assert!(caw_names.iter().any(|n| n == "boxen_campfire"));

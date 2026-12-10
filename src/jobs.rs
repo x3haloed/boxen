@@ -544,12 +544,9 @@ impl Record {
         if let Some(origin) = &self.scheduled {
             text.push_str(&origin.context());
         }
-        if crate::thread_history::agent_continuity_enabled()
-            && self.resident.is_none()
-            && self.spec.resident_id.is_none()
-        {
+        if self.resident.is_none() && self.spec.resident_id.is_none() {
             text.push_str(
-                "\nThe boxen_threads tool searches prior non-resident Boxen threads on this machine and admitted peers without needing a machine name. Search hits include the machine and thread ID that address a transcript. A partial search leaves some hosts unsearched. When a message continues earlier work, refers to prior options, or shifts to another conversation, a search and transcript read can supply that history without modifying its source or replaying prior effects. Self-contained requests do not depend on prior thread history. Resident conversations are excluded from boxen_threads.\n",
+                "\nThe boxen_threads tool searches prior non-resident Boxen threads on this machine and admitted peers without needing a machine name. Search accepts a query or up to three query variants in queries, and hits include the machine and thread ID that address a transcript. A partial search leaves some hosts unsearched. When a message continues earlier work, refers to prior options, or shifts to another conversation, a search and transcript read can supply that history without modifying its source or replaying prior effects. Self-contained requests do not depend on prior thread history. Resident conversations are excluded from boxen_threads.\n",
             );
         }
         text.push('\n');
@@ -2104,6 +2101,7 @@ pub struct Jobs {
     pub network: Mutex<Option<Arc<crate::state::State>>>,
     directory: PathBuf,
     runs: Mutex<RunCatalog>,
+    pub(crate) thread_index: Mutex<crate::thread_history::ThreadIndex>,
     codex_path: String,
     codex_catalog: Mutex<()>,
     antigravity_path: String,
@@ -2152,8 +2150,7 @@ impl Jobs {
 
     pub fn continuity_context(&self, record: &Record) -> String {
         const SESSION_START_ORIENTATION_LIMIT: usize = 8;
-        if !crate::thread_history::agent_continuity_enabled()
-            || record.resident.is_some()
+        if record.resident.is_some()
             || record.spec.resident_id.is_some()
             || self.is_resident_thread(&record.spec.thread_id)
         {
@@ -3258,11 +3255,7 @@ impl Jobs {
         info["checked_requests"] = json!({"start":"start_checked","resident_activate":"resident_activate_checked","completion_handoff":"start_until_handoff"});
         info["platform"] =
             json!({"os":crate::platform::host_os(),"architecture":std::env::consts::ARCH});
-        let non_resident_tools = if crate::thread_history::agent_continuity_enabled() {
-            vec!["boxen_threads"]
-        } else {
-            Vec::new()
-        };
+        let non_resident_tools = vec!["boxen_threads"];
         info["agent_work"] = json!({"tools":["boxen_machines","boxen_work","boxen_thread_files"],"non_resident_tools":non_resident_tools,"transport":"existing_authenticated_peer_operations","native_registration":"per_run_mcp"});
         info["execution"] = crate::execution::Execution::host_info(&execution);
         info
@@ -3428,6 +3421,7 @@ impl Jobs {
             held_pending: Mutex::new(std::collections::HashSet::new()),
             directory,
             runs: Mutex::new(RunCatalog::new()),
+            thread_index: Mutex::new(crate::thread_history::ThreadIndex::default()),
             codex_path,
             codex_catalog: Mutex::new(()),
             antigravity_path,

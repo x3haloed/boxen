@@ -11,10 +11,10 @@ Verifies:
   including default network search, transcript routing from a hit, partial coverage, and
   exclusion of the calling thread from its own `list`/`search`.
 - One-time session-start orientation on run 1 of a new non-resident thread (absent on follow-ups
-  and absent on resident activations).
-- An ordinary New Thread request receives neither history context nor the model-facing tool
-  on a daemon running with default settings.
-- Runtime diagnostic logging (`thread_history.operation`) without restart.
+  and absent on resident activations) enabled by default without an experimental env var.
+- Multi-query `queries` search, tool-noise damping, late-reversal `[final turn]` snippets,
+  and Global IDF Merge with wire stats stripped from agent-facing responses.
+- Runtime diagnostic logging (`thread_history.operation`, `thread_history.index_sync`) without restart.
 """
 import json
 import os
@@ -159,6 +159,14 @@ with tempfile.TemporaryDirectory(prefix='boxen-thread-history-') as temporary:
                  tool_output='probe ' * 400)
         prev = rid
 
+    # Tool-only noise thread repeating payout tokens in stdout (must lose to conversational match)
+    t_tool_noise = uid()
+    seed_run(runs_a, keys[0], str(workspace), t_tool_noise, t_tool_noise,
+             'Inspect unrelated CI logs',
+             'All builds passed.',
+             now_ms - 1 * hour, backend='codex',
+             tool_output=('merchant payout webhook HMAC X-Payout-Sig-V2 ' * 30))
+
     # Resident traps (MUST NEVER be visible)
     t_res_direct = uid()
     res_obj = {
@@ -192,11 +200,8 @@ with tempfile.TemporaryDirectory(prefix='boxen-thread-history-') as temporary:
              'Remote private resident note', 'hiddenresidentcanary',
              now_ms - 2 * hour, resident=dict(res_obj, id=t_remote_res, owner=keys[1], machine_id=keys[1]))
 
-    def launch(i, *, continuity=False):
+    def launch(i):
         env = os.environ.copy()
-        env.pop('BOXEN_EXPERIMENTAL_THREAD_CONTINUITY', None)
-        if continuity:
-            env['BOXEN_EXPERIMENTAL_THREAD_CONTINUITY'] = '1'
         processes[i] = subprocess.Popen(
             COMMAND + ['--data-dir', str(homes[i]), 'serve', '--listen', f'127.0.0.1:{ports[i]}',
                        '--advertise', f'127.0.0.1:{ports[i]}', '--ui', f'127.0.0.1:{uis[i]}',
@@ -242,35 +247,42 @@ with tempfile.TemporaryDirectory(prefix='boxen-thread-history-') as temporary:
         raise AssertionError('Run deadline expired')
 
     try:
-        launch(0, continuity=True)
+        launch(0)
         launch(1)
         cli(0, 'ping', f'127.0.0.1:{ports[1]}', keys[1], 'endpoint discovery')
 
-        # 1. Runtime info advertises boxen_threads under non_resident_tools
+        # 1. Runtime info advertises boxen_threads by default on both daemons
         info = api(0, {'op': 'runtime_info'})
         assert 'boxen_threads' in info['agent_work']['non_resident_tools'], info['agent_work']
-        default_info = api(1, {'op': 'runtime_info'})
-        assert 'boxen_threads' not in default_info['agent_work']['non_resident_tools'], default_info['agent_work']
+        peer_info = api(1, {'op': 'runtime_info'})
+        assert 'boxen_threads' in peer_info['agent_work']['non_resident_tools'], peer_info['agent_work']
 
-        # 2. Diagnostic logging check (off by default, runtime enable captures thread_history.operation)
+        # 2. Diagnostic logging check (off by default, runtime enable captures thread_history.*)
         diag = base / 'thread-history-diag.jsonl'
         api(0, {'op': 'log_file', 'path': str(diag), 'filter': {'level': 'debug', 'targets': ['workload'], 'events': ['thread_history.']}})
 
         # 3. Direct operator API: list, search, read, head+tail budget, strict resident exclusion
         listed = api(0, {'op': 'thread_history', 'args': {'action': 'list'}})
         listed_ids = [t['thread_id'] for t in listed['threads']]
-        assert set(listed_ids) == {t_payout, t_sandbox, t_interrupted, t_long}, listed_ids
+        assert set(listed_ids) == {t_payout, t_sandbox, t_interrupted, t_long, t_tool_noise}, listed_ids
         assert t_res_direct not in listed_ids and t_res_promoted not in listed_ids
-        assert listed_ids[0] == t_interrupted  # newest first (6h ago)
+        assert listed_ids[0] == t_tool_noise  # newest first (1h ago)
 
         # Time window filter: only threads updated within last 24h (excludes 60h t_payout)
         recent = api(0, {'op': 'thread_history', 'args': {'action': 'list', 'since_hours': 24}})
         recent_ids = {t['thread_id'] for t in recent['threads']}
         assert t_payout not in recent_ids and t_interrupted in recent_ids and t_sandbox in recent_ids
 
-        # Search ranking: merchant payout beats more-recent sandbox near-miss; residents never match
+        # Search ranking: merchant payout beats more-recent sandbox near-miss AND bulky tool-only spam
         found = api(0, {'op': 'thread_history', 'args': {'action': 'search', 'query': 'merchant payout webhook HMAC'}})
         assert found['results'][0]['thread_id'] == t_payout, found['results']
+        assert found['results'][0]['has_conv'] is True, found['results'][0]
+
+        # Late-reversal thread surfaces [final turn] in search snippets even when query matches turn 0
+        rev_found = api(0, {'op': 'thread_history', 'args': {'action': 'search', 'query': 'AES-128-CBC tunnel daemon'}})
+        assert rev_found['results'][0]['thread_id'] == t_long, rev_found['results']
+        rev_excerpts = [m['excerpt'] for m in rev_found['results'][0]['matches']]
+        assert any('[final turn]' in ex and 'ChaCha20-Poly1305' in ex for ex in rev_excerpts), rev_excerpts
 
         res_search = api(0, {'op': 'thread_history', 'args': {'action': 'search', 'query': 'Zephyr RESIDENT_CANARY'}})
         assert res_search['total_matches'] == 0, res_search
@@ -296,7 +308,8 @@ with tempfile.TemporaryDirectory(prefix='boxen-thread-history-') as temporary:
         api(0, {'op': 'log_off'})
         diag_records = [json.loads(line) for line in diag.read_text().splitlines() if line.strip()]
         assert any(r['event'] == 'thread_history.operation' for r in diag_records), diag_records
-        print('PASS operator thread_history list/search/read, head+tail paging, resident exclusion, and diagnostics')
+        assert any(r['event'] == 'thread_history.index_sync' for r in diag_records), diag_records
+        print('PASS operator thread_history list/search/read, tool damping, late reversals, head+tail paging, resident exclusion, and diagnostics')
 
         # 4. Live MCP boundary through controlled Codex: local + paired peer + self-exclusion + orientation
         rpc_trace = base / 'rpc-trace.jsonl'
@@ -314,6 +327,9 @@ with tempfile.TemporaryDirectory(prefix='boxen-thread-history-') as temporary:
                  'network_search', {'hosts_searched': 2, 'complete_host_coverage': True, 'returned': 2,
                                     'results.0.thread_id': t_remote, 'results.0.machine': keys[1],
                                     'results.1.thread_id': t_sandbox, 'results.1.machine': keys[0]}),
+            step('boxen_threads', {'action': 'search', 'queries': ['unrelated jargon zzz', 'Glacier archive retention']},
+                 'multi_query_search', {'hosts_searched': 2, 'complete_host_coverage': True,
+                                        'results.0.thread_id': t_remote, 'results.0.machine': keys[1]}),
             step('boxen_threads', {'action': 'read', 'machine': {'$ref': 'network_search.results.0.machine'},
                                    'thread_id': {'$ref': 'network_search.results.0.thread_id'}},
                  'discovered_read', {'turns.0.assistant': 'Pipe-delimited files with 42-day Glacier archive retention.'}),
@@ -336,6 +352,12 @@ with tempfile.TemporaryDirectory(prefix='boxen-thread-history-') as temporary:
         assert mcp_out['remote_search']['results'][0]['thread_id'] == t_remote
         assert '42-day' in mcp_out['remote_read']['turns'][0]['assistant']
         assert len(json.dumps(mcp_out['network_search'], separators=(',', ':'), ensure_ascii=False).encode()) <= 4096
+        # Verify internal Global IDF Merge wire fields are stripped from agent-facing rows
+        assert 'peer_query_df' not in mcp_out['network_search']
+        assert 'peer_total_conv_len' not in mcp_out['network_search']
+        for row in mcp_out['network_search']['results']:
+            assert 'conv_tf' not in row and 'tool_tf' not in row and 'conv_len' not in row and 'updated_at_ms' not in row, row
+        assert mcp_out['multi_query_search']['results'][0]['thread_id'] == t_remote
 
         run2_id = uid()
         api(0, {'op': 'start', 'after': caller_thread, 'spec': {
@@ -387,26 +409,29 @@ with tempfile.TemporaryDirectory(prefix='boxen-thread-history-') as temporary:
         assert 'boxen_threads' not in res_dyn_names, res_dyn_names
         print('PASS resident activation excludes boxen_threads and session-start orientation')
 
+        # 6. Peer daemon also enables boxen_threads and turn-0 orientation by default
         default_trace = base / 'default-rpc-trace.jsonl'
         api(1, {'op': 'log_file', 'path': str(default_trace), 'filter': {'level': 'trace', 'events': ['rpc.sent', 'rpc.received'], 'payloads': True}})
         default_thread = uid()
         api(1, {'op': 'start', 'spec': {
             'id': default_thread, 'thread_id': default_thread, 'backend': 'codex',
             'cwd': str(workspace), 'model': 'fixture',
-            'prompt': 'WORK_INTERFACE:' + json.dumps([step('boxen_threads', {'action': 'list'}, error=True)]),
+            'prompt': 'WORK_INTERFACE:' + json.dumps([
+                step('boxen_threads', {'action': 'list'}, 'peer_default_list', {'total': 1}),
+            ]),
         }})
         default_snap = finish(1, default_thread)
         assert default_snap['status'] == 'completed', default_snap
         api(1, {'op': 'log_off'})
         rpc_records = [json.loads(line) for line in default_trace.read_text().splitlines() if line.strip()]
         default_meta = turn_meta(default_thread)
-        assert 'boxen_threads' not in default_meta, default_meta
-        assert 'Recent non-resident threads on this machine' not in default_meta, default_meta
+        assert 'boxen_threads' in default_meta, default_meta
+        assert 'Recent non-resident threads on this machine' in default_meta, default_meta
         tool_catalogs = [server['tools'] for record in rpc_records
                          for server in record.get('payload', {}).get('result', {}).get('data', [])
                          if server.get('name') == 'boxen_work']
-        assert tool_catalogs and all('boxen_threads' not in tools for tools in tool_catalogs), tool_catalogs
-        print('PASS default New Thread omits cross-thread context and rejects direct calls to boxen_threads')
+        assert tool_catalogs and all('boxen_threads' in tools for tools in tool_catalogs), tool_catalogs
+        print('PASS default New Thread exposes boxen_threads and turn-0 orientation without experimental env var')
 
         stop(1)
         partial_diag = base / 'partial-search-diag.jsonl'

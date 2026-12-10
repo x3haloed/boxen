@@ -886,18 +886,17 @@ pub fn is_tool(name: &str) -> bool {
 
 fn search_network(jobs: &Arc<Jobs>, run: &Run, args: &Value) -> Result<Value> {
     const PARALLEL_HOSTS: usize = 8;
-    thread_history::search_query(args)?;
+    let parsed_queries = thread_history::search_queries(args)?;
     let limit = thread_history::search_limit(args);
     let budget = thread_history::search_budget(args);
     let mut leaf_args = args.clone();
     leaf_args["limit"] = json!(MAX_SEARCH_RESULTS);
+    leaf_args["include_merge_stats"] = json!(true);
     leaf_args.as_object_mut().unwrap().remove("max_bytes");
     let request = json!({"op":"thread_history","args":leaf_args});
     let owner = run.owner();
     let available = machines(jobs)?;
-    let mut candidates = Vec::new();
-    let mut searched_threads = 0u64;
-    let mut total_matches = 0u64;
+    let mut peer_replies = Vec::new();
     let mut unavailable = Vec::new();
     let mut unavailable_count = 0;
 
@@ -913,29 +912,21 @@ fn search_network(jobs: &Arc<Jobs>, run: &Run, args: &Value) -> Result<Value> {
                 .collect::<Vec<_>>()
         });
         for (machine, reply) in batch.iter().zip(replies) {
-            let payload = reply.and_then(|mut reply| {
-                let searched = reply["searched_threads"]
-                    .as_u64()
-                    .ok_or("Search response has no searched thread count")?;
-                let matches = reply["total_matches"]
-                    .as_u64()
-                    .ok_or("Search response has no match count")?;
-                let rows = reply["results"]
-                    .as_array_mut()
-                    .map(std::mem::take)
-                    .ok_or("Search response has no result rows")?;
-                Ok((searched, matches, rows))
+            let payload = reply.and_then(|reply| {
+                if reply["searched_threads"].as_u64().is_none() {
+                    return Err("Search response has no searched thread count".into());
+                }
+                if reply["total_matches"].as_u64().is_none() {
+                    return Err("Search response has no match count".into());
+                }
+                if reply["results"].as_array().is_none() {
+                    return Err("Search response has no result rows".into());
+                }
+                Ok(reply)
             });
             match payload {
-                Ok((searched, matches, rows)) => {
-                    searched_threads = searched_threads.saturating_add(searched);
-                    total_matches = total_matches.saturating_add(matches);
-                    for (rank, mut row) in rows.into_iter().take(MAX_SEARCH_RESULTS).enumerate() {
-                        if row["thread_id"].as_str().is_some() {
-                            row["machine"] = json!(machine.key);
-                            candidates.push((rank, row));
-                        }
-                    }
+                Ok(reply) => {
+                    peer_replies.push((machine.key.clone(), reply));
                 }
                 Err(error) => {
                     unavailable_count += 1;
@@ -951,32 +942,25 @@ fn search_network(jobs: &Arc<Jobs>, run: &Run, args: &Value) -> Result<Value> {
                 }
             }
         }
-        // BM25 scores depend on the source corpus. Compare phrase and term
-        // coverage across hosts, then use each host's ordering as a tie-breaker.
-        candidates.sort_by(|(rank_a, a), (rank_b, b)| {
-            let terms = |row: &Value| row["matched_terms"].as_array().map_or(0, Vec::len);
-            b["phrase_match"]
-                .as_bool()
-                .unwrap_or(false)
-                .cmp(&a["phrase_match"].as_bool().unwrap_or(false))
-                .then_with(|| terms(b).cmp(&terms(a)))
-                .then_with(|| rank_a.cmp(rank_b))
-                .then_with(|| b["updated_at"].as_str().cmp(&a["updated_at"].as_str()))
-                .then_with(|| a["machine"].as_str().cmp(&b["machine"].as_str()))
-                .then_with(|| a["thread_id"].as_str().cmp(&b["thread_id"].as_str()))
-        });
-        candidates.truncate(limit);
     }
 
+    let now_ms = crate::jobs::now();
+    let (searched_threads, total_matches, merged_rows) =
+        thread_history::merge_peer_results(&parsed_queries, peer_replies, limit, now_ms);
+    let query_strings: Vec<&str> = parsed_queries.iter().map(|(q, _)| q.as_str()).collect();
     let mut result = json!({
         "action":"search", "scope":"non_resident_threads",
+        "query":query_strings[0],
         "hosts_searched":available.len() - unavailable_count,
         "hosts_unavailable":unavailable_count, "unavailable_machines":unavailable,
         "complete_host_coverage":unavailable_count == 0,
         "searched_threads":searched_threads, "total_matches":total_matches,
         "returned":0, "results":[],
     });
-    for (_, row) in candidates {
+    if query_strings.len() > 1 || args.get("queries").is_some() {
+        result["queries"] = json!(query_strings);
+    }
+    for row in merged_rows {
         let results = result["results"].as_array_mut().unwrap();
         results.push(row);
         result["returned"] = json!(results.len());
@@ -991,7 +975,7 @@ fn search_network(jobs: &Arc<Jobs>, run: &Run, args: &Value) -> Result<Value> {
         "thread_history.network_search",
         || {
             json!({"hosts_searched":result["hosts_searched"],"hosts_unavailable":unavailable_count,
-                  "returned":result["returned"],"total_matches":total_matches})
+                  "returned":result["returned"],"total_matches":total_matches,"query_variants":query_strings.len()})
         },
         || Value::Null,
     );
@@ -999,9 +983,6 @@ fn search_network(jobs: &Arc<Jobs>, run: &Run, args: &Value) -> Result<Value> {
 }
 
 fn threads(jobs: &Arc<Jobs>, run: &Arc<Run>, args: &Value) -> Result<Value> {
-    if !thread_history::agent_continuity_enabled() {
-        return Err("This daemon has experimental cross-thread continuity disabled".into());
-    }
     let record = run.snapshot().record;
     if record.resident.is_some()
         || record.spec.resident_id.is_some()
@@ -1018,6 +999,7 @@ fn threads(jobs: &Arc<Jobs>, run: &Arc<Run>, args: &Value) -> Result<Value> {
         .as_object_mut()
         .ok_or("History arguments must be an object")?;
     obj.remove("machine");
+    obj.remove("include_merge_stats");
     if matches!(args["action"].as_str(), Some("list" | "search")) {
         obj.insert("exclude_thread_id".into(), json!(record.spec.thread_id));
     }
@@ -1094,16 +1076,22 @@ pub fn tools_for(jobs: &Jobs, resident: bool) -> Vec<crate::agent_tools::ToolSpe
         thread_history::own_conversation_tool(),
     ];
     list.extend(crate::knowledge::tool(jobs));
-    if !resident && thread_history::agent_continuity_enabled() {
+    if !resident {
         list.push(ToolSpec::new(
             "boxen_threads",
-            "This read-only tool discovers and reads prior non-resident Boxen threads without modifying them or replaying prior effects. Resident conversations are strictly excluded. search without machine queries this machine and admitted peers, ranks matches by query terms with optional since_hours/until_hours/cwd filters, and reports incomplete host coverage if any search fails. Each hit includes a machine ID and thread_id that together address its transcript. An explicit machine scopes search to that host. list returns other non-resident threads newest-first with opening/latest previews and supports since_hours, until_hours, cwd, limit, and offset. read returns a turn-oriented transcript for thread_id with statuses and compact tool summaries. include_tool_output=true expands tool output and start_turn/limit/order page omitted turns. list and read default to this machine when machine is omitted.",
+            "This read-only tool discovers and reads prior non-resident Boxen threads without modifying them or replaying prior effects. Resident conversations are strictly excluded. search without machine queries this machine and admitted peers, ranks matches using global term-rarity BM25F across responding hosts with optional since_hours/until_hours/cwd filters, and reports incomplete host coverage if any search fails. query accepts one search string; queries accepts up to 3 query variants whose results are merged by best match score. Each hit includes a machine ID and thread_id that together address its transcript, plus matched excerpts and final-turn context on multi-turn threads. An explicit machine scopes search to that host. list returns other non-resident threads newest-first with opening/latest previews and supports since_hours, until_hours, cwd, limit, and offset. read returns a turn-oriented transcript for thread_id with statuses and compact tool summaries. include_tool_output=true expands tool output and start_turn/limit/order page omitted turns. list and read default to this machine when machine is omitted.",
             json!({
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["list", "search", "read"]},
                     "machine": {"type": "string"},
                     "query": {"type": "string"},
+                    "queries": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                        "maxItems": thread_history::MAX_SEARCH_QUERIES
+                    },
                     "thread_id": {"type": "string"},
                     "since_hours": {"type": "number", "minimum": 0},
                     "until_hours": {"type": "number", "minimum": 0},
