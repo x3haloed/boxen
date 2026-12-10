@@ -35,6 +35,40 @@ def stop(process):
         process.stdout.close()
 
 
+class MockEmbedServer(BaseHTTPRequestHandler):
+    """Deterministic local OpenAI-compatible embeddings fixture for hybrid search verification."""
+    fail = False
+
+    def log_message(self, *_args):
+        pass
+
+    @staticmethod
+    def _vec(text):
+        low = text.lower()
+        # 4-dim semantic toy space: [capacity/throughput, deploy/rollout, alerts/paging, generic]
+        v = [
+            1.0 if any(w in low for w in ("capacity", "limit", "throughput", "ceiling")) else 0.0,
+            1.0 if any(w in low for w in ("deploy", "rollout", "staging")) else 0.0,
+            1.0 if any(w in low for w in ("alert", "pager", "escalat")) else 0.0,
+            0.05,
+        ]
+        return v
+
+    def do_POST(self):
+        if self.fail:
+            self.send_error(503)
+            return
+        req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        inputs = req.get("input", [])
+        data = [{"index": i, "embedding": self._vec(txt)} for i, txt in enumerate(inputs)]
+        body = json.dumps({"data": data}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
 class Provider(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
@@ -102,8 +136,10 @@ with ExitStack() as stack:
     key_file = base / "key"
     key_file.write_text(token)
     service_port, peer_port, ui_port = (free_port() for _ in range(3))
-    def launch_service():
-        process = subprocess.Popen(kb + ["serve", "--port", str(service_port), "--token-file", str(key_file)])
+    def launch_service(*extra_args):
+        process = subprocess.Popen(
+            kb + ["serve", "--port", str(service_port), "--token-file", str(key_file), *extra_args]
+        )
         stack.callback(stop, process)
         for _ in range(100):
             try:
@@ -170,7 +206,11 @@ with ExitStack() as stack:
                 "change_type": "correction"}
     codex([
         step("list", {"knowledge_bases.0.kb": "project", "knowledge_bases.1.kb": "related"}),
-        step("search", {"hits.0.kb": "project", "limit_applied": 10},
+        step("scopes", {"kb": "project", "scopes.0.scope": "production", "scopes.0.active_count": 2},
+             kb="project"),
+        step("search", {"hits.0.kb": "project", "hits.0.claim_id": "limit", "limit_applied": 10,
+                        "search_mode": "lexical_char4",
+                        "hits.0.related.0.kb": "related", "hits.0.related.0.claim_id": "runbook"},
              kbs=["project", "related"], query="capacity limit", limit=40),
         step("search", error=True, kb="private", query="capacity"),
         step("read", {"body": "The limit is 7.", "links": [
@@ -198,7 +238,7 @@ with ExitStack() as stack:
     operator("publish", expected_revision=1, reason="Stale write", claims=[limit], reject=True)
 
     stop(service)
-    launch_service()
+    service = launch_service()
     codex([
         step("propose", {"disposition.outcome": "accepted"}, **proposal),
         step("read", {"body": "The limit is 8."}, kb="project", claim_id="limit"),
@@ -216,7 +256,78 @@ with ExitStack() as stack:
         step("read", {"revision": 2}, kb="project", claim_id="limit"),
         step("read", {"layer": "evidence"}, kb="project", claim_id="delta-3"),
     ])
+
+    # Verify two-mode include_historical, scope_prefix, scopes subscopes, and IDF-anchored long excerpts
+    preamble = "General operational overview paragraph. " * 26  # > 1000 chars
+    long_claim = {
+        "claim_id": "deploy-cutover", "layer": "interpretation", "status": "current",
+        "scope": "ops.deploy", "title": "Blue-green cutover checklist",
+        "body": preamble + "DECISIVE_CUTOVER_RULE: drain connections for 90s before flipping ingress.",
+    }
+    stale_claim = {
+        "claim_id": "legacy-limit", "layer": "assertion", "status": "invalidated",
+        "scope": "production", "title": "Deprecated legacy capacity limit",
+        "body": "Old limit was 3 workers; invalidated after cluster upgrade.",
+    }
+    ops_root = {
+        "claim_id": "ops-overview", "layer": "assertion", "status": "current",
+        "scope": "ops", "title": "Operations overview",
+        "body": "Top-level operations policies.",
+    }
+    operator("publish", expected_revision=3, reason="Add scoped, long, and invalidated claims",
+             claims=[long_claim, stale_claim, ops_root])
+    codex([
+        step("scopes", {"total_scopes": 2, "scopes.0.scope": "ops", "scopes.0.subscopes.0": "deploy"},
+             kb="project", scope_prefix="ops"),
+        step("search", {"hits.0.claim_id": "deploy-cutover"},
+             kb="project", query="drain connections 90s", scope_prefix="ops"),
+        # Default participant search excludes invalidated claims
+        step("search", {"hits.0.claim_id": "limit"},
+             kb="project", query="legacy capacity limit"),
+        # include_historical=True surfaces invalidated claim while keeping active same-scope claim #1
+        step("search", {"hits.0.claim_id": "limit", "hits.1.claim_id": "legacy-limit",
+                        "hits.1.status": "invalidated"},
+             kb="project", query="legacy capacity limit", include_historical=True),
+    ])
+    # Verify anchored excerpt includes the tail rule beyond 640 chars (via direct run output check)
+    codex([{"tool": "boxen_knowledge",
+            "args": {"action": "search", "kb": "project", "query": "DECISIVE_CUTOVER_RULE drain 90s"},
+            "save": "anchored_search", "expect": {"hits.0.claim_id": "deploy-cutover"}}])
+    anchored = json.loads((base / "work-interface-results.json").read_text())["anchored_search"]
+    assert "DECISIVE_CUTOVER_RULE" in anchored["hits"][0]["body_excerpt"], anchored["hits"][0]
+    assert all(nb["kb"] != "private" for nb in anchored["hits"][0].get("related", []))
+
+    # Verify optional hybrid embeddings (openai_compat), reindex-embeddings, and graceful fallback
+    embed_server = stack.enter_context(HTTPServer(("127.0.0.1", 0), MockEmbedServer))
+    threading.Thread(target=embed_server.serve_forever, daemon=True).start()
+    stack.callback(embed_server.shutdown)
+    embed_flags = [
+        "--embed-provider", "openai_compat",
+        "--embed-model", "mock-embed-v1",
+        "--embed-api-url", f"http://127.0.0.1:{embed_server.server_port}/v1/embeddings",
+    ]
+    reindex = subprocess.run(
+        kb + ["reindex-embeddings", "--kb", "project", *embed_flags],
+        capture_output=True, text=True, check=True, timeout=15,
+    )
+    reindex_out = json.loads(reindex.stdout)
+    assert reindex_out["embedded"] >= 5 and reindex_out["failed"] == 0, reindex_out
+
+    stop(service)
+    service = launch_service(*embed_flags)
+    # Pure semantic synonym query ("throughput ceiling") has zero lexical overlap with "Capacity limit"
+    codex([
+        step("search", {"search_mode": "hybrid", "hits.0.claim_id": "limit"},
+             kb="project", query="throughput ceiling"),
+    ])
+    # When the embedding provider fails, search falls back cleanly to lexical_char4_fallback
+    MockEmbedServer.fail = True
+    codex([
+        step("search", {"search_mode": "lexical_char4_fallback", "hits.0.claim_id": "limit"},
+             kb="project", query="capacity limit"),
+    ])
+
     config.unlink()
     # An enabled client that cached discovery still receives a dispatch error.
     codex([step("list", error=True)])
-    print("Knowledge smoke passed through Codex, Claude, Antigravity and built-in inference")
+    print("Knowledge smoke passed through Codex, Claude, Antigravity, built-in inference, scopes, historical, anchored excerpts, and optional hybrid embeddings")

@@ -8,7 +8,7 @@ sourced change, and check the outcome. The model sees the same tool on managed r
 
 ## Setup
 
-The service requires Python 3 with SQLite FTS5. Run it on each host that owns KB files. Boxen itself keeps its normal standalone
+The service requires Python 3 with its standard-library SQLite module (no FTS5 or external packages required in default lexical mode). Run it on each host that owns KB files. Boxen itself keeps its normal standalone
 binary and has no Python dependency when the addon is disabled.
 
 Create a private directory for the database and token. Restrict access to the
@@ -67,6 +67,7 @@ exposes only the agent operations.
 | `return_review` | `decision_id` and `reason`. Returns the delta to the curator with the review feedback |
 | `rewake` | Pending proposal `owner`, `proposal_id` and a stable `wake_id` for this retry |
 | `dependents` | Target `claim_id` and optional `offset`. Returns current incoming edges across KBs in this database |
+| `reindex_embeddings` | Optional `force` boolean. Rebuilds the disposable `claim_embeddings` cache for the configured embedding provider (also available as `kb.py --db PATH reindex-embeddings --kb ID`) |
 
 For example, a new KB begins at revision zero.
 
@@ -113,24 +114,55 @@ revision. A submission that changes input under the same ID is rejected.
 
 ## Agent use
 
-`boxen_knowledge` provides `hosts`, `list`, `search`, `read`, `propose`, and
+`boxen_knowledge` provides `hosts`, `list`, `scopes`, `search`, `read`, `propose`, and
 `proposal`. A peer discovers the storage host through the existing Boxen
 membership exchange. It can select a host by identity or advertised name.
 Without a selection, a tool call uses the local addon or the only advertised
-host. If several remote hosts are advertised, the agent selects one. Search
-accepts one KB or an explicit set of KBs on that host and an optional exact scope.
-It returns at most ten cards. Larger requests return the bounded result with
-`limit_applied`. The index searches the latest version of each claim and returns
-bounded cards with identity, scope, status, guards, and visible links.
+host. If several remote hosts are advertised, the agent selects one.
+
+`scopes` returns a paged catalog of scopes in a KB with active/historical claim
+counts, direct child `subscopes`, and `sample_titles`, optionally narrowed by
+`scope_prefix`. `search` accepts one KB or an explicit set of KBs on that host,
+an optional exact `scope` or dotted `scope_prefix`, optional `include_historical`,
+and optional `expand_related` (default `true`). It returns at most ten cards.
+Larger requests return the bounded result with `limit_applied`.
+
+Search builds a disposable, revision-keyed in-memory index per KB using
+code+prose tokenization, OOV-calibrated BM25F, and character 4-grams (`lexical_char4`)
+by default—no FTS5 mirror is queried. Participant search excludes `invalidated`
+and `rejected` claims by default and tiers active assertions/interpretations ahead
+of evidence; `include_historical=true` (also the default for assigned curators and
+`frontier`) surfaces historical records with soft active-first calibration and a
+same-scope active cap. Returned cards carry identity, scope, status, guards,
+visible links, `score`, an IDF-anchored `body_excerpt`, and up to four ACL-checked
+1-hop `depends_on`/`conflicts_with` neighbors in `related` on the top five hits.
 The verb `read` can address the current version or a specific historical
 revision. Search never includes a KB outside the owner's grants. Structured
-links into inaccessible KBs are omitted from agent results.
+links and `related` neighbors in inaccessible KBs are omitted from agent results.
+
+### Optional hybrid embeddings
+
+By default the service runs in pure lexical+subword mode (`--embed-provider none`).
+To enable calibrated hybrid dense+lexical retrieval, configure an embedding
+provider on `serve`, `operator`, or `reindex-embeddings` via CLI flags or
+environment variables:
+
+- `--embed-provider` / `BOXEN_KB_EMBED_PROVIDER`: `none` (default), `openai_compat`, `gemini`, or `fastembed`
+- `--embed-model` / `BOXEN_KB_EMBED_MODEL`: provider model name
+- `--embed-api-url` / `BOXEN_KB_EMBED_API_URL`: endpoint URL for `openai_compat` (defaults to OpenAI embeddings URL; works with local Ollama/vLLM servers)
+- `--embed-api-key` / `BOXEN_KB_EMBED_API_KEY`: API key when required by the provider
+- `--embed-dimensions` / `BOXEN_KB_EMBED_DIMENSIONS`: optional output dimensionality
+- `--embed-cosine-floor` / `BOXEN_KB_EMBED_COSINE_FLOOR`: cosine similarity noise floor (default `0.42`)
+
+Vectors are stored in a disposable `claim_embeddings` cache table, updated
+post-commit on publication (non-fatal if the provider is unreachable), and can be
+backfilled anytime via `kb.py --db PATH reindex-embeddings --kb ID`. If a query
+embedding call fails at search time, the service falls back transparently to
+`lexical_char4_fallback`.
 
 A proposal records a sourced delta with a stable ID. An optional
 `evidence_text` retains a verbatim excerpt separately from the submitter's
-summary. The proposal stays pending until a decision is recorded. The search
-ranking is a lexical baseline. The specialized curation and read-verification
-benchmark results do not establish its retrieval quality.
+summary. The proposal stays pending until a decision is recorded.
 
 ## Enable resident curation
 

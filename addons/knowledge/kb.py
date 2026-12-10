@@ -1,14 +1,16 @@
 """Optional Boxen knowledge service. SQLite owns publication and proposal state."""
 
 import argparse
+from collections import Counter, defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
-import heapq
 import hmac
 import itertools
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import math
+import os
 import re
 import secrets
 import sqlite3
@@ -26,6 +28,8 @@ class Rejected(ValueError):
 
 LIMIT = 64 * 1024
 STATES = {"current", "contested", "under_review", "rejected", "invalidated"}
+ACTIVE_STATUSES = frozenset({"current", "contested", "under_review"})
+HISTORICAL_STATUSES = frozenset({"invalidated", "rejected"})
 LAYERS = {"evidence", "assertion", "interpretation"}
 CHANGE_TYPES = {"new_evidence", "correction", "scope_decision", "retraction", "update"}
 
@@ -55,7 +59,11 @@ CREATE TABLE IF NOT EXISTS links (
     PRIMARY KEY(book,id,target_book,target_id,relation)
 );
 CREATE INDEX IF NOT EXISTS incoming ON links(target_book,target_id);
-CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(book UNINDEXED, id UNINDEXED, terms);
+CREATE TABLE IF NOT EXISTS claim_embeddings (
+    book TEXT NOT NULL, id TEXT NOT NULL, embedding_hash TEXT NOT NULL,
+    embedding_model TEXT NOT NULL, embedding_json TEXT NOT NULL,
+    PRIMARY KEY(book, id)
+);
 CREATE TABLE IF NOT EXISTS curators (
     book TEXT PRIMARY KEY REFERENCES books(id), binding TEXT NOT NULL,
     machine TEXT NOT NULL, owner TEXT NOT NULL, resident TEXT NOT NULL, policy TEXT NOT NULL
@@ -77,6 +85,583 @@ CREATE TABLE IF NOT EXISTS wakes (
 CREATE INDEX IF NOT EXISTS due_wakes ON wakes(accepted,next_attempt);
 
 """
+
+
+# ---------------------------------------------------------------------------
+# Code + Prose Tokenization, Character 4-Grams & IDF-Anchored Excerpts
+# ---------------------------------------------------------------------------
+
+_CAMEL_1 = re.compile(r"([a-z0-9])([A-Z])")
+_CAMEL_2 = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_COMPOUND_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_\-./:]*[a-zA-Z0-9]|[a-zA-Z0-9]+")
+_SUB_SPLIT_RE = re.compile(r"[_\-./:]+")
+
+EXTENDED_STOPWORDS = frozenset({
+    "a", "about", "after", "also", "an", "and", "any", "are", "as", "at", "be",
+    "because", "been", "before", "but", "by", "can", "could", "did", "discussed",
+    "do", "does", "don", "dont", "even", "for", "from", "get", "got", "had", "has",
+    "have", "here", "how", "i", "if", "in", "into", "is", "it", "its", "just",
+    "like", "make", "may", "me", "might", "more", "most", "my", "need", "needs",
+    "of", "oh", "on", "only", "or", "other", "our", "out", "over", "project",
+    "really", "remind", "right", "same", "should", "so", "some", "something",
+    "still", "such", "take", "talking", "than", "that", "the", "their", "them",
+    "then", "there", "these", "they", "thing", "this", "those", "thread",
+    "through", "to", "under", "until", "us", "use", "used", "using", "very",
+    "want", "was", "way", "we", "well", "were", "what", "when", "where", "which",
+    "while", "who", "will", "with", "work", "would", "yet", "you", "your",
+})
+
+
+def light_stem(word):
+    w = word.lower()
+    if len(w) <= 3 or any(ch.isdigit() for ch in w):
+        return w
+    for suf, rep in (
+        ("ization", "ize"), ("ational", "ate"), ("fulness", "ful"), ("iveness", "ive"),
+        ("ilities", "il"), ("ability", "abl"), ("ement", "e"), ("ation", "at"),
+        ("ition", "it"), ("ments", "ment"), ("ingly", ""), ("edly", ""),
+        ("ting", "t"), ("ning", "n"), ("ring", "r"), ("ing", ""),
+        ("ies", "y"), ("ied", "y"), ("ers", "er"), ("ed", ""), ("es", ""),
+        ("ly", ""), ("s", ""),
+    ):
+        if w.endswith(suf) and len(w) - len(suf) >= 3:
+            return w[: -len(suf)] + rep
+    return w
+
+
+def _is_code_or_id_token(raw):
+    return (
+        any(ch.isdigit() for ch in raw)
+        or any(ch in raw for ch in "_-./:")
+        or (any(c.isupper() for c in raw[1:]) and any(c.islower() for c in raw))
+    )
+
+
+def tokenize_query_weighted(text):
+    if not text:
+        return []
+    weights = {}
+    for m in _COMPOUND_RE.finditer(text):
+        raw = m.group(0)
+        low = raw.lower()
+        if low in EXTENDED_STOPWORDS:
+            continue
+        is_code = _is_code_or_id_token(raw)
+        has_delim = any(c in raw for c in "_-./:")
+        has_camel = any(c.isupper() for c in raw[1:]) and any(c.islower() for c in raw)
+        if has_delim or has_camel:
+            weights[low] = max(weights.get(low, 0.0), 1.45)
+            camel_split = _CAMEL_2.sub(r"\1 \2", _CAMEL_1.sub(r"\1 \2", raw))
+            for sub in _SUB_SPLIT_RE.split(camel_split.replace(" ", "_")):
+                sl = sub.lower()
+                if len(sl) < 2 or sl in EXTENDED_STOPWORDS:
+                    continue
+                st = light_stem(sl)
+                weights[st] = max(weights.get(st, 0.0), 0.75)
+        else:
+            st = light_stem(low)
+            weights[st] = max(weights.get(st, 0.0), 1.35 if is_code else 1.0)
+    if not weights:
+        for m in _COMPOUND_RE.finditer(text):
+            w = light_stem(m.group(0).lower())
+            weights[w] = 1.0
+    return list(weights.items())
+
+
+def tokenize_doc_lean(text):
+    if not text:
+        return []
+    out = []
+    for m in _COMPOUND_RE.finditer(text):
+        raw = m.group(0)
+        low = raw.lower()
+        if low in EXTENDED_STOPWORDS:
+            continue
+        has_delim = any(c in raw for c in "_-./:")
+        has_camel = any(c.isupper() for c in raw[1:]) and any(c.islower() for c in raw)
+        if has_delim or has_camel:
+            out.append(low)
+            camel_split = _CAMEL_2.sub(r"\1 \2", _CAMEL_1.sub(r"\1 \2", raw))
+            for sub in _SUB_SPLIT_RE.split(camel_split.replace(" ", "_")):
+                sl = sub.lower()
+                if len(sl) < 2 or sl in EXTENDED_STOPWORDS:
+                    continue
+                out.append(light_stem(sl))
+        else:
+            out.append(light_stem(low))
+    return out
+
+
+def char_4grams(text):
+    grams = []
+    for w in re.findall(r"[a-zA-Z0-9]+", text):
+        low = w.lower()
+        if len(low) < 3 or low in EXTENDED_STOPWORDS:
+            continue
+        padded = f"<{low}>"
+        for i in range(len(padded) - 3):
+            grams.append(padded[i : i + 4])
+    return grams
+
+
+def anchor_excerpt_idf(text, query_terms, idf, *, max_chars=640):
+    s = (text or "").strip()
+    if len(s) <= max_chars:
+        return s
+    low = s.lower()
+    raw_terms = [t.lower() for t in query_terms if len(t) >= 2]
+    positions = []
+    for t in raw_terms:
+        w = idf.get(t, idf.get(light_stem(t), 1.5))
+        start = 0
+        hits = 0
+        while hits < 4:
+            pos = low.find(t, start)
+            if pos == -1:
+                break
+            positions.append((pos, w))
+            start = pos + len(t)
+            hits += 1
+    if not positions:
+        half = max_chars // 2 - 4
+        return s[:half].rstrip() + " … " + s[-half:].lstrip()
+
+    positions.sort(key=lambda x: x[0])
+    best_score = -1.0
+    best_center = positions[0][0]
+    for pos, _ in positions:
+        w_start = max(0, pos - max_chars // 3)
+        w_end = w_start + max_chars
+        sc = sum(wt for p2, wt in positions if w_start <= p2 <= w_end)
+        if sc > best_score:
+            best_score = sc
+            best_center = pos
+
+    start = max(0, best_center - max_chars // 3)
+    if start > 0:
+        ws = s.find(" ", start, min(len(s), start + 48))
+        if ws != -1:
+            start = ws + 1
+    end = min(len(s), start + max_chars)
+    prefix = "…" if start > 0 else ""
+    suffix = "…" if end < len(s) else ""
+    return f"{prefix}{s[start:end].strip()}{suffix}"
+
+
+# ---------------------------------------------------------------------------
+# Optional Pluggable Embeddings (Disabled by Default; Zero Required Deps)
+# ---------------------------------------------------------------------------
+
+
+def embed_projection(doc):
+    parts = [f"Scope: {doc.get('scope', '')}", f"Title: {doc.get('title', '')}"]
+    guards = "; ".join(
+        g.get("condition", "")
+        for g in doc.get("guards", [])
+        if g.get("state", "active") != "retired" and g.get("condition")
+    )
+    if guards:
+        parts.append(f"Guards: {guards}")
+    body = (doc.get("body") or "").strip()
+    body_proj = (body[:320] + " ... " + body[-580:]) if len(body) > 900 else body
+    parts.append(body_proj)
+    return "\n".join(parts)
+
+
+def embedding_content_hash(doc, model_key):
+    payload = f"{model_key}\x00{embed_projection(doc)}".encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:24]
+
+
+def normalize_vector(vec):
+    norm = math.sqrt(sum(float(v) * float(v) for v in vec))
+    if norm <= 0.0:
+        return [0.0 for _ in vec]
+    return [float(v) / norm for v in vec]
+
+
+def dot_product(a, b):
+    if len(a) != len(b):
+        return 0.0
+    return sum(x * y for x, y in zip(a, b))
+
+
+@dataclass(frozen=True)
+class EmbedConfig:
+    provider: str = "none"
+    model: str = ""
+    api_url: str = ""
+    api_key: str = ""
+    dimensions: int = 0
+    cosine_floor: float = 0.42
+
+
+class FastEmbedder:
+    def __init__(self, model_name="BAAI/bge-small-en-v1.5", dimensions=384):
+        self.model_name = model_name or "BAAI/bge-small-en-v1.5"
+        self.dimensions = dimensions
+        self.model_key = f"fastembed:{self.model_name}:{self.dimensions}"
+        self._lock = threading.Lock()
+        self._model = None
+
+    def _get_model(self):
+        if self._model is None:
+            with self._lock:
+                if self._model is None:
+                    from fastembed import TextEmbedding
+
+                    self._model = TextEmbedding(model_name=self.model_name)
+        return self._model
+
+    def embed_documents(self, texts):
+        if not texts:
+            return []
+        model = self._get_model()
+        return [normalize_vector([float(x) for x in vec]) for vec in model.embed(texts)]
+
+    def embed_query(self, query):
+        model = self._get_model()
+        vec = next(model.query_embed(query))
+        return normalize_vector([float(x) for x in vec])
+
+
+class OpenAICompatEmbedder:
+    def __init__(self, *, api_url, api_key, model_name, dimensions, timeout_s=10.0):
+        self.api_url = api_url or "https://api.openai.com/v1/embeddings"
+        self.api_key = api_key
+        self.model_name = model_name or "text-embedding-3-small"
+        self.dimensions = dimensions
+        self.timeout_s = timeout_s
+        self.model_key = f"openai_compat:{self.model_name}:{self.dimensions}"
+
+    def _request(self, inputs):
+        payload = {"model": self.model_name, "input": inputs}
+        if self.dimensions and ("text-embedding-3" in self.model_name or "gemini" in self.model_name):
+            payload["dimensions"] = self.dimensions
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        req = urllib.request.Request(
+            self.api_url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST"
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        rows = sorted(body["data"], key=lambda item: item.get("index", 0))
+        return [normalize_vector([float(x) for x in r["embedding"]]) for r in rows]
+
+    def embed_documents(self, texts):
+        if not texts:
+            return []
+        out = []
+        for i in range(0, len(texts), 32):
+            out.extend(self._request(texts[i : i + 32]))
+        return out
+
+    def embed_query(self, query):
+        return self._request([query])[0]
+
+
+class GeminiEmbedder:
+    def __init__(self, *, api_key, model_name="gemini-embedding-001", dimensions=768, timeout_s=10.0):
+        self.api_key = api_key
+        self.model_name = model_name or "gemini-embedding-001"
+        self.dimensions = dimensions
+        self.timeout_s = timeout_s
+        self.model_key = f"gemini:{self.model_name}:{self.dimensions}"
+
+    def _embed_one(self, text, task_type):
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{self.model_name}:embedContent?key={self.api_key}"
+        )
+        payload = {
+            "model": f"models/{self.model_name}",
+            "content": {"parts": [{"text": text}]},
+            "taskType": task_type,
+        }
+        if self.dimensions:
+            payload["outputDimensionality"] = self.dimensions
+        req = urllib.request.Request(
+            url, data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"}, method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        return normalize_vector([float(x) for x in body["embedding"]["values"]])
+
+    def embed_documents(self, texts):
+        return [self._embed_one(t, "RETRIEVAL_DOCUMENT") for t in texts]
+
+    def embed_query(self, query):
+        return self._embed_one(query, "RETRIEVAL_QUERY")
+
+
+def build_embedder(config):
+    provider = (config.provider or "none").strip().lower()
+    if provider in ("", "none"):
+        return None
+    if provider == "fastembed":
+        return FastEmbedder(model_name=config.model or "BAAI/bge-small-en-v1.5",
+                            dimensions=config.dimensions or 384)
+    if provider == "openai_compat":
+        return OpenAICompatEmbedder(
+            api_url=config.api_url or "https://api.openai.com/v1/embeddings",
+            api_key=config.api_key,
+            model_name=config.model or "text-embedding-3-small",
+            dimensions=config.dimensions,
+        )
+    if provider == "gemini":
+        if not config.api_key:
+            sys.stderr.write("BOXEN_KB_EMBED_PROVIDER=gemini requires an API key; using lexical mode\n")
+            return None
+        return GeminiEmbedder(
+            api_key=config.api_key,
+            model_name=config.model or "gemini-embedding-001",
+            dimensions=config.dimensions or 768,
+        )
+    raise Rejected(f"Unsupported embed provider: {provider}")
+
+
+# ---------------------------------------------------------------------------
+# Revision-Keyed Disposable In-Memory KB Index (F2c BM25F + Optional F3c Hybrid)
+# ---------------------------------------------------------------------------
+
+
+class KBRevisionIndex:
+    """Immutable in-memory index for one KB at `(revision, embed_model, embed_sig)`."""
+
+    def __init__(self, book, revision, claims, vectors, *, embed_model="", embed_sig=""):
+        self.book = book
+        self.revision = revision
+        self.embed_model = embed_model
+        self.embed_sig = embed_sig
+        self.claims = {}
+        self.vectors = vectors
+        self.inv = defaultdict(dict)
+        self.doc_len = {}
+        self.total_len = 0.0
+        self.char_inv = defaultdict(dict)
+        self.char_norm = {}
+        self.reverse_links = defaultdict(list)
+
+        for doc in claims:
+            cid = doc["claim_id"]
+            self.claims[cid] = doc
+            for link in doc.get("links", []):
+                rel = link.get("relation", "")
+                if rel in ("depends_on", "conflicts_with") and link.get("kb") == book:
+                    target_id = link.get("claim_id", "")
+                    if target_id:
+                        self.reverse_links[target_id].append((rel, cid))
+
+            t_title = Counter(tokenize_doc_lean(doc.get("title", "")))
+            t_meta = Counter(tokenize_doc_lean(f"{doc.get('scope', '')} {cid}"))
+            guard_str = " ".join(
+                g.get("condition", "")
+                for g in doc.get("guards", [])
+                if g.get("state", "active") != "retired"
+            )
+            t_guard = Counter(tokenize_doc_lean(guard_str))
+            t_body = Counter(tokenize_doc_lean(doc.get("body", "")))
+
+            combined = defaultdict(float)
+            for tok, cnt in t_title.items():
+                combined[tok] += 3.2 * min(cnt, 3)
+            for tok, cnt in t_meta.items():
+                combined[tok] += 2.6 * min(cnt, 3)
+            for tok, cnt in t_guard.items():
+                combined[tok] += 1.8 * min(cnt, 3)
+            for tok, cnt in t_body.items():
+                combined[tok] += float(cnt)
+
+            eff_len = max(
+                1.0,
+                float(sum(t_title.values()) + sum(t_meta.values()) + sum(t_guard.values()) + sum(t_body.values())),
+            )
+            self.doc_len[cid] = eff_len
+            self.total_len += eff_len
+            for tok, wtf in combined.items():
+                self.inv[tok][cid] = wtf
+
+            body = doc.get("body", "")
+            snippet = f"{doc.get('title', '')} {doc.get('scope', '')} {body[:240]} {body[-240:] if len(body) > 480 else ''}"
+            for g, cnt in Counter(char_4grams(snippet)).items():
+                self.char_inv[g][cid] = 1.0 + math.log(cnt)
+
+        if self.claims:
+            n_docs = len(self.claims)
+            sq = defaultdict(float)
+            for g, postings in self.char_inv.items():
+                df = len(postings)
+                if df > 0.30 * n_docs:
+                    continue
+                idf = math.log((n_docs + 1.0) / (df + 1.0)) + 1.0
+                for cid, tfw in postings.items():
+                    sq[cid] += (tfw * idf) ** 2
+            for cid, s in sq.items():
+                self.char_norm[cid] = math.sqrt(s) or 1.0
+
+    @staticmethod
+    def scope_matches(doc, scope, scope_prefix):
+        c_scope = (doc.get("scope") or "").strip()
+        if scope and c_scope != scope:
+            return False
+        if scope_prefix and not (c_scope == scope_prefix or c_scope.startswith(scope_prefix + ".")):
+            return False
+        return True
+
+    @staticmethod
+    def epistemic_tier(doc):
+        status = doc.get("status", "current")
+        layer = doc.get("layer", "assertion")
+        if layer != "evidence" and status in ACTIVE_STATUSES:
+            return 0
+        if layer == "evidence" and status in ACTIVE_STATUSES:
+            return 1
+        return 2
+
+    def score_lexical(self, query, *, scope="", scope_prefix="", include_historical=False,
+                      use_char4=True, top_k=40):
+        n_docs = len(self.claims)
+        if n_docs == 0:
+            return {}, {}
+        q_pairs = tokenize_query_weighted(query)
+        if not q_pairs:
+            return {}, {}
+
+        avg_len = max(12.0, self.total_len / n_docs)
+        max_idf = math.log((n_docs + 0.5) / 1.5 + 1.0)
+        tok_idf = {}
+        total_q_idf = 0.0
+        for tok, qw in q_pairs:
+            df = len(self.inv.get(tok, ()))
+            idf = math.log((n_docs - df + 0.5) / (df + 0.5) + 1.0) if df > 0 else max_idf
+            tok_idf[tok] = idf
+            total_q_idf += qw * idf
+        total_q_idf = max(1e-6, total_q_idf)
+
+        k1, b = 1.2, 0.45
+        raw_bm25 = defaultdict(float)
+        matched_idf = defaultdict(float)
+        for tok, qw in q_pairs:
+            postings = self.inv.get(tok)
+            if not postings:
+                continue
+            idf = tok_idf[tok]
+            for cid, wtf in postings.items():
+                dl = self.doc_len[cid]
+                denom = wtf + k1 * (1.0 - b + b * (dl / avg_len))
+                raw_bm25[cid] += qw * idf * ((wtf * (k1 + 1.0)) / denom)
+                matched_idf[cid] += qw * idf
+
+        char_map = {}
+        if use_char4:
+            q_cnt = Counter(char_4grams(query))
+            q_vec = {}
+            for g, cnt in q_cnt.items():
+                post = self.char_inv.get(g)
+                if not post or len(post) > 0.30 * n_docs:
+                    continue
+                idf_g = math.log((n_docs + 1.0) / (len(post) + 1.0)) + 1.0
+                q_vec[g] = (1.0 + math.log(cnt)) * idf_g
+            q_norm = math.sqrt(sum(v * v for v in q_vec.values())) or 1.0
+            dots = defaultdict(float)
+            for g, qv in q_vec.items():
+                post = self.char_inv[g]
+                idf_g = math.log((n_docs + 1.0) / (len(post) + 1.0)) + 1.0
+                for cid, tfw in post.items():
+                    dots[cid] += qv * (tfw * idf_g)
+            for cid, dot in dots.items():
+                cos = dot / (q_norm * self.char_norm.get(cid, 1.0))
+                if cos > 0.04:
+                    char_map[cid] = cos
+
+        cand_ids = set(raw_bm25.keys()) | set(char_map.keys())
+        prelim = []
+        for cid in cand_ids:
+            doc = self.claims[cid]
+            if not self.scope_matches(doc, scope, scope_prefix):
+                continue
+            if not include_historical and doc.get("status", "current") in HISTORICAL_STATUSES:
+                continue
+            bm25_norm = raw_bm25.get(cid, 0.0) / (total_q_idf * (k1 + 1.0))
+            idf_cov = matched_idf.get(cid, 0.0) / total_q_idf
+            cov_gate = 0.65 + 0.35 * idf_cov
+            sc = (0.55 * bm25_norm + 0.45 * idf_cov) * cov_gate
+            if use_char4 and cid in char_map:
+                sc = 0.82 * sc + 0.28 * char_map[cid]
+            prelim.append((sc, cid))
+
+        prelim.sort(key=lambda x: (-x[0], x[1]))
+        phrase_low = query.strip().lower()
+        q_bigrams = [f"{q_pairs[i][0]} {q_pairs[i + 1][0]}" for i in range(len(q_pairs) - 1)]
+
+        out = {}
+        for sc, cid in prelim[: max(top_k, 40)]:
+            doc = self.claims[cid]
+            tb_low = f"{doc.get('title', '')} {doc.get('body', '')}".lower()
+            if len(phrase_low) >= 6 and phrase_low in tb_low:
+                sc += 0.14
+            elif q_bigrams:
+                bi_hits = sum(1 for bg in q_bigrams if bg in tb_low)
+                if bi_hits > 0:
+                    sc += 0.08 * min(1.0, bi_hits / max(1, len(q_bigrams)))
+            out[cid] = sc
+        return out, tok_idf
+
+
+class KBIndexCache:
+    def __init__(self, *, max_entries=32):
+        self._lock = threading.RLock()
+        self._entries = {}
+        self._max_entries = max_entries
+
+    def get_or_build(self, db, book, *, db_key="", embed_model=""):
+        rev_row = db.execute("SELECT revision FROM books WHERE id=?", (book,)).fetchone()
+        rev = int(rev_row["revision"]) if rev_row else 0
+        embed_sig = ""
+        if embed_model:
+            sig_row = db.execute(
+                "SELECT count(*) AS cnt, coalesce(group_concat(embedding_hash), '') AS sig FROM claim_embeddings WHERE book=? AND embedding_model=?",
+                (book, embed_model),
+            ).fetchone()
+            embed_sig = f"{sig_row['cnt']}:{hashlib.sha256(sig_row['sig'].encode()).hexdigest()[:12]}"
+        cache_key = (db_key, book)
+        with self._lock:
+            existing = self._entries.get(cache_key)
+            if (existing is not None and existing.revision == rev
+                    and existing.embed_model == embed_model and existing.embed_sig == embed_sig):
+                return existing
+
+        rows = db.execute(
+            """SELECT c.document FROM claims c WHERE c.book=?
+               AND c.revision=(SELECT max(revision) FROM claims WHERE book=c.book AND id=c.id)""",
+            (book,),
+        ).fetchall()
+        claims = [json.loads(r["document"]) for r in rows]
+        vectors = {}
+        if embed_model:
+            vrows = db.execute(
+                "SELECT id, embedding_json FROM claim_embeddings WHERE book=? AND embedding_model=?",
+                (book, embed_model),
+            ).fetchall()
+            for vr in vrows:
+                try:
+                    vec = json.loads(vr["embedding_json"])
+                    if isinstance(vec, list) and vec:
+                        vectors[vr["id"]] = [float(x) for x in vec]
+                except (ValueError, TypeError):
+                    pass
+
+        idx = KBRevisionIndex(book, rev, claims, vectors, embed_model=embed_model, embed_sig=embed_sig)
+        with self._lock:
+            if len(self._entries) >= self._max_entries and cache_key not in self._entries:
+                self._entries.pop(next(iter(self._entries)), None)
+            self._entries[cache_key] = idx
+        return idx
+
+
+INDEX_CACHE = KBIndexCache()
 
 
 def encode(value):
@@ -172,7 +757,7 @@ def visible_claim(db, principal, claim):
     }
 
 
-def agent_operation(db, principal, args):
+def agent_operation(db, principal, args, *, db_key="", embedder=None, embed_cosine_floor=0.42):
     owner, actor = principal.owner, principal.actor
     action = args.get("action")
     if action == "list":
@@ -217,7 +802,11 @@ def agent_operation(db, principal, args):
         return {"knowledge_bases": page[:16], "next_offset": offset + 16 if len(page) > 16 else None}
 
     if action == "search":
-        return search(db, principal, args)
+        return search(db, principal, args, db_key=db_key, embedder=embedder,
+                      embed_cosine_floor=embed_cosine_floor)
+
+    if action == "scopes":
+        return list_scopes(db, principal, args, db_key=db_key)
 
     book = identifier(args, "kb")
     rights = access(db, principal, book)
@@ -231,7 +820,8 @@ def agent_operation(db, principal, args):
         if action == "dependents":
             return dependents(db, book, args, principal)
         if action == "frontier":
-            return frontier(db, principal, book, args)
+            return frontier(db, principal, book, args, db_key=db_key, embedder=embedder,
+                            embed_cosine_floor=embed_cosine_floor)
         return record_decision(db, principal, book, rights["curator"], args)
     if action == "read":
         claim = identifier(args, "claim_id")
@@ -286,10 +876,114 @@ def agent_operation(db, principal, args):
     raise Rejected("Unknown knowledge action")
 
 
-def search(db, principal, args):
-    query = field(args, "query", 500)
-    terms = re.findall(r"[^\W_]+", query.lower())[:20]
-    if not terms:
+def list_scopes(db, principal, args, *, db_key=""):
+    book = identifier(args, "kb")
+    if not access(db, principal, book):
+        raise Rejected("Knowledge base unavailable")
+    scope_prefix = field(args, "scope_prefix", 240, optional=True).strip()
+    offset = number(args, "offset", 0, maximum=1_000_000)
+    limit = min(100, number(args, "limit", 50, minimum=1))
+    idx = INDEX_CACHE.get_or_build(db, book, db_key=db_key)
+
+    buckets = {}
+    all_scopes = set()
+    for doc in idx.claims.values():
+        sc = (doc.get("scope") or "").strip()
+        if not sc:
+            continue
+        if scope_prefix and not (sc == scope_prefix or sc.startswith(scope_prefix + ".")):
+            continue
+        all_scopes.add(sc)
+        entry = buckets.setdefault(sc, {"active_count": 0, "historical_count": 0, "active_titles": [], "hist_titles": []})
+        if doc.get("status", "current") in ACTIVE_STATUSES:
+            entry["active_count"] += 1
+            if doc.get("layer") != "evidence" and len(entry["active_titles"]) < 3:
+                entry["active_titles"].append(doc.get("title", ""))
+        else:
+            entry["historical_count"] += 1
+            if len(entry["hist_titles"]) < 3:
+                entry["hist_titles"].append(doc.get("title", ""))
+
+    sorted_scopes = sorted(buckets.keys())
+    page_rows = []
+    for sc in sorted_scopes[offset : offset + limit]:
+        entry = buckets[sc]
+        prefix_dot = sc + "."
+        children = sorted(
+            {other[len(prefix_dot):].split(".", 1)[0] for other in all_scopes if other.startswith(prefix_dot)}
+        )[:12]
+        titles = entry["active_titles"] or entry["hist_titles"]
+        page_rows.append({
+            "scope": sc,
+            "active_count": entry["active_count"],
+            "historical_count": entry["historical_count"],
+            "subscopes": children,
+            "sample_titles": titles,
+        })
+    while len(encode(page_rows).encode()) > LIMIT and page_rows:
+        page_rows.pop()
+    next_offset = offset + len(page_rows) if offset + len(page_rows) < len(sorted_scopes) else None
+    return {
+        "kb": book,
+        "revision": idx.revision,
+        "total_scopes": len(sorted_scopes),
+        "scopes": page_rows,
+        "next_offset": next_offset,
+    }
+
+
+def _expand_related_neighbors(db, principal, claim, index_map, *, max_neighbors=4):
+    book = claim["kb"]
+    cid = claim["claim_id"]
+    neighbors = []
+    seen = {(book, cid)}
+
+    def add_neighbor(nb_kb, nb_id, relation, direction):
+        if len(neighbors) >= max_neighbors or (nb_kb, nb_id) in seen:
+            return
+        if not access(db, principal, nb_kb):
+            return
+        nb_doc = None
+        nb_idx = index_map.get(nb_kb)
+        if nb_idx is not None:
+            nb_doc = nb_idx.claims.get(nb_id)
+        if nb_doc is None:
+            nb_doc = latest(db, nb_kb, nb_id)
+        if nb_doc is None:
+            return
+        seen.add((nb_kb, nb_id))
+        neighbors.append({
+            "kb": nb_kb,
+            "claim_id": nb_id,
+            "relation": relation,
+            "direction": direction,
+            "title": nb_doc.get("title", ""),
+            "scope": nb_doc.get("scope", ""),
+            "status": nb_doc.get("status", "current"),
+            "layer": nb_doc.get("layer", "assertion"),
+        })
+
+    for ref in claim.get("links", []):
+        rel = ref.get("relation", "")
+        if rel in ("depends_on", "conflicts_with"):
+            add_neighbor(ref["kb"], ref["claim_id"], rel, "outgoing")
+
+    if len(neighbors) < max_neighbors:
+        in_rows = db.execute(
+            """SELECT book AS kb, id AS claim_id, relation FROM links
+               WHERE target_book=? AND target_id=? AND relation IN ('depends_on','conflicts_with')
+               ORDER BY book, id, relation LIMIT 16""",
+            (book, cid),
+        ).fetchall()
+        for row in in_rows:
+            add_neighbor(row["kb"], row["claim_id"], row["relation"], "incoming")
+    return neighbors
+
+
+def search(db, principal, args, *, db_key="", embedder=None, embed_cosine_floor=0.42):
+    query = field(args, "query", 500).strip()
+    q_pairs = tokenize_query_weighted(query)
+    if not q_pairs:
         raise Rejected("Search requires at least one term")
     books = args.get("kbs")
     if books is None:
@@ -297,46 +991,144 @@ def search(db, principal, args):
     if not isinstance(books, list) or not 1 <= len(books) <= 16:
         raise Rejected("Search accepts one to sixteen KB IDs")
     books = list(dict.fromkeys(identifier({"kb": book}, "kb") for book in books))
-    if any(not access(db, principal, book) for book in books):
-        raise Rejected("Knowledge base unavailable")
-    scope = field(args, "scope", 240, optional=True)
+    rights_map = {}
+    for book in books:
+        r = access(db, principal, book)
+        if not r:
+            raise Rejected("Knowledge base unavailable")
+        rights_map[book] = r
+
+    scope = field(args, "scope", 240, optional=True).strip()
+    scope_prefix = field(args, "scope_prefix", 240, optional=True).strip()
     limit = min(10, number(args, "limit", 6, minimum=1))
-    # One FTS corpus per KB would duplicate schema and migrations. Scores here
-    # use only the visible document itself, independent of other KBs' contents.
-    terms = set(terms)
-    match = " OR ".join(f'"{term}"' for term in sorted(terms))
-    rows = db.execute(
-        f"""SELECT c.document FROM search s JOIN claims c ON c.book=s.book AND c.id=s.id
-            WHERE search MATCH ? AND s.book IN ({','.join('?' for _ in books)})
-            AND c.revision=(SELECT max(revision) FROM claims WHERE book=s.book AND id=s.id)""",
-        (match, *books),
-    )
-    def ranked():
-        for row in rows:
-            claim = json.loads(row["document"])
-            if scope and claim["scope"] != scope:
-                continue
-            title = set(re.findall(r"[^\W_]+", claim["title"].lower()))
-            body = set(re.findall(r"[^\W_]+", claim["body"].lower()))
-            metadata = set(re.findall(r"[^\W_]+", (claim["scope"] + " " + " ".join(
-                guard["condition"] for guard in claim["guards"])).lower()))
-            score = sum(3 * (t in title) + 2 * (t in metadata) + (t in body) for t in terms)
-            priority = 0 if claim["layer"] != "evidence" and claim["status"] in (
-                "current", "contested", "under_review") else 1
-            yield (-score, priority, claim["kb"], claim["claim_id"], claim)
+    if "include_historical" in args:
+        if not isinstance(args["include_historical"], bool):
+            raise Rejected("include_historical requires a boolean")
+        include_historical = args["include_historical"]
+    else:
+        include_historical = all(rights_map[b]["curator"] is not None for b in books)
+    if "expand_related" in args:
+        if not isinstance(args["expand_related"], bool):
+            raise Rejected("expand_related requires a boolean")
+        expand_related = args["expand_related"]
+    else:
+        expand_related = True
 
-    hits = heapq.nsmallest(limit + 1, ranked())
+    embed_model = embedder.model_key if embedder is not None else ""
+    index_map = {
+        book: INDEX_CACHE.get_or_build(db, book, db_key=db_key, embed_model=embed_model)
+        for book in books
+    }
+
+    q_vec = None
+    embed_failed = False
+    any_vectors = bool(embedder is not None and any(idx.vectors for idx in index_map.values()))
+    if any_vectors:
+        try:
+            q_vec = embedder.embed_query(query)
+        except Exception as exc:
+            sys.stderr.write(f"kb embed_query failed, falling back to lexical_char4: {exc}\n")
+            q_vec = None
+            embed_failed = True
+
+    raw_scored = []
+    tok_idf_by_book = {}
+    used_hybrid = False
+    for book in books:
+        idx = index_map[book]
+        hybrid_here = bool(q_vec is not None and idx.vectors)
+        if hybrid_here:
+            used_hybrid = True
+        lex_scores, tok_idf = idx.score_lexical(
+            query,
+            scope=scope,
+            scope_prefix=scope_prefix,
+            include_historical=include_historical,
+            use_char4=not hybrid_here,
+            top_k=max(40, limit * 4),
+        )
+        tok_idf_by_book[book] = tok_idf
+
+        sem_scores = {}
+        if hybrid_here:
+            denom = max(1e-6, 1.0 - embed_cosine_floor)
+            for cid, vec in idx.vectors.items():
+                doc = idx.claims.get(cid)
+                if doc is None or not idx.scope_matches(doc, scope, scope_prefix):
+                    continue
+                if not include_historical and doc.get("status", "current") in HISTORICAL_STATUSES:
+                    continue
+                cos = dot_product(q_vec, vec)
+                if cos > embed_cosine_floor:
+                    sem_scores[cid] = max(0.0, (cos - embed_cosine_floor) / denom)
+
+        cand_ids = set(lex_scores.keys()) | set(sem_scores.keys())
+        for cid in cand_ids:
+            doc = idx.claims[cid]
+            lex_sc = lex_scores.get(cid, 0.0)
+            sem_sc = sem_scores.get(cid, 0.0)
+            if hybrid_here:
+                sc = 0.62 * lex_sc + 0.58 * sem_sc
+                if lex_sc > 0.0 and sem_sc > 0.0:
+                    sc += 0.08 * min(lex_sc, sem_sc)
+            else:
+                sc = lex_sc
+            tier = idx.epistemic_tier(doc)
+            if tier == 1:
+                sc *= 0.92 if include_historical else 0.85
+            elif tier == 2:
+                sc *= 0.55 if include_historical else 0.45
+            sort_tier = 0 if include_historical else tier
+            raw_scored.append((sort_tier, tier, sc, book, cid, doc))
+
+    # Same-(kb, scope) active cap when include_historical=True so current truth outranks
+    # its invalidated twin in the same scope while standalone historical warnings stay visible.
+    if include_historical and raw_scored:
+        active_best_by_scope = {}
+        for _, tier, sc, book, _, doc in raw_scored:
+            if tier == 0:
+                key = (book, (doc.get("scope") or "").strip())
+                if sc > active_best_by_scope.get(key, 0.0):
+                    active_best_by_scope[key] = sc
+        adjusted = []
+        for sort_tier, tier, sc, book, cid, doc in raw_scored:
+            if tier == 2:
+                active_best = active_best_by_scope.get((book, (doc.get("scope") or "").strip()), 0.0)
+                if active_best >= 0.15:
+                    sc = min(sc, active_best * 0.92)
+            adjusted.append((sort_tier, sc, book, cid, doc))
+    else:
+        adjusted = [(sort_tier, sc, book, cid, doc) for sort_tier, _, sc, book, cid, doc in raw_scored]
+
+    adjusted.sort(key=lambda x: (x[0], -x[1], x[2], x[3]))
+    raw_q_terms = list(dict.fromkeys(re.findall(r"[a-zA-Z0-9_\-./:]+", query)))
+    q_tok_list = [t for t, _ in q_pairs]
+
     cards = []
-    for _, _, _, _, claim in hits[:limit]:
+    for pos, (_, sc, book, cid, claim) in enumerate(adjusted[:limit]):
         card = visible_claim(db, principal, claim)
-        card["body_excerpt"] = card.pop("body")[:640]
+        body = card.pop("body")
+        card["body_excerpt"] = anchor_excerpt_idf(
+            body, raw_q_terms + q_tok_list, tok_idf_by_book.get(book, {}), max_chars=640
+        )
+        card["score"] = round(sc, 4)
+        if expand_related and pos < 5:
+            related = _expand_related_neighbors(db, principal, claim, index_map)
+            if related:
+                card["related"] = related
         cards.append(card)
-    while len(encode(cards).encode()) > LIMIT:
+    while len(encode(cards).encode()) > LIMIT and cards:
         cards.pop()
-    return {"hits": cards, "more_matches": len(hits) > len(cards), "limit_applied": limit}
+    mode = "hybrid" if used_hybrid else ("lexical_char4_fallback" if embed_failed else "lexical_char4")
+    return {
+        "hits": cards,
+        "more_matches": len(adjusted) > len(cards),
+        "limit_applied": limit,
+        "search_mode": mode,
+    }
 
 
-def frontier(db, principal, book, args):
+def frontier(db, principal, book, args, *, db_key="", embedder=None, embed_cosine_floor=0.42):
     """Explore indexed consequences and separately search for unlinked ones."""
     seeds, queries = args.get("seeds", []), args.get("queries", [])
     if not isinstance(seeds, list) or not 1 <= len(seeds) <= 6:
@@ -376,7 +1168,14 @@ def frontier(db, principal, book, args):
             break
         pending = next_layer
 
-    waves = [search(db, principal, {"kb": book, "query": q, "limit": 6})["hits"] for q in queries]
+    waves = [
+        search(
+            db, principal,
+            {"kb": book, "query": q, "limit": 6, "include_historical": True, "expand_related": False},
+            db_key=db_key, embedder=embedder, embed_cosine_floor=embed_cosine_floor,
+        )["hits"]
+        for q in queries
+    ]
     hits = list(graph)
     for rank in range(6):
         for wave in waves:
@@ -482,10 +1281,6 @@ def publish(db, args, *, decision_id=None):
         cid = doc["claim_id"]
         db.execute("INSERT INTO claims VALUES(?,?,?,?)", (book, cid, doc["revision"], encode(doc)))
         db.execute("DELETE FROM links WHERE book=? AND id=?", (book, cid))
-        db.execute("DELETE FROM search WHERE book=? AND id=?", (book, cid))
-        terms = " ".join([doc["title"], doc["scope"], doc["body"]] +
-                         [g["condition"] for g in doc["guards"]])
-        db.execute("INSERT INTO search VALUES(?,?,?)", (book, cid, terms))
     for doc in documents:
         for ref in doc["links"]:
             target = latest(db, ref["kb"], ref["claim_id"], ref.get("revision"))
@@ -853,14 +1648,73 @@ def decode(raw):
     return result
 
 
-def serve(path, port, token, control):
+def sync_claim_embeddings(path, book, embedder, *, claim_ids=None, force=False):
+    """Post-commit, non-fatal embedding writer for optional hybrid KB search."""
+    if embedder is None:
+        return {"kb": book, "embedded": 0, "skipped": 0, "failed": 0, "model": None}
+    try:
+        def load_candidates(db):
+            if claim_ids is not None:
+                docs = [latest(db, book, cid) for cid in claim_ids]
+                docs = [d for d in docs if d is not None]
+            else:
+                rows = db.execute(
+                    """SELECT c.document FROM claims c WHERE c.book=?
+                       AND c.revision=(SELECT max(revision) FROM claims WHERE book=c.book AND id=c.id)""",
+                    (book,),
+                ).fetchall()
+                docs = [json.loads(r["document"]) for r in rows]
+            existing = {
+                row["id"]: (row["embedding_hash"], row["embedding_model"])
+                for row in db.execute(
+                    "SELECT id, embedding_hash, embedding_model FROM claim_embeddings WHERE book=?",
+                    (book,),
+                ).fetchall()
+            }
+            return docs, existing
+
+        docs, existing = transact(path, load_candidates, write=False)
+        to_embed = []
+        skipped = 0
+        for doc in docs:
+            cid = doc["claim_id"]
+            h = embedding_content_hash(doc, embedder.model_key)
+            if not force and existing.get(cid) == (h, embedder.model_key):
+                skipped += 1
+                continue
+            to_embed.append((cid, h, embed_projection(doc)))
+        if not to_embed:
+            return {"kb": book, "embedded": 0, "skipped": skipped, "failed": 0, "model": embedder.model_key}
+
+        vectors = embedder.embed_documents([item[2] for item in to_embed])
+        rows_to_write = [
+            (book, cid, h, embedder.model_key, encode([round(v, 6) for v in vec]))
+            for (cid, h, _), vec in zip(to_embed, vectors)
+        ]
+
+        def persist(db):
+            db.executemany(
+                "INSERT OR REPLACE INTO claim_embeddings(book,id,embedding_hash,embedding_model,embedding_json) VALUES(?,?,?,?,?)",
+                rows_to_write,
+            )
+
+        transact(path, persist, write=True)
+        return {"kb": book, "embedded": len(rows_to_write), "skipped": skipped, "failed": 0, "model": embedder.model_key}
+    except Exception as exc:
+        sys.stderr.write(f"kb sync_claim_embeddings failed for {book}: {exc}\n")
+        return {"kb": book, "embedded": 0, "skipped": 0, "failed": 1, "model": embedder.model_key, "error": str(exc)}
+
+
+def serve(path, port, token, control, *, embedder=None, embed_cosine_floor=0.42):
+    db_key = str(Path(path).resolve())
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
             pass
 
         def setup(self):
             super().setup()
-            self.connection.settimeout(4)
+            self.connection.settimeout(8)
 
         def do_POST(self):
             try:
@@ -878,8 +1732,20 @@ def serve(path, port, token, control):
                 args = request.get("args")
                 if not isinstance(args, dict):
                     raise Rejected("Tool arguments require an object")
-                result = transact(path, lambda db: agent_operation(db, principal, args),
-                                  write=args.get("action") in ("propose", "decide"))
+                result = transact(
+                    path,
+                    lambda db: agent_operation(
+                        db, principal, args, db_key=db_key,
+                        embedder=embedder, embed_cosine_floor=embed_cosine_floor,
+                    ),
+                    write=args.get("action") in ("propose", "decide"),
+                )
+                if (embedder is not None and args.get("action") == "decide"
+                        and isinstance(result, dict) and result.get("status") == "published"):
+                    disp = result.get("disposition") or {}
+                    cids = disp.get("claims") or []
+                    if cids:
+                        sync_claim_embeddings(path, result["kb"], embedder, claim_ids=cids)
                 response = {"result": result}
             except (ValueError, UnicodeError, RecursionError) as exc:
                 response = {"error": str(exc) if isinstance(exc, Rejected) else "Invalid knowledge request"}
@@ -898,17 +1764,45 @@ def serve(path, port, token, control):
         server.serve_forever()
 
 
+def _add_embed_args(parser):
+    parser.add_argument("--embed-provider", default=os.environ.get("BOXEN_KB_EMBED_PROVIDER", "none"))
+    parser.add_argument("--embed-model", default=os.environ.get("BOXEN_KB_EMBED_MODEL", ""))
+    parser.add_argument("--embed-api-url", default=os.environ.get("BOXEN_KB_EMBED_API_URL", ""))
+    parser.add_argument("--embed-api-key", default=os.environ.get("BOXEN_KB_EMBED_API_KEY", ""))
+    parser.add_argument("--embed-dimensions", type=int,
+                        default=int(os.environ.get("BOXEN_KB_EMBED_DIMENSIONS", "0") or "0"))
+    parser.add_argument("--embed-cosine-floor", type=float,
+                        default=float(os.environ.get("BOXEN_KB_EMBED_COSINE_FLOOR", "0.42") or "0.42"))
+
+
+def _embed_config_from_args(args):
+    return EmbedConfig(
+        provider=getattr(args, "embed_provider", "none"),
+        model=getattr(args, "embed_model", ""),
+        api_url=getattr(args, "embed_api_url", ""),
+        api_key=getattr(args, "embed_api_key", ""),
+        dimensions=getattr(args, "embed_dimensions", 0),
+        cosine_floor=getattr(args, "embed_cosine_floor", 0.42),
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", required=True)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("init")
-    commands.add_parser("operator", help="JSON operator request on stdin")
+    op_cmd = commands.add_parser("operator", help="JSON operator request on stdin")
+    _add_embed_args(op_cmd)
+    reindex_cmd = commands.add_parser("reindex-embeddings", help="Backfill or refresh optional claim embeddings")
+    reindex_cmd.add_argument("--kb", required=True)
+    reindex_cmd.add_argument("--force", action="store_true")
+    _add_embed_args(reindex_cmd)
     server = commands.add_parser("serve")
     server.add_argument("--port", required=True, type=int)
     server.add_argument("--token-file", required=True)
     server.add_argument("--boxen-ui-port", type=int)
     server.add_argument("--boxen-data-dir", type=Path)
+    _add_embed_args(server)
     args = parser.parse_args()
     try:
         # All entry points can open a database created by the preceding slice.
@@ -918,9 +1812,37 @@ def main():
             db.executescript(SCHEMA)
         if args.command == "operator":
             request = decode(sys.stdin.buffer.read(LIMIT + 1))
-            reads = ("pending", "revision", "dependents", "curator", "reviews")
-            print(encode(transact(args.db, lambda db: operator_operation(db, request),
-                                  write=request.get("action") not in reads)))
+            cfg = _embed_config_from_args(args)
+            embedder = build_embedder(cfg)
+            if request.get("action") == "reindex_embeddings":
+                book = identifier(request, "kb")
+                exists = transact(args.db, lambda db: db.execute("SELECT 1 FROM books WHERE id=?", (book,)).fetchone())
+                if exists is None:
+                    raise Rejected("Knowledge base unavailable")
+                print(encode(sync_claim_embeddings(args.db, book, embedder, force=bool(request.get("force")))))
+            else:
+                reads = ("pending", "revision", "dependents", "curator", "reviews")
+                result = transact(args.db, lambda db: operator_operation(db, request),
+                                  write=request.get("action") not in reads)
+                if embedder is not None:
+                    act = request.get("action")
+                    if act in ("publish", "resolve") and isinstance(result, dict):
+                        cids = result.get("claims") or []
+                        if cids:
+                            sync_claim_embeddings(args.db, identifier(request, "kb"), embedder, claim_ids=cids)
+                    elif act == "approve" and isinstance(result, dict) and result.get("status") == "published":
+                        cids = (result.get("disposition") or {}).get("claims") or []
+                        if cids:
+                            sync_claim_embeddings(args.db, result["kb"], embedder, claim_ids=cids)
+                print(encode(result))
+        elif args.command == "reindex-embeddings":
+            cfg = _embed_config_from_args(args)
+            embedder = build_embedder(cfg)
+            book = identifier({"kb": args.kb}, "kb")
+            exists = transact(args.db, lambda db: db.execute("SELECT 1 FROM books WHERE id=?", (book,)).fetchone())
+            if exists is None:
+                raise Rejected("Knowledge base unavailable")
+            print(encode(sync_claim_embeddings(args.db, book, embedder, force=args.force)))
         elif args.command == "serve":
             with open(args.token_file, "rb") as secret:
                 token = secret.read(129).strip()
@@ -931,7 +1853,9 @@ def main():
                 if args.boxen_data_dir is None or not 0 < (args.boxen_ui_port or 0) < 65536:
                     raise Rejected("Boxen wake delivery requires both the data directory and UI port")
                 control = (args.boxen_ui_port, args.boxen_data_dir)
-            serve(args.db, args.port, token, control)
+            cfg = _embed_config_from_args(args)
+            embedder = build_embedder(cfg)
+            serve(args.db, args.port, token, control, embedder=embedder, embed_cosine_floor=cfg.cosine_floor)
     except (ValueError, OSError, sqlite3.Error) as exc:
         parser.exit(1, f"{exc}\n")
 

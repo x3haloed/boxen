@@ -72,8 +72,11 @@ pub fn tool(jobs: &Jobs) -> Option<crate::agent_tools::ToolSpec> {
         concat!(
             "This tool accesses knowledge bases on Boxen machines. hosts lists the local and paired KB hosts. ",
             "machine accepts an exact host identity or an advertised name. Omission uses the local addon or the only advertised host. ",
-            "list returns granted KBs and charters. search accepts one kb or kbs on that host and an optional exact scope. ",
-            "Cards carry scope, layer, status, revision, guards and visible links. Evidence records, rejected and invalidated guidance, and current assertions have distinct meanings. ",
+            "list returns granted KBs and charters. scopes returns a paged catalog of scopes in a KB with active/historical counts, subscopes, and sample titles, optionally filtered by scope_prefix. ",
+            "search accepts one kb or kbs on that host, an optional exact scope or dotted scope_prefix, optional include_historical, and optional expand_related. ",
+            "By default, participant search excludes invalidated and rejected claims and ranks active assertions and interpretations ahead of evidence; include_historical=true surfaces invalidated and rejected records with active-first calibration (the default for assigned curators and frontier). ",
+            "Cards carry scope, layer, status, revision, guards, visible links, score, match-anchored body_excerpt, and 1-hop visible depends_on/conflicts_with neighbors in related when expand_related is enabled. ",
+            "Evidence records, rejected and invalidated guidance, and current assertions have distinct meanings. ",
             "read addresses a claim or exact revision. propose records a pending sourced delta. An exact proposal_id retry within the same conversation recovers its receipt. ",
             "proposal reads a receipt and disposition. A pending or review-required disposition leaves published claims unchanged. ",
             "For an assigned curator, queue returns pending deltas and current KB revision. dependents pages reverse links, including cross-KB links the curator can see. ",
@@ -89,13 +92,14 @@ pub fn tool(jobs: &Jobs) -> Option<crate::agent_tools::ToolSpec> {
         json!({
             "type":"object",
             "properties":{
-                "action":{"type":"string","enum":["hosts","list","search","read","propose","proposal","queue","dependents","frontier","decide"]},
+                "action":{"type":"string","enum":["hosts","list","scopes","search","read","propose","proposal","queue","dependents","frontier","decide"]},
                 "machine":{"type":"string"},
                 "seeds":{"type":"array","items":{"type":"string"},"maxItems":6},
                 "queries":{"type":"array","items":{"type":"string"},"maxItems":4},
                 "kb":{"type":"string"},"kbs":{"type":"array","items":{"type":"string"},"maxItems":16},
-                "query":{"type":"string"},"scope":{"type":"string"},
-                "offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":10},
+                "query":{"type":"string"},"scope":{"type":"string"},"scope_prefix":{"type":"string"},
+                "include_historical":{"type":"boolean"},"expand_related":{"type":"boolean"},
+                "offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":100},
                 "claim_id":{"type":"string"},"revision":{"type":"integer","minimum":1},
                 "proposal_id":{"type":"string"},"title":{"type":"string"},"summary":{"type":"string"},
                 "evidence_text":{"type":"string","description":"Optional verbatim excerpt of the observation identified by source."},
@@ -206,6 +210,7 @@ pub fn receive(jobs: &Jobs, machine: &str, request: &Value) -> Result<Value> {
     if !matches!(
         action,
         "list"
+            | "scopes"
             | "search"
             | "read"
             | "propose"
