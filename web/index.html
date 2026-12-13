@@ -33,6 +33,7 @@
   <label>Resident working directory<input id="residentCwd" placeholder="/absolute/path/on/that/machine" required></label>
   <label>Resident backend<select id="residentBackend"></select></label>
   <label>Built-in context policy<select id="residentContext"><option value="summary">Summary compaction</option><option value="verbatim">Verbatim continuity</option></select></label>
+  <label id="createAccessLabel" hidden>Execution access<select id="createAccess"></select><small></small></label>
   <label>Resident model<input id="residentModel" placeholder="Executing machine’s configured default" hidden><select id="residentModelChoice" aria-label="Resident model"><option value="">Default model</option></select></label>
   <label>Initial identity<textarea id="residentIdentity" rows="3"></textarea></label>
   <label>Initial memory<textarea id="residentMemory" rows="3"></textarea></label>
@@ -44,12 +45,13 @@
 <details id="residentDetails" hidden><summary>Resident identity and memory</summary>
   <p id="residentInfo" class="meta"></p>
   <form id="editResident">
+    <label id="editAccessLabel" hidden>Execution access for future activations<select id="editAccess"></select><small></small></label>
     <label>Saved name<input id="editName" required maxlength="100"></label>
     <label>Saved identity<textarea id="editIdentity" rows="3"></textarea></label>
     <label>Built-in context policy<select id="editContext"><option value="summary">Summary compaction</option><option value="verbatim">Verbatim continuity</option></select></label>
     <label>Saved memory<textarea id="editMemory" rows="4"></textarea></label>
     <label>Saved quota (bytes)<input id="editQuota" type="number" min="1" max="262144" required></label>
-    <button id="saveResident">Save identity and memory</button>
+    <button id="saveResident">Save resident settings</button>
     <button id="reloadResident" type="button">Reload stored values</button>
     <p id="residentEditStatus" role="status"></p>
   </form>
@@ -207,6 +209,7 @@ function controls() {
   const pinned=resident?.backend||pendingStart?.backend||records.find(r=>r.record.spec.thread_id===selectedThread)?.record.spec.backend;
   syncRuntimePicker('backend',threadRuntime,pinned,!connected||syncing||submitting||!!selectedThread);
   syncRuntimePicker('residentBackend',residentRuntime,pendingResident?.spec.backend,!connected||residentBusy||!!pendingResident,true);
+  accessPicker('createAccess',runtimeCatalog?.backends?.find(b=>b.id===$('residentBackend').value)?.resident_access_modes,pendingResident?.spec.access);
   const claudeRunning=active&&currentRun.record.spec.backend==='claude';
   $('send').textContent = active&&!claudeRunning ? 'Send to active run' : selectedThread ? 'Send follow-up' : 'Start thread';
   if(resident)$('send').textContent='Send message to '+resident.name;
@@ -387,11 +390,28 @@ function updateThreads() {
   for(const [thread,record] of [...latest].reverse())if(!residents.some(r=>r.id===thread))$('threads').append(new Option(titles.get(thread).slice(0,55)+' · '+record.status,thread));
   $('threads').value=selectedThread;
 }
+function accessPicker(id,modes,value){
+  const input=$(id), label=$(id+'Label');
+  label.hidden=!modes?.length;
+  if(label.hidden){input.replaceChildren();delete input.dataset.catalog;return;}
+  const catalog=JSON.stringify(modes);
+  if(input.dataset.catalog!==catalog){
+    input.replaceChildren(...modes.map(m=>new Option(m.label,m.id)));
+    input.dataset.catalog=catalog;
+  }
+  if(value!==undefined)input.value=value;
+  input.onchange=()=>{
+    label.querySelector('small').textContent=(modes.find(m=>m.id===input.value)?.detail||'')+
+      ' Reduced modes also limit Boxen tools. No mode guarantees OS isolation.';
+  };
+  input.onchange();
+}
 function loadResidentEditor() {
   const resident=residents.find(r=>r.id===selectedThread);
   $('residentDetails').hidden=!resident;
   if(!resident)return;
   editorRevision=resident.revision;
+  accessPicker('editAccess',resident.access_modes,resident.access);
   $('editName').value=resident.name;$('editIdentity').value=resident.identity;$('editMemory').value=resident.memory;$('editQuota').value=resident.quota_bytes;$('editContext').value=resident.context?.mode||'verbatim';$('editContext').disabled=resident.backend!=='openrouter';
   $('residentEditStatus').textContent='';
 }
@@ -571,7 +591,7 @@ $('createResident').onsubmit=async event=>{
   residentBusy=true;controls();const destination={...target},gen=generation;
   try {
     if(pendingResident&&pendingResident.target.peer!==destination.peer)throw new Error('A resident creation is unconfirmed on another machine. Reconnect there to retry its original ID.');
-    if(!pendingResident){pendingResident={target:destination,spec:{backend:$('residentBackend').value,context:{mode:$('residentContext').value},id:id(),name:$('residentName').value,cwd:$('residentCwd').value,model:$('residentModel').value,identity:$('residentIdentity').value,memory:$('residentMemory').value,quota_bytes:Number($('residentQuota').value)}};localStorage.setItem('boxen-pending-resident',JSON.stringify(pendingResident));}
+    if(!pendingResident){pendingResident={target:destination,spec:{backend:$('residentBackend').value,access:$('createAccess').value||undefined,context:{mode:$('residentContext').value},id:id(),name:$('residentName').value,cwd:$('residentCwd').value,model:$('residentModel').value,identity:$('residentIdentity').value,memory:$('residentMemory').value,quota_bytes:Number($('residentQuota').value)}};localStorage.setItem('boxen-pending-resident',JSON.stringify(pendingResident));}
     const resident=await operation({op:'resident_create',spec:pendingResident.spec},destination);
     pendingResident=null;localStorage.removeItem('boxen-pending-resident');
     if(gen!==generation)return;
@@ -585,7 +605,7 @@ $('editResident').onsubmit=async event=>{
   event.preventDefault();if(!connected||residentBusy)return;
   residentBusy=true;controls();const residentId=selectedThread,destination={...target};
   try{
-    const updated=await operation({op:'resident_update',id:residentId,patch:{expected_revision:editorRevision,context:{...(residents.find(r=>r.id===residentId)?.context||{}),mode:$('editContext').value},name:$('editName').value,identity:$('editIdentity').value,memory:$('editMemory').value,quota_bytes:Number($('editQuota').value)}},destination);
+    const updated=await operation({op:'resident_update',id:residentId,patch:{expected_revision:editorRevision,access:$('editAccess').value||undefined,context:{...(residents.find(r=>r.id===residentId)?.context||{}),mode:$('editContext').value},name:$('editName').value,identity:$('editIdentity').value,memory:$('editMemory').value,quota_bytes:Number($('editQuota').value)}},destination);
     if(selectedThread!==residentId||target.peer!==destination.peer)return;
     residents=residents.map(r=>r.id===residentId?updated:r);editorRevision=updated.revision;updateThreads();$('residentEditStatus').textContent='Saved revision '+updated.revision;
   }catch(error){$('residentEditStatus').textContent=error.message+' · Your edits are retained; reload stored values before reconciling and retrying.';}

@@ -182,7 +182,7 @@ for line in sys.stdin:
         answer('Transferred original read.')
         result('Transferred original read.')
         continue
-    if prompt == 'KNOWLEDGE_FIXTURE' or 'PROMOTION_FIXTURE' in prompt or 'CORRESPONDENCE_SEND:' in prompt:
+    if 'RESTRICTED_CLAUDE' in prompt or prompt == 'KNOWLEDGE_FIXTURE' or 'PROMOTION_FIXTURE' in prompt or 'CORRESPONDENCE_SEND:' in prompt:
         def call(method, params=None):
             request = urllib.request.Request(info['url'], headers=info['headers'], data=json.dumps({
                 'jsonrpc': '2.0', 'id': method, 'method': method, 'params': params or {},
@@ -201,6 +201,14 @@ for line in sys.stdin:
                 ret = json.load(response)['result']
             return not ret['isError'], json.loads(ret['content'][0]['text'])
 
+        if 'RESTRICTED_CLAUDE' in prompt:
+            assert argument('--permission-mode','') == 'dontAsk'
+            assert '--allow-dangerously-skip-permissions' not in sys.argv
+            assert {t['name'] for t in call('tools/list')['tools']} == {'boxen_continuity','boxen_mailbox'}
+            assert not resident_tool('boxen_work',{'action':'list'})[0]
+            answer('Reduced access.')
+            result('Reduced access.')
+            continue
         if 'CORRESPONDENCE_SEND:' in prompt:
             directions = json.loads(prompt.rsplit('\n', 1)[1])['directions']
             to = directions.split(':', 1)[1]

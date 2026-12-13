@@ -430,26 +430,26 @@ pub fn operation(jobs: &Arc<Jobs>, actor: &str, request: &Value) -> Result<Value
                     .unwrap_or_else(|| actor.into());
                 Ok(jobs
                     .create_resident(&owner, serde_json::from_value(request["spec"].clone())?)?
-                    .value())
+                    .operator_view())
             }
             "resident_promote" => {
                 let owner =
                     thread_owner_or_actor(jobs, actor, request["spec"]["thread_id"].as_str())?;
                 Ok(jobs
                     .promote(&owner, serde_json::from_value(request["spec"].clone())?)?
-                    .value())
+                    .operator_view())
             }
             "resident_list" => Ok(json!(
                 jobs.residents
                     .all()
                     .iter()
-                    .map(|r| r.value())
+                    .map(|r| r.operator_view())
                     .collect::<Vec<_>>()
             )),
             "resident_get" => {
                 let id = request["id"].as_str().ok_or("resident id required")?;
                 let owner = resident_owner(jobs, id)?;
-                Ok(jobs.residents.get(&owner, id)?.value())
+                Ok(jobs.residents.get(&owner, id)?.operator_view())
             }
             "resident_update" => {
                 let id = request["id"].as_str().ok_or("resident id required")?;
@@ -459,7 +459,7 @@ pub fn operation(jobs: &Arc<Jobs>, actor: &str, request: &Value) -> Result<Value
                     id,
                     serde_json::from_value(request["patch"].clone())?,
                 )?;
-                Ok(resident.value())
+                Ok(resident.operator_view())
             }
             "list" => {
                 if let Some(page) = request.get("summary_page") {

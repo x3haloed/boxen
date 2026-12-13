@@ -614,11 +614,15 @@ pub fn execute(
             || Command::new(binary),
             |execution| execution.command(binary),
         );
-        command.args([
-            "--permission-mode",
-            "bypassPermissions",
-            "--allow-dangerously-skip-permissions",
-        ]);
+        if crate::access::Access::for_run(record.resident.as_ref()).full() {
+            command.args([
+                "--permission-mode",
+                "bypassPermissions",
+                "--allow-dangerously-skip-permissions",
+            ]);
+        } else {
+            command.args(["--permission-mode", "dontAsk"]);
+        }
         let model = if spec.model.is_empty() {
             "default"
         } else {
@@ -694,6 +698,9 @@ pub fn execute(
         "the boxen MCP connection",
         crate::agent_tools::daemon_tools(&jobs, private)
             .into_iter()
+            .filter(|tool| {
+                crate::access::Access::for_run(record.resident.as_ref()).offers(tool.name)
+            })
             .map(|tool| tool.name),
     )? + &jobs.managed_context(&run, &record, &reconstruction, session)?;
     run.record_start_events(&record)?;

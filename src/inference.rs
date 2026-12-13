@@ -1182,6 +1182,7 @@ pub fn execute(
         },
         || Value::Null,
     );
+    let access = crate::access::Access::for_run(resident.as_ref());
     let mut system = format!(
         "This is Boxen's built-in agent runtime on machine {} ({}/{}). The working directory is {}. Shell execution has Full access under the selected host account's operating-system permissions and credential context. Tools describe their effects. Tool results marked unknown do not establish whether an effect occurred; repeating an effectful call can duplicate its effects.",
         run.snapshot()
@@ -1198,6 +1199,9 @@ pub fn execute(
         "\nFull retained run records and journals are readable at {}.",
         history.journal_directory().display()
     ));
+    if !access.full() {
+        system = String::from("This conversation has no shell or host file tools. ");
+    }
     if let Some(r) = &resident {
         system.push_str(&jobs.residents.instructions(r));
     }
@@ -1221,6 +1225,7 @@ pub fn execute(
         context::tool(),
     ];
     tool_specs.extend(agent_tools::daemon_tools(&jobs, resident.is_some()));
+    tool_specs.retain(|tool| access.offers(tool.name));
     let tools: Vec<Value> = tool_specs
         .iter()
         .map(agent_tools::ToolSpec::to_openai)
@@ -1599,6 +1604,7 @@ pub fn execute(
             );
             let result = (|| -> Result<Option<Value>> {
                 let args: Value = serde_json::from_str(args)?;
+                access.check(name, &args)?;
                 if name == "boxen_shell" {
                     shell(&run, spec, &id, args, &controls_rx, &mut pending)
                 } else if name == "boxen_read" {

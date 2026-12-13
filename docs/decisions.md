@@ -32,7 +32,7 @@ Codex app-server, Antigravity ACP, Claude Code, the built-in OpenRouter runtime,
 
 ## Authority, execution access, and shared machine network
 
-- **Full access by default:** Early versions use Full execution access across managed and built-in runtimes; sandboxing is deferred. Movement authority and credential distribution remain separate from host execution access. Host-wide computer/browser tool-approval preferences and activation-scoped MCP bridge policies do not replace that baseline.
+- **Full access by default:** Full remains the default for all backends. Operators can [reduce resident access](residents.md#execution-access) for future activations. Movement authority and credential distribution remain separate from host execution access. Host-wide computer/browser tool-approval preferences and activation-scoped MCP bridge policies do not replace that baseline.
 - **Shared machine network:** Pairing admits a machine into one user's network with propagated membership and full mutual operator access to existing agents and threads ([network](network.md)). Stored `owner` keys remain provenance rather than an access barrier between network members. Private keys and credentials never replicate automatically. Network-wide guest ACLs, WAN/NAT traversal, resident relocation, and full history replication remain separate work (single-resident invited access is handled separately by [guest chat](guest-chat.md)).
 - **Unreachable hosts & delivery honesty:** Always distinguish local acceptance/queuing, destination acceptance, delivery, and comprehension. Describe unreachable hosts as unreachable rather than offline, and never treat lost contact as proof of failure or completion.
 

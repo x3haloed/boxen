@@ -55,7 +55,11 @@ impl BridgeScope {
                 specs
             }
         };
-        specs.iter().map(agent_tools::ToolSpec::to_mcp).collect()
+        specs
+            .iter()
+            .filter(|s| crate::access::Access::for_run(self.resident()).offers(s.name))
+            .map(agent_tools::ToolSpec::to_mcp)
+            .collect()
     }
     fn allows(&self, tool: &str) -> bool {
         match self {
@@ -82,6 +86,7 @@ impl Bridge {
         let record = run.snapshot().record;
         if record.resident.as_ref().map(|r| r.id.as_str()) != Some(resident.id.as_str())
             || record.owner != resident.owner
+            || record.resident.as_ref().is_none_or(|r| r.access != resident.access)
         {
             return Err("resident bridge scope does not match the accepted activation".into());
         }

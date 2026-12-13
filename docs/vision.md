@@ -42,7 +42,7 @@ The built-in runtime owns its tool loop, history, context management, and compac
 
 Codex app-server, Antigravity ACP, Claude Code, the built-in OpenRouter runtime, and named local Chat Completions endpoints use the authenticated Boxen workload and resident APIs. Broader provider and modality coverage remain compatibility goals.
 
-Early versions use full execution access, including Full access for Codex app-server threads. Sandboxing is not an early implementation prerequisite. Full access on a host does not automatically grant movement to other hosts or distribution of credentials. Execution access settings and a comfortable sandbox implementation may be revisited later.
+Execution defaults to Full access. Operators may reduce it for individual residents through backend-specific settings. Sandboxing is not an early implementation prerequisite. Full access on a host does not automatically grant movement to other hosts or distribution of credentials. Execution access settings and a comfortable sandbox implementation may be revisited later.
 
 ## Native modalities
 

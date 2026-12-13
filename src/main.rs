@@ -1,6 +1,7 @@
 #[cfg(cosmo)]
 extern crate cosmo_compat as _;
 
+mod access;
 mod acp_form;
 mod agent_tools;
 #[cfg(feature = "allocation-profile")]
@@ -121,10 +122,10 @@ boxen [--data-dir PATH] log-status HOST:PORT PUBLIC_KEY\n\
 boxen [--data-dir PATH] log-off HOST:PORT PUBLIC_KEY\n\n\
 boxen residents HOST:PORT PUBLIC_KEY\n\
 boxen resident-promote HOST:PORT PUBLIC_KEY JSON_SPEC\n\
-boxen resident-create HOST:PORT PUBLIC_KEY NAME CWD MODEL [--backend codex|antigravity|claude|openrouter|chat-completions:NAME] [--reasoning-effort LEVEL] [--id ID] [--identity-file PATH] [--memory-file PATH] [--quota BYTES] [--auto-activate true|false]\n\
+boxen resident-create HOST:PORT PUBLIC_KEY [--access MODE] NAME CWD MODEL [--backend codex|antigravity|claude|openrouter|chat-completions:NAME] [--reasoning-effort LEVEL] [--id ID] [--identity-file PATH] [--memory-file PATH] [--quota BYTES] [--auto-activate true|false]\n\
 boxen resident-class HOST:PORT PUBLIC_KEY JSON\n\
 boxen resident-get HOST:PORT PUBLIC_KEY RESIDENT_ID\n\
-boxen resident-update HOST:PORT PUBLIC_KEY RESIDENT_ID EXPECTED_REVISION [--model MODEL] [--reasoning-effort LEVEL] [--name NAME] [--identity-file PATH] [--memory-file PATH] [--quota BYTES] [--auto-activate true|false]\n\
+boxen resident-update HOST:PORT PUBLIC_KEY [--access MODE] RESIDENT_ID EXPECTED_REVISION [--model MODEL] [--reasoning-effort LEVEL] [--name NAME] [--identity-file PATH] [--memory-file PATH] [--quota BYTES] [--auto-activate true|false]\n\
 boxen resident-message HOST:PORT PUBLIC_KEY RESIDENT_ID BODY [--id MESSAGE_ID] [--subject SUBJECT] [--client-id ID]\n\
 boxen mailbox HOST:PORT PUBLIC_KEY RESIDENT_ID\n\
 boxen inbox HOST:PORT PUBLIC_KEY [--client-id ID] [--after SEQUENCE]\n\
@@ -138,7 +139,7 @@ Pair by exchanging identity public keys through a trusted channel and\n\
 running trust on BOTH machines. --ui must bind to IPv4 loopback.\n\
 Default data: ~/.boxen (or BOXEN_HOME). Default peer port: 42424.\n\
 MODEL '-' selects the executing machine's configured default.\n\
-Workloads use managed CLIs or the built-in inference runtime with Full access on the destination."
+Workloads use managed CLIs or the built-in inference runtime with Full access by default. Resident access modes: full, ask, auto-review, workspace (Codex), dont-ask (Claude), deny-requests (Antigravity), conversation (built-in)."
         );
         #[cfg(feature = "inference-probe")]
         println!(
@@ -343,6 +344,7 @@ Workloads use managed CLIs or the built-in inference runtime with Full access on
             );
         }
         "resident-create" => {
+            let access = take_option(&mut args, "--access")?;
             let reasoning_effort = take_option(&mut args, "--reasoning-effort")?;
             let context: crate::context::Settings = take_option(&mut args, "--context")?
                 .map(|s| serde_json::from_str(&s))
@@ -370,15 +372,17 @@ Workloads use managed CLIs or the built-in inference runtime with Full access on
             }
             println!(
                 "{}",
-                protocol::request(
-                    &state,
-                    &args[0],
-                    &args[1],
-                    serde_json::json!({"op":"resident_create","spec":{"backend":backend,"reasoning_effort":reasoning_effort,"context":context,"id":id,"name":args[2],"cwd":args[3],"model":if args[4]=="-" {""}else{&args[4]},"identity":identity,"memory":memory,"quota_bytes":quota,"auto_activate":auto}})
-                )?
+                protocol::request(&state, &args[0], &args[1], {
+                    let mut request = serde_json::json!({"op":"resident_create","spec":{"backend":backend,"reasoning_effort":reasoning_effort,"context":context,"id":id,"name":args[2],"cwd":args[3],"model":if args[4]=="-" {""}else{&args[4]},"identity":identity,"memory":memory,"quota_bytes":quota,"auto_activate":auto}});
+                    if let Some(mode) = access {
+                        request["spec"]["access"] = serde_json::json!(mode);
+                    }
+                    request
+                })?
             );
         }
         "resident-update" => {
+            let access = take_option(&mut args, "--access")?;
             let reasoning_effort = take_option(&mut args, "--reasoning-effort")?;
             let model = take_option(&mut args, "--model")?;
             let context: Option<crate::context::Settings> = take_option(&mut args, "--context")?
@@ -403,12 +407,13 @@ Workloads use managed CLIs or the built-in inference runtime with Full access on
             let revision = args[3].parse::<u64>()?;
             println!(
                 "{}",
-                protocol::request(
-                    &state,
-                    &args[0],
-                    &args[1],
-                    serde_json::json!({"op":"resident_update","id":args[2],"patch":{"expected_revision":revision,"reasoning_effort":reasoning_effort,"model":model,"context":context,"name":name,"identity":identity,"memory":memory,"quota_bytes":quota,"auto_activate":auto}})
-                )?
+                protocol::request(&state, &args[0], &args[1], {
+                    let mut request = serde_json::json!({"op":"resident_update","id":args[2],"patch":{"expected_revision":revision,"reasoning_effort":reasoning_effort,"model":model,"context":context,"name":name,"identity":identity,"memory":memory,"quota_bytes":quota,"auto_activate":auto}});
+                    if let Some(mode) = access {
+                        request["patch"]["access"] = serde_json::json!(mode);
+                    }
+                    request
+                })?
             );
         }
         "resident-message" => {

@@ -325,6 +325,12 @@ with tempfile.TemporaryDirectory(prefix='boxen-acp-smoke-') as temp:
         assert any(e['kind'] == 'recovery_notice' for e in events)
         print('PASS Antigravity exact retries, readiness, late scheduled work, answers, reconnect, native resume, reconstruction, steering, cancellation and transport recovery')
 
+        reduced=api({'op':'resident_create','spec':{'id':uid(),'name':'Restricted','cwd':str(workspaces[1]),'backend':'antigravity','access':'deny-requests','model':'fixture-model','auto_activate':False}})
+        rid=uid()
+        api({'op':'resident_activate','id':reduced['id'],'activation_id':rid,'directions':'DENY_FIXTURE'})
+        ev,done=collect(rid)
+        assert done['status']=='completed' and any(e['kind']=='tool_approval_decision' and e['data']['action']=='cancel' for e in ev)
+        print('PASS Antigravity reduced mode cancels native permission requests')
         resident = api({'op': 'resident_create', 'spec': {'id': uid(), 'name': 'Fixture resident',
                        'cwd': str(workspaces[1]), 'backend': 'antigravity', 'model': 'fixture-model', 'auto_activate': False}})
         client = uid()

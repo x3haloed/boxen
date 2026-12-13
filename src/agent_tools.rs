@@ -430,6 +430,7 @@ pub fn dispatch(
     name: &str,
     args: Value,
 ) -> Result<Value> {
+    crate::access::Access::for_run(resident).check(name, &args)?;
     if crate::work_tools::is_tool(name) {
         crate::work_tools::call(jobs, run, call_id, name, args)
     } else if is_observation_tool(name) {

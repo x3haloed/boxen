@@ -1463,10 +1463,12 @@ impl Run {
             self.append("recovery_notice", recovery.clone())?;
         }
         if let Some(resident) = &record.resident {
+            self.diagnostic(crate::logging::Level::Info,"resident.access",|| json!({"backend":resident.backend,"access":resident.access,"revision":resident.revision}),||Value::Null);
             self.append(
                 "resident_context",
                 json!({
                     "resident_id": resident.id,
+                    "access":resident.access,
                     "revision": resident.revision,
                     "machine_id": resident.machine_id,
                     "used_bytes": resident.used_bytes(),
@@ -3225,6 +3227,7 @@ impl Jobs {
         let endpoint = self.chat_endpoints.get(id).ok();
         let mut info = Backend::ChatCompletions.describe(endpoint.is_some());
         info["id"] = json!(id);
+        info["resident_access_modes"] = crate::access::choices(id);
         info["protocol"] = json!("chat_completions");
         info["provider"] = json!("local_endpoint");
         info["default_model"] = json!(endpoint.map(|e| &e.default_model));
@@ -4312,7 +4315,7 @@ impl Jobs {
                     let _transition = self.transitions.lock().unwrap();
                     if let Some(existing) = self.residents.existing_instance(owner, &request)? {
                         self.mailboxes.register(owner, &existing.id)?;
-                        return Ok(existing.value());
+                        return Ok(existing.operator_view());
                     }
                     if self.runs.lock().unwrap().has_thread(&request.id) {
                         return Err("thread id is already in use".into());
@@ -4355,7 +4358,7 @@ impl Jobs {
                         || json!({"definition_id":request.definition_id,"definition_revision":source.revision,"override_fields":request.overrides.keys().collect::<Vec<_>>()}),
                         || Value::Null,
                     );
-                    Ok(resident.value())
+                    Ok(resident.operator_view())
                 }
                 "instances" => {
                     valid_id(id)?;
@@ -4364,7 +4367,7 @@ impl Jobs {
                             .list(owner)
                             .iter()
                             .filter(|r| r.definition.as_ref().is_some_and(|d| d.id == id))
-                            .map(|r| r.value())
+                            .map(|r| r.operator_view())
                             .collect::<Vec<_>>()
                     ))
                 }
@@ -4393,7 +4396,7 @@ impl Jobs {
                         has_history,
                     )?;
                     self.notify();
-                    Ok(resident.value())
+                    Ok(resident.operator_view())
                 }
                 _ => Err("unknown resident definition operation".into()),
             }
@@ -5233,6 +5236,7 @@ mod catalog_tests {
             .create_resident(
                 &owner,
                 crate::residents::Create {
+                    access: Default::default(),
                     id: state::random_hex().unwrap(),
                     name: "Watcher".into(),
                     backend: "codex".into(),

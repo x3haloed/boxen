@@ -63,6 +63,7 @@ struct OperatorInbox {
     error: Option<String>,
 }
 pub enum MailUpdate {
+    Access(ThreadKey, Result<Value, String>),
     OperatorInbox {
         key: ThreadKey,
         request_id: String,
@@ -98,6 +99,7 @@ pub enum MailUpdate {
     },
 }
 pub enum MailAction {
+    Access(ThreadKey, u64, String),
     Open(ThreadKey, bool),
     Pin(Pane),
     New,
@@ -137,6 +139,9 @@ impl Client {
                                                 "id": r["id"],
                                                 "name": r["name"],
                                                 "backend": r["backend"],
+                                                "revision": r["revision"],
+                                                "access": r["access"],
+                                                "access_modes": r["access_modes"],
                                                 "model": r["model"],
                                                 "definition": r["definition"],
                                                 "thread_id": r["thread_id"],
@@ -349,6 +354,20 @@ impl Mailbox {
 impl Desktop {
     pub(crate) fn mail_update(&mut self, update: MailUpdate) {
         match update {
+            MailUpdate::Access(key, result) => {
+                self.data.notice = match result {
+                    Ok(r) => {
+                        self.data.agents.access_saved(&key, &r);
+                        format!(
+                            "Access saved for future activations · revision {}",
+                            r["revision"]
+                        )
+                    }
+                    Err(e) => format!(
+                        "Access change unconfirmed. Check the latest revision before retrying. {e}"
+                    ),
+                };
+            }
             MailUpdate::OperatorInbox {
                 key,
                 request_id,
@@ -545,6 +564,19 @@ impl Desktop {
     }
     pub(crate) fn mail_action(&mut self, action: MailAction) {
         match action {
+            MailAction::Access(key, revision, access) => {
+                let Some(client) = self.client.clone() else {
+                    self.data.notice = "Daemon unavailable".into();
+                    return;
+                };
+                let destination = crate::conversation::destination(&self.data, &key.peer);
+                let publisher = self.bus.publisher();
+                self.data.notice = "Saving resident access…".into();
+                std::thread::spawn(move || {
+                    let result=client.operation(&destination,json!({"op":"resident_update","id":key.id,"patch":{"expected_revision":revision,"access":access}}));
+                    publisher.send(Update::Mail(MailUpdate::Access(key, result)));
+                });
+            }
             MailAction::OperatorInbox(key, after) => {
                 let Some(client) = self.client.clone() else {
                     return;

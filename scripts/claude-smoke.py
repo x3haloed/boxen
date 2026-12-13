@@ -385,6 +385,10 @@ with tempfile.TemporaryDirectory(prefix='boxen-claude-smoke-') as directory:
             'activation_id':secrets.token_hex(32),'directions':'CORRESPONDENCE_SEND:' + ident})
         _, completed_outbound = collect(outbound['record']['spec']['id'])
         assert completed_outbound['status'] == 'completed'
+        call({'op':'resident_update','id':correspondent['id'],'patch':{'expected_revision':correspondent['revision'],'access':'dont-ask'}})
+        restricted = call({'op':'resident_activate','id':correspondent['id'],'activation_id':secrets.token_hex(32),'directions':'RESTRICTED_CLAUDE'})
+        assert collect(restricted['record']['spec']['id'])[1]['status']=='completed'
+        print('PASS Claude reduced access on resume without bypass flags')
         call({'op':'mailbox_send','client_id':secrets.token_hex(32),'message':{
             'id':secrets.token_hex(32),'to':{'type':'resident','id':correspondent['id']},
             'subject':'A private message','body':'Other resident only.'}})

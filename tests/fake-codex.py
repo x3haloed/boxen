@@ -285,6 +285,9 @@ def work(prompt):
     if prompt.startswith('EVENT_CALL:'):
         response,result=invoke('boxen_adapter',json.loads(prompt.split(':',1)[1]),199)
         assert response['success'];answer=json.dumps(result)
+    if "RESIDENT_ACCESS" in prompt:
+        assert not invoke('boxen_thread_request',{},174,dynamic=True)[0]['success']
+        assert not invoke('boxen_continuity',{'action':'write','memory_file':'private'},175)[0]['success']
     if "RESIDENT_" in prompt:
         assert resident_context is not None
         response, state = continuity({"action":"read"}, 1)
@@ -459,7 +462,13 @@ for line in sys.stdin:
             # A metadata recheck sees a different cwd after the first page.
             (import_root/'fixture-mismatch-id').touch()
     elif method in ["thread/start", "thread/resume"]:
-        if 'mcp_servers.boxen_resident' in request['params'].get('config',{}):
+        restricted=request['params'].get('sandbox')=='workspace-write'
+        if restricted:
+            promoted_bridge=request['params']['config']['mcp_servers.boxen_resident']
+            names={t['name'] for t in mcp_call('tools/list')['result']['tools']}
+            assert names=={'boxen_mailbox','boxen_continuity'},names
+            assert not invoke('boxen_work',{'action':'list'},173)[0]['success']
+        elif 'mcp_servers.boxen_resident' in request['params'].get('config',{}):
             assert method=='thread/resume'
             assert 'developerInstructions' not in request['params']
             promoted_bridge=request['params']['config']['mcp_servers.boxen_resident']
@@ -482,8 +491,9 @@ for line in sys.stdin:
             assert request['params']['threadId']==native_import_id
             assert request['params']['modelProvider']=='fixture-provider'
             assert 'developerInstructions' not in request['params'], 'import overwrote native instructions'
-        assert request["params"]["sandbox"] == "danger-full-access"
-        assert request["params"]["approvalPolicy"] == "on-request"
+        if not restricted:
+            assert request["params"]["sandbox"] == "danger-full-access"
+            assert request["params"]["approvalPolicy"] == "on-request"
         missing=pathlib.Path(request["params"]["cwd"])/"fixture-forget-session"
         if method=="thread/resume" and missing.exists():
             missing.unlink()
@@ -501,6 +511,10 @@ for line in sys.stdin:
         session_method = method
         session_params = request["params"]
         result = {"thread": {"id": thread}, "model": session_params.get("model", "fixture")}
+        if restricted:
+            result.update(sandbox=dict(type='workspaceWrite',networkAccess=False),approvalPolicy=session_params['approvalPolicy'],approvalsReviewer=session_params['approvalsReviewer'])
+            if (pathlib.Path(session_params['cwd'])/'fixture-mismatch-access').exists():
+                result['sandbox']['type']='dangerFullAccess'
         if method == 'thread/resume' and (pathlib.Path(request['params']['cwd'])/'fixture-large-resume').exists():
             if not request['params'].get('excludeTurns', False):
                 result['thread']['turns'] = [{'id':'historical-large-turn','text':'x'*(4*1024*1024)}]
@@ -548,7 +562,7 @@ for line in sys.stdin:
             files, _ = json.JSONDecoder().raw_decode(metadata.rsplit("are not included in this input. ", 1)[1])
             assert len(files) == 1 and files[0]["name"] == "managed.txt"
             assert pathlib.Path(files[0]["path"]).read_bytes().startswith(b"fixture Codex attachment ")
-        if promoted_bridge:
+        if promoted_bridge and not restricted:
             context=request['params']['input'][0]['text']
             resident_context=json.loads(context.split('Saved continuity snapshot at turn acceptance (JSON):\n',1)[1].split('\n',1)[0])
             denied=mcp_call('tools/call',{'name':'boxen_continuity','arguments':{'action':'read','resident_id':'f'*64}},ident=9999)

@@ -8,6 +8,8 @@ The spirit: **All your box are belong to us.**
 
 Boxen is in early development. Paired LAN machines execute Codex, Claude Code, Antigravity, built-in OpenRouter, and named local Chat Completions workloads and residents with live messages, backend-exposed thinking summaries, tool activity, and command output. Detaching the viewer leaves execution running; reconnecting replays missed events.
 
+Resident execution defaults to Full access. The Agents panel, web editor and CLI support [backend-specific permission controls](docs/residents.md#execution-access).
+
 ## Try the desktop workspace
 
 ```sh

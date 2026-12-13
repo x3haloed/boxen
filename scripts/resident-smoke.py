@@ -130,11 +130,35 @@ with DaemonCluster(extra_args=["--codex", str(fake_codex())], prefix="boxen-resi
         assert rebuilt_snapshot["record"]["spec"]["thread_id"]==ident
         print("PASS missing backend session rebuilds with retained continuity/history while preserving the canonical Boxen conversation")
 
+        assert resident['access']=='full'
+        restricted=request({"op":"resident_create","spec":dict(definition,id=secrets.token_hex(32),access="ask")})
+        rid=restricted['id']
+        rejected({"op":"resident_update","id":rid,"patch":{"expected_revision":1,"access":"dont-ask"}},"unavailable")
+        assert get_resident(rid)==restricted
+        first=message(restricted,"RESIDENT_ACCESS")
+        request(first)
+        assert collect(first["activation_id"])[1]["status"]=="completed"
         broken_id=secrets.token_hex(32)
         broken=pathlib.Path(directories[1],"residents",broken_id+".json")
         broken.write_text("{ interrupted snapshot")
         processes[-1].kill();processes[-1].wait(timeout=5)
         tokens[1]=start_daemon(1)
+        assert get_resident(rid)==restricted
+        for mode,policy,reviewer in [('auto-review','on-request','auto_review'),('workspace','never','user')]:
+            restricted=request({"op":"resident_update","id":rid,"patch":{"expected_revision":restricted['revision'],"access":mode}})
+            action=message(restricted,"RESIDENT_ACCESS")
+            request(action)
+            events,snapshot=collect(action["activation_id"])
+            assert snapshot['status']=='completed',snapshot.get('error')
+            assert any(e['kind']=='backend_execution_policy' and e['data']==dict(sandbox='workspace-write',approval_policy=policy,approvals_reviewer=reviewer) for e in events)
+        mismatch=cluster.root/'fixture-mismatch-access'
+        mismatch.touch()
+        action=message(restricted,"RESIDENT_ACCESS")
+        request(action)
+        events,snapshot=collect(action["activation_id"])
+        assert snapshot['status']=='failed' and not any(e['kind']=='backend_prompt_started' for e in events)
+        mismatch.unlink()
+        print("PASS resident workspace policy on start, restart, resume, blocked host tools and mismatched native reply")
         issues=request({"op":"resident_issues"})
         assert len(issues)==1 and issues[0]["id"]==broken_id
         assert broken.read_text()=="{ interrupted snapshot"

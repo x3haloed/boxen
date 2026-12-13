@@ -271,6 +271,7 @@ impl Backend {
         };
         info["id"] = json!(self.id());
         info["configured"] = json!(configured);
+        info["resident_access_modes"] = crate::access::choices(self.id());
         info["request_capabilities"] = json!(self.capabilities(false).collect::<Vec<_>>());
         info["activation_capabilities"] = json!(self.capabilities(true).collect::<Vec<_>>());
         info

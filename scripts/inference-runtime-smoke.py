@@ -63,7 +63,13 @@ class Provider(http.server.BaseHTTPRequestHandler):
             if prompt.startswith(('Mailbox activation.','Message activation.')):
                 batch=json.loads(prompt.split('\n',1)[1]);direction=batch['directions']
                 reply=next((m for m in batch['messages'] if m['body'].startswith('REPLY')),None)
-                if direction=='SCHEDULE_FIXTURE' and not tools:
+                if direction=='CONVERSATION_ONLY':
+                    assert {t['function']['name'] for t in body['tools']}=={'boxen_history','boxen_continuity','boxen_mailbox'}
+                    if not tools:call('boxen_shell',{'command':'echo unexpected'})
+                    else:
+                        assert 'resident access excludes' in tools[-1]['content']
+                        text('Restricted')
+                elif direction=='SCHEDULE_FIXTURE' and not tools:
                     call('boxen_schedule', {'action':'create','spec':{'id':secrets.token_hex(32),'name':'Inference fixture wake','at_ms':int(time.time()*1000)+900,'directions':'Inference scheduled follow-up'}})
                 elif direction=='SCHEDULE_FIXTURE':
                     assert json.loads(tools[-1]['content'])['handoff']['run_id']
@@ -262,7 +268,7 @@ with tempfile.TemporaryDirectory(prefix='boxen-runtime-') as temp:
         for request in (initial,tool_followup):
             tail=request['messages'][-1]
             assert tail['role']=='system'
-            assert f'This is Boxen run {run_id}' in tail['content']
+            assert f'Boxen run {run_id}' in tail['content']
             assert 'This input was assembled at' in tail['content']
             assert 'This input was assembled at' not in request['messages'][0]['content']
         assert initial['messages'][-1]!=tool_followup['messages'][-1]
@@ -276,7 +282,7 @@ with tempfile.TemporaryDirectory(prefix='boxen-runtime-') as temp:
         resumed=observed[before]['messages']
         assert observed[before]['session_id']==session_id
         assert resumed[:len(tool_followup['messages'])-1]==tool_followup['messages'][:-1]
-        assert f"This is Boxen run {follow['record']['spec']['id']}" in resumed[-1]['content']
+        assert f"Boxen run {follow['record']['spec']['id']}" in resumed[-1]['content']
         print('PASS stable provider-input prefix across tool exchanges and restart with fresh, wire-only run context')
         assert observed[before]['reasoning']=={'effort':'high'}
         assert api({'op':'get','id':run_id})['record']['reasoning_effort']=='low'
@@ -285,6 +291,11 @@ with tempfile.TemporaryDirectory(prefix='boxen-runtime-') as temp:
         before=len(observed)
         assert collect(start('FOLLOWUP',thread=run_id))[1]['status']=='completed'
         assert 'reasoning' not in observed[before]
+        reduced=resident()
+        api({'op':'resident_update','id':reduced['id'],'patch':{'expected_revision':reduced['revision'],'access':'conversation'}})
+        rows,status=collect(activate(reduced,'CONVERSATION_ONLY'))
+        assert status['status']=='completed',[(r['kind'],str(r['data'])[:180]) for r in rows[-6:]]
+        print('PASS built-in conversation mode omits and rejects host commands')
         r=api({'op':'resident_create','spec':{'id':secrets.token_hex(32),'name':'Reasoning resident','cwd':temp,
                'backend':'openrouter','model':'fixture','reasoning_effort':'minimal','auto_activate':False}})
         for effort in ('minimal','max','default'):

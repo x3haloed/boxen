@@ -593,7 +593,7 @@ impl Rpc {
             return Ok(());
         }
         self.run.append("backend", message.clone())?;
-        if !self.cancel_requested {
+        if !self.cancel_requested && crate::access::Access::for_run(self.resident.as_ref()).full() {
             match self.jobs.tool_approvals.automatic(&message) {
                 Ok(Some(category)) => {
                     self.run.append("tool_approval_decision", json!({"request_id":message["id"],"category":category,"automatic":true,"action":"accept"}))?;
@@ -697,14 +697,19 @@ pub fn execute(
             || Value::Null,
         );
     }
-    let browser = crate::browser_tools::for_run(&jobs, &record).inspect_err(|error| {
-        run.diagnostic(
-            Level::Error,
-            "browser_assignment.rejected",
-            || json!({"detail":error.to_string()}),
-            || Value::Null,
-        );
-    })?;
+    let access = crate::access::Access::for_run(record.resident.as_ref());
+    let browser = if access.full() {
+        crate::browser_tools::for_run(&jobs, &record).inspect_err(|error| {
+            run.diagnostic(
+                Level::Error,
+                "browser_assignment.rejected",
+                || json!({"detail":error.to_string()}),
+                || Value::Null,
+            );
+        })?
+    } else {
+        None
+    };
     let promoted = record
         .resident
         .as_ref()
@@ -734,7 +739,8 @@ pub fn execute(
     }
     run.record_start_events(&record)?;
     let resident = record.resident.clone();
-    let bridge = if promoted {
+    let resident_bridge = promoted || !access.full();
+    let bridge = if resident_bridge {
         Some(crate::resident_bridge::Bridge::start(
             jobs.clone(),
             run.clone(),
@@ -866,19 +872,27 @@ pub fn execute(
     });
     startup_phase(&run, "initialize", attempt, started.elapsed(), code)?;
     initialized?;
-    let mut params = json!({"cwd":spec.cwd,"sandbox":"danger-full-access","approvalPolicy":"on-request","approvalsReviewer":"user"});
-    run.append("backend_execution_policy", json!({"sandbox":"danger-full-access","approval_policy":"on-request","approvals_reviewer":"user"}))?;
-    run.diagnostic(Level::Info, "backend.execution_policy", || json!({"sandbox":"danger-full-access","approval_policy":"on-request","approvals_reviewer":"user"}), || Value::Null);
+    let (sandbox, policy, reviewer) = access.codex();
+    let mut params = json!({"cwd":spec.cwd,"sandbox":sandbox,"approvalPolicy":policy,"approvalsReviewer":reviewer});
+    let requested =
+        json!({"sandbox":sandbox,"approval_policy":policy,"approvals_reviewer":reviewer});
+    run.append("backend_execution_policy", requested.clone())?;
+    run.diagnostic(
+        Level::Info,
+        "backend.execution_policy",
+        || requested,
+        || Value::Null,
+    );
     if let Some(bridge) = &bridge {
-        let server = if promoted {
+        let server = if resident_bridge {
             "boxen_resident"
         } else {
             "boxen_work"
         };
-        let scope = if promoted { "activation" } else { "run" };
+        let scope = if resident_bridge { "activation" } else { "run" };
         params["config"] = json!({format!("mcp_servers.{server}"):bridge.config()});
         run.append(
-            if promoted {
+            if resident_bridge {
                 "resident_bridge_approval_policy"
             } else {
                 "work_bridge_approval_policy"
@@ -929,6 +943,8 @@ pub fn execute(
     if !instructions.is_empty() {
         params["developerInstructions"] = json!(instructions);
     }
+    // Codex ties dynamic registrations to the lifetime of the native
+    // thread. Dispatch checks the current activation even after a mode change.
     let dynamic: Vec<Value> = agent_tools::codex_dynamic_tools(resident.is_some())
         .iter()
         .map(ToolSpec::to_codex_dynamic)
@@ -981,6 +997,14 @@ pub fn execute(
         params["dynamicTools"] = json!(dynamic);
         rpc.request("thread/start", params)?
     };
+    access.verify_codex(&result).inspect_err(|_| {
+        run.diagnostic(
+            Level::Error,
+            "backend.execution_policy_mismatch",
+            || json!({"access":access}),
+            || Value::Null,
+        )
+    })?;
     let thread = result["thread"]["id"]
         .as_str()
         .ok_or("Codex did not return a thread id")?
@@ -995,7 +1019,7 @@ pub fn execute(
     rpc.thread = Some(thread.clone());
     let mut arrival = String::new();
     if bridge.is_some() {
-        let server = if promoted {
+        let server = if resident_bridge {
             "boxen_resident"
         } else {
             "boxen_work"
@@ -1006,11 +1030,16 @@ pub fn execute(
         )?;
         let ready = status["data"].as_array().into_iter().flatten().find(|s| {
             s["name"] == server
-                && s["tools"].get("boxen_machines").is_some()
-                && s["tools"].get("boxen_work").is_some()
-                && (!promoted
-                    || (s["tools"].get("boxen_continuity").is_some()
-                        && s["tools"].get("boxen_send_message").is_some()))
+                && if access.full() {
+                    s["tools"].get("boxen_machines").is_some()
+                        && s["tools"].get("boxen_work").is_some()
+                        && (!promoted
+                            || (s["tools"].get("boxen_continuity").is_some()
+                                && s["tools"].get("boxen_send_message").is_some()))
+                } else {
+                    s["tools"].get("boxen_continuity").is_some()
+                        && s["tools"].get("boxen_mailbox").is_some()
+                }
         });
         let ready = ready.ok_or(
             "The native session did not expose its run-scoped Boxen work tools; no turn was started",
@@ -1025,7 +1054,7 @@ pub fn execute(
                 .flat_map(|tools| tools.keys()),
         )?;
         run.append(
-            if promoted {
+            if resident_bridge {
                 "resident_bridge_ready"
             } else {
                 "work_bridge_ready"

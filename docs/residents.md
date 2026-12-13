@@ -35,3 +35,30 @@ A resident is a named agent with durable identity, continuity, and a mailbox—w
 
 - **Native thread import (`src/thread_import.rs`, `src/claude_history.rs`):** Snapshots an existing host-local Codex or Claude Code conversation as an identity-less Boxen thread without starting inference, creating a resident, seizing external writers, or claiming cross-host session transfer. Atomic staging rejects partial/mutating reads. A `completed` import means the snapshot was accepted—not that source work succeeded or that hidden reasoning was preserved losslessly. Follow-ups resume the original native session and fail visibly if missing rather than silently reconstructing.
 - **Source-attributed text import (`src/transcript_import.rs`):** Seeds an empty OpenRouter resident conversation directly through the run journal without inference, tool effects, or correspondence delivery. Original user/assistant roles remain exact (tool-looking text stays text, unknown source model stays `null`, no summarization rewrite), and provenance distinguishes imported assistant words from the current model. Never overwrites or appends to a non-empty conversation, and exact-ID retries survive resident evolution without resetting continuity.
+
+## Execution access
+
+Open **Agents** in the desktop workspace and use the **Access** menu under a resident. The web control page also offers access during creation and in the resident editor. The executing daemon supplies the choices. Older daemons without the catalog have no picker. Upgrade the daemon and desktop together. A saved change applies to future accepted activations, including scheduled and mailbox runs. A running or already accepted activation keeps its snapshot. Stop active work separately if needed.
+
+| Backend | CLI and API value | Behavior |
+| --- | --- | --- |
+| All | `full` | Default, including existing residents and anonymous work. Preserves prior host and runtime behavior. |
+| Codex | `ask` | Workspace write. Escalations go to the user. |
+| Codex | `auto-review` | Approve for me. Codex reviews escalations and can grant or deny them. |
+| Codex | `workspace` | Workspace write with escalation requests disabled. |
+| Claude Code | `dont-ask` | Starts or resumes with `dontAsk` and without Boxen bypass flags. Already allowed operations remain available. |
+| Antigravity | `deny-requests` | Cancels native ACP permission prompts. Interactive questions still reach the operator. Unprompted operations remain available. |
+| OpenRouter and named Chat Completions | `conversation` | History, mailbox reads and inline continuity only. No shell or file tool. |
+
+Reduced Codex activations check the returned sandbox, network setting, extra write roots, approval policy and reviewer before sending a turn. A missing or incompatible response stops activation. The workspace policy can still allow reads outside the workspace and writes to temporary locations. Automatic review can approve operations outside the sandbox. Boxen skips assigned browser attachment and its host-wide automatic computer and browser approvals in these modes.
+
+All reduced modes restrict Boxen tools to reading the resident inbox, inline continuity and built-in history where available. This removes host file imports, delegated work, scheduling, outgoing messaging and other host tools. A retained native thread can still list older tools. Boxen checks calls again on dispatch. Native services, previously granted rights, ambient credentials and third-party tools have their own policies. These controls alone do not isolate an untrusted resident from a shared operating-system account. Use separate host isolation when required.
+
+For example, read the current revision and change a Codex resident using the executing node's address and public key.
+
+```sh
+boxen resident-get HOST:PORT PUBLIC_KEY RESIDENT_ID
+boxen resident-update HOST:PORT PUBLIC_KEY RESIDENT_ID EXPECTED_REVISION --access ask
+```
+
+The same flag works on `resident-create`. Set `access` in the creation spec or revision-checked update patch. Omission preserves prior settings on updates. An unsupported combination fails validation. Resident definitions support an explicit access field. Runtime descriptions advertise `resident_access_modes`. Resident operator responses include `access_modes` and the selected `access`. The accepted activation records its resident policy. Avoid using older daemon builds with reduced-access state as they predate enforcement.

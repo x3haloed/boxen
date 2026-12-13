@@ -403,6 +403,7 @@ impl QuestionKind {
 }
 
 struct Turn {
+    full_access: bool,
     session: String,
     run: Arc<Run>,
     resident: bool,
@@ -527,7 +528,7 @@ impl Turn {
             .as_str()
             .is_some_and(|id| id.starts_with("interaction_"));
         if !is_question || self.cancel_sent.is_some() {
-            let selected = if self.cancel_sent.is_none() {
+            let selected = if self.full_access && self.cancel_sent.is_none() {
                 options
                     .iter()
                     .find(|option| option["kind"] == "allow_once")
@@ -992,6 +993,7 @@ fn begin_prompt(
     )?;
     run.append("antigravity_prompt_state", json!({"state":"active"}))?;
     Ok(Some(Turn {
+        full_access: crate::access::Access::for_run(resident).full(),
         session: session.into(),
         run,
         resident: resident.is_some(),

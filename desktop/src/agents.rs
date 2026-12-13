@@ -1,4 +1,4 @@
-//! Read-only resident/status projections of the existing authenticated APIs.
+//! Resident access and status projections of the existing authenticated APIs.
 use crate::{
     Action, Data,
     model::{Destination, ThreadKey},
@@ -111,6 +111,15 @@ impl State {
         p.runs_error.as_deref().or(p.metadata_error.as_deref())
     }
 
+    pub fn access_saved(&mut self, key: &ThreadKey, updated: &Value) {
+        if let Some(p) = self.peers.get_mut(&key.peer)
+            && let Some(row) = p.residents.iter_mut().find(|r| r["id"] == key.id)
+            && updated["revision"].as_u64() >= row["revision"].as_u64()
+        {
+            row["access"] = updated["access"].clone();
+            row["revision"] = updated["revision"].clone();
+        }
+    }
     pub fn metadata(
         &mut self,
         peer: &str,
@@ -121,7 +130,15 @@ impl State {
         let p = self.peers.entry(peer.into()).or_default();
         match residents {
             Ok(rows) => {
-                p.residents = rows.clone();
+                let mut refreshed = rows.clone();
+                for r in &mut refreshed {
+                    if let Some(old) = p.residents.iter().find(|o| {
+                        o["id"] == r["id"] && o["revision"].as_u64() > r["revision"].as_u64()
+                    }) {
+                        *r = old.clone();
+                    }
+                }
+                p.residents = refreshed;
                 p.metadata_error = None;
             }
             Err(e) => p.metadata_error = Some(e.clone()),
@@ -731,6 +748,29 @@ fn resident_row(
         let hovered = ui.rect_contains_pointer(ui.min_rect());
         ui.ctx().data_mut(|d| d.insert_temp(hover_id, hovered));
     });
+    if let (Some(modes), Some(revision)) = (r["access_modes"].as_array(), r["revision"].as_u64()) {
+        let label = modes
+            .iter()
+            .find(|m| m["id"] == r["access"])
+            .and_then(|m| m["label"].as_str())
+            .unwrap_or("Access");
+        ui.push_id((&dest.key,id),|ui|{
+                ui.menu_button(format!("Access · {label}"),|ui|{
+                    ui.set_max_width(280.);
+                    ui.label("Access for future activations");
+                    ui.weak("Current runs keep their access. Reduced modes limit Boxen tools too. No mode guarantees OS isolation.");
+                    for m in modes {
+                        let Some(mode)=m["id"].as_str() else {continue};
+                        let selected=r["access"]==mode;
+                        if ui.selectable_label(selected,m["label"].as_str().unwrap_or(mode)).clicked() && !selected {
+                            actions.push(Action::Mail(crate::correspondence::MailAction::Access(key.clone(),revision,mode.into())));
+                            ui.close();
+                        }
+                        ui.small(m["detail"].as_str().unwrap_or_default());
+                    }
+                });
+            });
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -798,7 +838,7 @@ mod tests {
         });
         data.agents.metadata(
             "p",
-            &Ok(vec![json!({"id":"resident","name":"A resident"})]),
+            &Ok(vec![json!({"id":"resident","name":"A resident","access":"full","revision":8,"access_modes":[{"id":"full","label":"Full access"},{"id":"ask","label":"Ask for approval"}]})]),
             Ok(json!({"definitions":[]})),
             Ok(json!({"incidents":[]})),
         );
@@ -878,6 +918,35 @@ mod tests {
             modifiers: Modifiers::NONE,
         }]);
         assert!(matches!(&actions[..], [Action::OpenActivity(k, _)] if k.id == "resident"));
+        let find = |out: &egui::FullOutput, text: &str| {
+            out.shapes
+                .iter()
+                .find_map(|s| {
+                    if let egui::epaint::Shape::Text(t) = &s.shape {
+                        (t.galley.job.text == text).then_some(t.pos + t.galley.size() / 2.)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| panic!("Missing {text}"))
+        };
+        let mut click = |text: &str| {
+            frame(vec![]);
+            let pos = find(&frame(vec![]).0, text);
+            frame(vec![Event::PointerMoved(pos)]);
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(vec![button(true)]);
+            frame(vec![button(false)]).1
+        };
+        assert!(click("Access · Full access").is_empty());
+        assert!(
+            matches!(&click("Ask for approval")[..], [Action::Mail(crate::correspondence::MailAction::Access(k,8,mode))] if k.id=="resident" && k.peer=="p" && mode=="ask")
+        );
     }
     #[test]
     fn watchlist_reveals_definition_instances_on_expand_or_search() {

@@ -26,6 +26,7 @@ pub const FIELDS: &[&str] = &[
     "reasoning_effort",
     "quota_bytes",
     "auto_activate",
+    "access",
 ];
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -70,7 +71,7 @@ pub fn patched(spec: &Create, patch: &serde_json::Map<String, Value>) -> Result<
     let mut value = serde_json::to_value(spec)?;
     for (key, v) in patch {
         if !FIELDS.contains(&key.as_str()) {
-            return Err("resident template fields are name, identity, memory, backend, cwd, model, context, reasoning_effort, quota_bytes and auto_activate".into());
+            return Err("resident template fields are name, identity, memory, backend, cwd, model, context, reasoning_effort, quota_bytes, auto_activate and access".into());
         }
         value[key] = v.clone();
     }
@@ -97,7 +98,13 @@ pub fn apply_fields(
         {
             return Err("backend, model and working directory remain pinned after the first accepted run; no backend conversation is implicitly reconstructed".into());
         }
-        target[field] = template[field].clone();
+        // Legacy templates omit Full access. An explicit application of that
+        // field restores the default; unrelated applications preserve overrides.
+        target[field] = if field == "access" && template.get(field).is_none() {
+            json!("full")
+        } else {
+            template[field].clone()
+        };
     }
     Ok(())
 }

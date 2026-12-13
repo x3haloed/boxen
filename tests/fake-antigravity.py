@@ -77,7 +77,9 @@ for line in sys.stdin:
         else:
             session = params['sessionId']
         tools = bridge('tools/list')['tools']
-        assert any(tool['name'] == 'boxen_work' for tool in tools)
+        restricted = {t['name'] for t in tools} == {'boxen_mailbox','boxen_continuity'}
+        if not restricted:
+            assert any(tool['name'] == 'boxen_work' for tool in tools)
         send(id=ident, result={'sessionId': session, 'configOptions': opts})
     elif method == 'session/set_config_option':
         option = next(option for option in opts if option['id'] == params['configId'])
@@ -97,6 +99,12 @@ for line in sys.stdin:
             additional = [context]
         else:
             prompt, *additional = parts
+        assert restricted == ('DENY_FIXTURE' in prompt)
+        if restricted:
+            assert {t['name'] for t in bridge('tools/list')['tools']}=={'boxen_continuity','boxen_mailbox'}
+            prompt_id=ident
+            send(id='denied-request',method='session/request_permission',params={'sessionId':session,'toolCall':{'toolCallId':'edit'},'options':[{'optionId':'yes','kind':'allow_once'}]})
+            continue
         if prompt == 'DROP_TRANSPORT':
             sys.exit(0)
         if prompt_id is not None:
@@ -229,6 +237,11 @@ for line in sys.stdin:
         chunk('Unsupported form declined.')
         send(id=prompt_id, result={'stopReason': 'end_turn'})
         prompt_id = None
+    elif method is None and ident == 'denied-request':
+        assert message['result']=={'outcome':{'outcome':'cancelled'}}
+        chunk('Permission declined.')
+        send(id=prompt_id,result={'stopReason':'end_turn'})
+        prompt_id=None
     elif method is None and ident == 'wake-perm':
         assert message['result'] == {'outcome': {'outcome': 'selected', 'optionId': 'allow-once'}}
         update('tool_call', toolCallId='wake-edit', kind='edit', title='Edit file after wake', status='in_progress')

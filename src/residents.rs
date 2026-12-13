@@ -22,6 +22,8 @@ fn default_quota() -> usize {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Create {
+    #[serde(default, skip_serializing_if = "crate::access::Access::full")]
+    pub access: crate::access::Access,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
     #[serde(default = "crate::context::Settings::resident")]
@@ -44,6 +46,8 @@ pub struct Create {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Resident {
+    #[serde(default, skip_serializing_if = "crate::access::Access::full")]
+    pub access: crate::access::Access,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,6 +75,7 @@ pub struct Resident {
 impl Resident {
     pub(crate) fn prototype(owner: &str, machine: &str, initial: &Create) -> Self {
         Resident {
+            access: initial.access,
             reasoning_effort: initial.reasoning_effort.clone(),
             context: initial.context.clone(),
             id: initial.id.clone(),
@@ -103,8 +108,10 @@ impl Resident {
                 return Err("resident promotion provenance does not match its canonical native conversation".into());
             }
         }
-        crate::runtime::Backend::parse(&self.backend)
-            .map_err(|_| "unsupported resident backend")?;
+        self.access.validate(
+            crate::runtime::Backend::parse(&self.backend)
+                .map_err(|_| "unsupported resident backend")?,
+        )?;
         if let Some(effort) = &self.reasoning_effort {
             crate::reasoning::validate(&self.backend, effort)?;
         }
@@ -132,9 +139,15 @@ impl Resident {
     pub fn used_bytes(&self) -> usize {
         self.name.len() + self.identity.len() + self.memory.len()
     }
+    pub fn operator_view(&self) -> Value {
+        let mut value = self.value();
+        value["access_modes"] = crate::access::choices(&self.backend);
+        value
+    }
     pub fn value(&self) -> Value {
         let mut value = serde_json::to_value(self).expect("resident serializes");
         value["used_bytes"] = json!(self.used_bytes());
+        value["access"] = json!(self.access);
         value["thread_id"] = json!(self.id);
         value["communication"] = json!("mailbox");
         value["mailbox"] = json!({"type":"resident","id":self.id});
@@ -176,6 +189,7 @@ pub struct Promotion {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Patch {
+    pub access: Option<crate::access::Access>,
     pub reasoning_effort: Option<String>,
     pub model: Option<String>,
     pub context: Option<crate::context::Settings>,
@@ -285,7 +299,7 @@ impl Residents {
                 peer_id: Some(owner),
                 ..Context::default()
             },
-            || json!({"revision":resident.revision,"used_bytes":resident.used_bytes()}),
+            || json!({"access":resident.access,"revision":resident.revision,"used_bytes":resident.used_bytes()}),
             || Value::Null,
         );
         Ok(resident)
@@ -524,6 +538,9 @@ impl Residents {
         }
         let mut stored = prior.clone();
         let r = &mut stored.resident;
+        if let Some(value) = patch.access {
+            r.access = value;
+        }
         if let Some(value) = patch.model {
             if r.backend != "openrouter" || value.trim().is_empty() || value.len() > 256 {
                 logging::record(
@@ -594,7 +611,7 @@ impl Residents {
                 peer_id: Some(owner),
                 ..Context::default()
             },
-            || json!({"revision":resident.revision,"used_bytes":resident.used_bytes(),"quota_bytes":resident.quota_bytes,"model":resident.model,"reasoning_effort":resident.reasoning_effort}),
+            || json!({"access":resident.access,"revision":resident.revision,"used_bytes":resident.used_bytes(),"quota_bytes":resident.quota_bytes,"model":resident.model,"reasoning_effort":resident.reasoning_effort}),
             || Value::Null,
         );
         Ok(resident)
@@ -626,6 +643,12 @@ impl Residents {
         Ok(None)
     }
     pub fn instructions(&self, resident: &Resident) -> String {
+        if !resident.access.full() {
+            return format!(
+                "This resident activation has reduced access. Available Boxen resident operations are reading the inbox and reading or updating inline continuity. Host file imports and Boxen work tools are unavailable. Earlier tool listings may describe a different activation. Narration stays private.\nSaved continuity snapshot at turn acceptance (JSON):\n{}",
+                resident.value()
+            );
+        }
         format!(
             "This execution is attached to a Boxen resident with canonical Boxen thread {}. Backend processes and turns are temporary; the resident identity, memory, and retained conversation persist across them.\nCurrent host: {} (OS {}, architecture {}). Working directory: {}. Files and execution environment belong to this host; their availability can differ between hosts.\nThe durable identity/memory store is separate from the working directory and is managed by the daemon at {}. The boxen_continuity tool reads and updates this store. A read returns current continuity, including changes made after turn acceptance. A write succeeds when expected_revision matches the current revision and the resulting stored contents fit the byte quota. Rejected writes leave continuity unchanged. Direct edits to backing files bypass daemon revision tracking and quota accounting and are unsupported. Conversation history is outside this quota. A definition association records initialization and explicitly applied fields; later definition edits do not automatically change this instance, and mutable continuity remains independent. Movement and replication are not enabled in this version. Heartbeats can be configured as ordinary scheduled activations. Bounded source-observation batches can accompany activations; their sources and freshness are explicit. This identity has a mailbox. Incoming messages are queued independently of activation and can be presented as a batch. Assistant text, including final text, is private execution narration retained for authorized observers; it is not delivered to correspondents. A successful boxen_send_message call durably queues a message at its destination. An activation can finish without sending any message. boxen_mailbox reads this identity’s inbox. boxen_thread_request and boxen_thread_result provide separate request/response control channels for identity-less workloads.\nSaved continuity snapshot at turn acceptance (JSON):\n{}",
             resident.id,
@@ -701,6 +724,7 @@ impl Residents {
                 owner,
                 id,
                 Patch {
+                    access: None,
                     reasoning_effort: None,
                     model: None,
                     context: None,
