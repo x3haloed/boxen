@@ -15,6 +15,12 @@ The daemon owns all execution, discovery, replay, and control through its authen
 - **Control acceptance ≠ confirmed effect:** Cancel, steer, and input-response operations acknowledge receipt, not guaranteed backend compliance. Steering and input responses are non-idempotent and must never be replayed automatically after an uncertain transport failure.
 - **HTTP status ≠ workload outcome:** An HTTP `200` on run inspection can carry a `failed` or `uncertain` workload status; clients distinguish transport/API rejection from execution outcome.
 
+## Reasoning settings
+
+Model catalogs include the reasoning choices advertised by the executing runtime. Codex reports them per model. Antigravity can report the options after selecting a requested model in an isolated catalog session. OpenRouter reports the effort values Boxen can send, with support determined by the model and provider. Persistent is a native Codex choice wherever the catalog advertises it.
+
+A new anonymous thread can set reasoning with its first submission. Existing threads and residents save changes through their daemon-owned, revision-checked settings. Saving a setting leaves active execution and drafts alone, and later accepted runs capture the saved mode.
+
 ## Observation, replay, and detachment
 
 - **Viewer lifetime never owns run lifetime:** Closing, refreshing, or detaching a client never cancels or pauses execution on the executing daemon.

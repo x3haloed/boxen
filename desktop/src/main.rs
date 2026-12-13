@@ -126,6 +126,7 @@ struct Data {
     show_new_thread_settings: bool,
     focus_new_conversation: bool,
     new_conversation_issue: Option<String>,
+    thread_reasoning: HashMap<ThreadKey, thread_view::ReasoningSetting>,
     editing_thread_settings: Option<(ThreadKey, thread_view::RunSettings)>,
     mail: correspondence::Mailbox,
     agents: agents::State,
@@ -144,7 +145,8 @@ struct Data {
 }
 enum Action {
     Campfire(campfire::Event),
-    LoadModelCatalog(model_catalogs::Runtime, Destination),
+    ThreadReasoning(ThreadKey, Option<Value>),
+    LoadModelCatalog(model_catalogs::Query, Destination),
     LoadRuntimes(Destination),
     NewConversation,
     StartConversation,
@@ -552,6 +554,11 @@ impl Desktop {
             match update {
                 Update::Runtimes(destination, serial, result) => {
                     self.data.runtimes.received(destination, serial, result)
+                }
+                Update::ThreadReasoning(key, result) => {
+                    self.data.thread_reasoning.insert(
+                        key, thread_view::ReasoningSetting::received(result),
+                    );
                 }
                 Update::ModelCatalog(runtime, destination, serial, result) => self
                     .data
@@ -1159,6 +1166,7 @@ impl Desktop {
     fn action(&mut self, action: Action) {
         match action {
             Action::Campfire(event) => self.campfire_event(event),
+            Action::ThreadReasoning(key, patch) => self.thread_reasoning(key, patch),
             Action::LoadModelCatalog(runtime, destination) => {
                 self.load_model_catalog(runtime, destination)
             }

@@ -436,12 +436,16 @@ for line in sys.stdin:
         cursor = request["params"].get("cursor")
         if cursor is None:
             result = {"data": [
-                {"id": f"{machine}-picker-id", "model": f"{machine}-primary", "displayName": f"{machine.title()} Primary"},
+                {"id": f"{machine}-picker-id", "model": f"{machine}-primary", "displayName": f"{machine.title()} Primary",
+                 "isDefault": True, "defaultReasoningEffort": "medium",
+                 "supportedReasoningEfforts": [{"reasoningEffort": "medium"}, {"reasoningEffort": "ultra"}]},
                 {"model": "hidden-fixture", "hidden": True},
             ], "nextCursor": "more-models"}
         else:
             assert cursor == "more-models"
-            result = {"data": [{"model": f"{machine}-secondary", "displayName": f"{machine.title()} Secondary"}], "nextCursor": None}
+            result = {"data": [{"model": f"{machine}-secondary", "displayName": f"{machine.title()} Secondary",
+                                "supportedReasoningEfforts": [{"reasoningEffort": "persistent",
+                                                               "description": "Long-running work"}]}], "nextCursor": None}
     elif method == "thread/read" and import_root:
         assert request['params'].get('includeTurns') is False
         if request['params']['threadId'] != native_import_id:
@@ -540,6 +544,8 @@ for line in sys.stdin:
             effort = direction.split(":", 1)[1]
             expected = "medium" if effort == "default" else effort
             assert params.get("effort") == expected, params
+            configured = session_params.get("config", {}).get("model_reasoning_effort")
+            assert configured == (None if effort == "default" else expected), configured
         if request["params"]["input"][-1]["text"] == "WORKSPACE_MOVE_FIXTURE":
             assert params["effort"] == "high"
             assert session_method == "thread/start"

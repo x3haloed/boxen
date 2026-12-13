@@ -18,6 +18,7 @@ pub struct Settings {
     cwd: String,
     backend: String,
     model: String,
+    reasoning_effort: String,
 }
 
 impl Default for Settings {
@@ -27,6 +28,7 @@ impl Default for Settings {
             cwd: String::new(),
             backend: "codex".into(),
             model: String::new(),
+            reasoning_effort: "default".into(),
         }
     }
 }
@@ -141,6 +143,12 @@ pub fn dialog(ctx: &egui::Context, data: &mut Data, actions: &mut Vec<Action>) {
             &settings.backend,
             &settings.model,
         );
+        let reasoning_valid = data.model_catalogs.can_choose_reasoning(
+            destination.as_ref(),
+            &settings.backend,
+            &settings.model,
+            &settings.reasoning_effort,
+        );
         if editable && let Some(destination) = &destination {
             data.runtimes.render_status(ui, destination, actions);
         }
@@ -164,6 +172,9 @@ pub fn dialog(ctx: &egui::Context, data: &mut Data, actions: &mut Vec<Action>) {
         } else if runtime_valid && !model_valid {
             ui.label("Choose an available model in Run settings.");
         }
+        if runtime_valid && !reasoning_valid {
+            ui.label("Check the selected reasoning mode in Run settings.");
+        }
         let text = &data.saved.new_thread_text;
         if text.len() > MESSAGE_LIMIT {
             ui.label("Text limit: 256 KiB");
@@ -173,6 +184,7 @@ pub fn dialog(ctx: &egui::Context, data: &mut Data, actions: &mut Vec<Action>) {
             && destination.is_some()
             && runtime_valid
             && model_valid
+            && reasoning_valid
             && text.len() <= MESSAGE_LIMIT
             && (!text.trim().is_empty() || !data.saved.new_thread_files.is_empty());
         ui.horizontal(|ui| {
@@ -301,10 +313,13 @@ fn settings(
 
             if settings.backend != before_backend || settings.machine != before_machine {
                 settings.model.clear();
+                settings.reasoning_effort = "default".into();
             }
+            let before_model = settings.model.clone();
             ui.label("Model");
-            if !catalog.is_some_and(|catalog| catalog.available().any(|id| id == settings.backend))
-            {
+            let available =
+                catalog.is_some_and(|catalog| catalog.available().any(|id| id == settings.backend));
+            if !available {
                 ui.add_enabled(false, egui::Label::new("Choose a runtime"));
             } else if let Some(runtime) = Runtime::for_backend(&settings.backend) {
                 ui.vertical(|ui| {
@@ -312,7 +327,7 @@ fn settings(
                         ui,
                         width,
                         runtime,
-                        destination,
+                        destination.clone(),
                         &mut settings.model,
                         actions,
                     );
@@ -325,6 +340,27 @@ fn settings(
                 );
             }
             ui.end_row();
+            if settings.model != before_model {
+                settings.reasoning_effort = "default".into();
+            }
+            if available
+                && let Some(destination) = &destination
+                && crate::model_catalogs::supports_reasoning(&settings.backend)
+            {
+                ui.label("Reasoning");
+                ui.vertical(|ui| {
+                    catalogs.reasoning_picker(
+                        ui,
+                        Some(width),
+                        destination,
+                        &settings.backend,
+                        &settings.model,
+                        &mut settings.reasoning_effort,
+                        actions,
+                    )
+                });
+                ui.end_row();
+            }
         });
 }
 
@@ -349,15 +385,24 @@ impl Desktop {
                 &settings.backend,
                 &settings.model,
             )
+            || !self.data.model_catalogs.can_choose_reasoning(
+                Some(&destination),
+                &settings.backend,
+                &settings.model,
+                &settings.reasoning_effort,
+            )
         {
             return;
         }
         let id = new_id();
-        let spec = json!({
+        let mut spec = json!({
             "id": id, "thread_id": id, "backend": settings.backend,
             "cwd": settings.cwd, "model": settings.model, "prompt": self.data.saved.new_thread_text,
             "attachments": self.data.saved.new_thread_files,
         });
+        if settings.reasoning_effort != "default" {
+            spec["reasoning_effort"] = json!(settings.reasoning_effort);
+        }
         self.data.saved.new_thread_request = Some(id);
         self.data.new_conversation_issue = None;
         self.submit(Pending {

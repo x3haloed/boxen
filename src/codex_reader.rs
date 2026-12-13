@@ -179,7 +179,28 @@ pub fn models(binary: &str, owner: &str, execution: &Execution) -> Result<Value>
                     .as_str()
                     .filter(|s| !s.trim().is_empty() && s.len() <= 256)
                     .unwrap_or(model);
-                models.push(json!({"model":model,"label":label}));
+                let mut efforts = HashSet::new();
+                let reasoning_modes: Vec<_> = entry["supportedReasoningEfforts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|option| {
+                        let id = option["reasoningEffort"]
+                            .as_str()
+                            .filter(|id| *id != "default" && crate::reasoning::valid_name(id))?;
+                        efforts.insert(id).then(|| json!({
+                            "id":id,
+                            "description":option["description"].as_str().filter(|s| s.len() <= 1024)
+                        }))
+                    })
+                    .take(64)
+                    .collect();
+                models.push(json!({
+                    "model":model,"label":label,"is_default":entry["isDefault"] == true,
+                    "reasoning_default":entry["defaultReasoningEffort"].as_str()
+                        .filter(|id| crate::reasoning::valid_name(id)),
+                    "reasoning_modes":reasoning_modes
+                }));
                 if models.len() > 800 {
                     return Err("Codex model list exceeds its size bound".into());
                 }

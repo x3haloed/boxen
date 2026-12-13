@@ -650,6 +650,7 @@ impl Transcript {
                             "agentMessage" => "Agent",
                             "reasoning" => "Thinking",
                             "commandExecution" => "Command",
+                            "sleep" => "Sleep",
                             _ => ty,
                         };
                         let body = match ty {
@@ -663,6 +664,8 @@ impl Transcript {
                                 item["aggregatedOutput"].as_str().unwrap_or(""),
                             ]
                             .join("\n"),
+                            "sleep" if method == "item/completed" => "Codex finished waiting.".into(),
+                            "sleep" => "Codex paused this turn.".into(),
                             _ => display(item),
                         };
                         if !body.is_empty() || method == "item/completed" {

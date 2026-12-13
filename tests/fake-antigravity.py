@@ -84,6 +84,9 @@ for line in sys.stdin:
     elif method == 'session/set_config_option':
         option = next(option for option in opts if option['id'] == params['configId'])
         option['currentValue'] = params['value']
+        if params['sessionId'] == 'fixture-catalog' and option['id'] == 'model':
+            opts[1]['currentValue'] = 'medium'
+            opts[1]['options'] = [{'value': level, 'name': level} for level in ('medium', 'high')]
         send(id=ident, result={'configOptions': opts})
     elif method == 'session/close':
         assert params == {'sessionId': 'fixture-catalog'} and mcp is None

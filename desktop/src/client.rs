@@ -42,11 +42,12 @@ pub enum Update {
     Runtimes(Destination, u64, Result<crate::runtimes::Catalog, String>),
     RepoObserved(crate::model::ThreadKey, String, Result<Value, String>),
     ModelCatalog(
-        crate::model_catalogs::Runtime,
+        crate::model_catalogs::Query,
         Destination,
         u64,
         Result<crate::model_catalogs::Catalog, String>,
     ),
+    ThreadReasoning(crate::model::ThreadKey, Result<Value, String>),
     ToolApprovals(String, Result<Value, String>),
     Mail(crate::correspondence::MailUpdate),
     Files(crate::attachments::FileUpdate),
@@ -132,7 +133,7 @@ impl Client {
     }
     pub fn model_catalog(
         &self,
-        runtime: crate::model_catalogs::Runtime,
+        query: crate::model_catalogs::Query,
         destination: Destination,
         serial: u64,
         publisher: Publisher,
@@ -140,9 +141,12 @@ impl Client {
         let client = self.clone();
         std::thread::spawn(move || {
             let result = client
-                .operation(&destination, json!({"op":runtime.operation()}))
+                .operation(
+                    &destination,
+                    json!({"op":query.operation(), "model":query.model}),
+                )
                 .and_then(|value| serde_json::from_value(value).map_err(|error| error.to_string()));
-            publisher.send(Update::ModelCatalog(runtime, destination, serial, result));
+            publisher.send(Update::ModelCatalog(query, destination, serial, result));
         });
     }
     pub fn tool_approvals(&self, destination: Destination, args: Value, publisher: Publisher) {
@@ -591,14 +595,15 @@ mod tests {
         let local = client.local();
         let models = Bus::new(egui::Context::default());
         use crate::model_catalogs::Runtime;
-        client.model_catalog(Runtime::Codex, local.clone(), 1, models.publisher());
-        client.model_catalog(Runtime::Codex, dest.clone(), 2, models.publisher());
+        client.model_catalog(Runtime::Codex.into(), local.clone(), 1, models.publisher());
+        client.model_catalog(Runtime::Codex.into(), dest.clone(), 2, models.publisher());
         for _ in 0..2 {
-            let Update::ModelCatalog(Runtime::Codex, machine, _, result) =
+            let Update::ModelCatalog(query, machine, _, result) =
                 models.rx.recv_timeout(Duration::from_secs(12)).unwrap()
             else {
                 panic!("Expected a Codex catalog result");
             };
+            assert_eq!(query, Runtime::Codex.into());
             let prefix = if machine.key == local.key {
                 "local"
             } else {
@@ -609,20 +614,29 @@ mod tests {
             assert_eq!(catalog.models.len(), 2);
             assert_eq!(catalog.models[0].model, format!("{prefix}-primary"));
             assert_eq!(catalog.models[1].model, format!("{prefix}-secondary"));
+            let mut catalogs = crate::model_catalogs::Catalogs::default();
+            // Real local HTTP or authenticated peer transport delivered the catalog.
+            let serial = catalogs.begin(&Runtime::Codex.into(), &machine).unwrap();
+            catalogs.received(Runtime::Codex.into(), machine.clone(), serial, Ok(catalog));
+            assert!(catalogs.can_choose_reasoning(
+                Some(&machine), "codex", &format!("{prefix}-secondary"), "persistent",
+            ));
+            assert!(!catalogs.can_choose_reasoning(Some(&machine), "codex", "", "persistent"));
+            assert!(catalogs.can_choose_reasoning(Some(&machine), "codex", "", "ultra"));
         }
         for (runtime, expected) in [
             (Runtime::Antigravity, ["fixture-default", "fixture-model"]),
             (Runtime::Claude, ["fixture-default", "fixture-other"]),
         ] {
-            client.model_catalog(runtime, local.clone(), 3, models.publisher());
-            client.model_catalog(runtime, dest.clone(), 4, models.publisher());
+            client.model_catalog(runtime.into(), local.clone(), 3, models.publisher());
+            client.model_catalog(runtime.into(), dest.clone(), 4, models.publisher());
             for _ in 0..2 {
                 let Update::ModelCatalog(actual, machine, serial, result) =
                     models.rx.recv_timeout(Duration::from_secs(12)).unwrap()
                 else {
                     panic!("Expected a managed runtime catalog result");
                 };
-                assert_eq!(actual, runtime);
+                assert_eq!(actual, runtime.into());
                 if machine.key == local.key {
                     assert_eq!(serial, 3);
                     assert!(result.unwrap_err().contains("unavailable"));

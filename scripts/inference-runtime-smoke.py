@@ -245,6 +245,8 @@ with tempfile.TemporaryDirectory(prefix='boxen-runtime-') as temp:
         assert api({'op':'runtime_info'})['backends'][1]['configured']
         log=directory/'runtime-log.jsonl';api({'op':'log_file','path':str(log),'filter':{'targets':['runtime'],'events':['inference.']}})
         run_id=secrets.token_hex(32)
+        modes = api({"op": "openrouter_reasoning_modes"})["reasoning_modes"]
+        assert {"none", "minimal", "low", "medium", "high", "xhigh", "max"} == {m["id"] for m in modes}
         spec={'id':run_id,'thread_id':run_id,'backend':'openrouter','model':'fixture','cwd':temp,
               'prompt':'WAIT_EFFECT','reasoning_effort':'low'}
         before=len(observed)

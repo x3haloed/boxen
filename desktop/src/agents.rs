@@ -111,12 +111,13 @@ impl State {
         p.runs_error.as_deref().or(p.metadata_error.as_deref())
     }
 
-    pub fn access_saved(&mut self, key: &ThreadKey, updated: &Value) {
+    pub fn setting_saved(&mut self, key: &ThreadKey, updated: &Value) {
         if let Some(p) = self.peers.get_mut(&key.peer)
             && let Some(row) = p.residents.iter_mut().find(|r| r["id"] == key.id)
             && updated["revision"].as_u64() >= row["revision"].as_u64()
         {
             row["access"] = updated["access"].clone();
+            row["reasoning_effort"] = updated["reasoning_effort"].clone();
             row["revision"] = updated["revision"].clone();
         }
     }
@@ -696,10 +697,10 @@ pub fn panel(ui: &mut egui::Ui, data: &Data, actions: &mut Vec<Action>) {
                         });
                         if clicked {header.toggle();}
                         header.body(|ui| {
-                            for r in g.residents {resident_row(ui, p, r, destination,actions);}
+                            for r in g.residents {resident_row(ui, p, r, destination, &data.model_catalogs, actions);}
                         });
                     } else {
-                        resident_row(ui, p, g.residents[0], destination,actions);
+                        resident_row(ui, p, g.residents[0], destination, &data.model_catalogs, actions);
                     }
                 }
             }
@@ -711,6 +712,7 @@ fn resident_row(
     p: &Peer,
     r: &Value,
     dest: &Destination,
+    catalogs: &crate::model_catalogs::Catalogs,
     actions: &mut Vec<Action>,
 ) {
     let id = r["id"].as_str().unwrap_or_default();
@@ -770,6 +772,42 @@ fn resident_row(
                     }
                 });
             });
+    }
+    let backend = r["backend"].as_str().unwrap_or_default();
+    if crate::model_catalogs::supports_reasoning(backend)
+        && let Some(revision) = r["revision"].as_u64()
+    {
+        let model = r["model"].as_str().unwrap_or_default();
+        let current = r["reasoning_effort"].as_str().unwrap_or("default");
+        ui.push_id((&dest.key, id, "resident-reasoning"), |ui| {
+            ui.menu_button(
+                format!(
+                    "Reasoning · {}",
+                    crate::model_catalogs::reasoning_label(current)
+                ),
+                |ui| {
+                    ui.label("Reasoning for future activations");
+                    let mut selected = current.to_owned();
+                    catalogs.reasoning_picker(
+                        ui,
+                        None,
+                        dest,
+                        backend,
+                        model,
+                        &mut selected,
+                        actions,
+                    );
+                    if selected != current {
+                        actions.push(Action::Mail(crate::correspondence::MailAction::Reasoning(
+                            key.clone(),
+                            revision,
+                            selected,
+                        )));
+                        ui.close();
+                    }
+                },
+            );
+        });
     }
 }
 #[cfg(test)]
@@ -838,10 +876,16 @@ mod tests {
         });
         data.agents.metadata(
             "p",
-            &Ok(vec![json!({"id":"resident","name":"A resident","access":"full","revision":8,"access_modes":[{"id":"full","label":"Full access"},{"id":"ask","label":"Ask for approval"}]})]),
+            &Ok(vec![json!({"id":"resident","name":"A resident","backend":"codex","model":"fixture","access":"full","revision":8,"access_modes":[{"id":"full","label":"Full access"},{"id":"ask","label":"Ask for approval"}]})]),
             Ok(json!({"definitions":[]})),
             Ok(json!({"incidents":[]})),
         );
+        let destination = data.saved.destinations[0].clone();
+        let query = crate::model_catalogs::Runtime::Codex.into();
+        let serial = data.model_catalogs.begin(&query, &destination).unwrap();
+        data.model_catalogs.received(query, destination, serial, Ok(serde_json::from_value(json!({
+            "models":[{"model":"fixture","label":"Fixture","reasoning_modes":[{"id":"persistent"}]}]
+        })).unwrap()));
         let ctx = egui::Context::default();
         let mut time = 0.;
         let mut frame = |events| {
@@ -946,6 +990,10 @@ mod tests {
         assert!(click("Access · Full access").is_empty());
         assert!(
             matches!(&click("Ask for approval")[..], [Action::Mail(crate::correspondence::MailAction::Access(k,8,mode))] if k.id=="resident" && k.peer=="p" && mode=="ask")
+        );
+        assert!(click("Reasoning · Default").is_empty());
+        assert!(
+            matches!(&click("Persistent")[..], [Action::Mail(crate::correspondence::MailAction::Reasoning(k,8,mode))] if k.id=="resident" && k.peer=="p" && mode=="persistent")
         );
     }
     #[test]

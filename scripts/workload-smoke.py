@@ -195,13 +195,18 @@ with DaemonCluster(extra_args=["--codex", str(fixture)], env=env, prefix="boxen-
         def reasoning(thread, **patch):
             return request({"op": "thread_reasoning", "id": thread, **({"patch": patch} if patch else {})})
 
+        models = request({"op": "codex_models"})["models"]
+        assert [m["model"] for m in models] == ["fixture-primary", "fixture-secondary"]
+        assert models[0]["is_default"] and models[0]["reasoning_default"] == "medium"
+        assert [mode["id"] for mode in models[0]["reasoning_modes"]] == ["medium", "ultra"]
+        assert models[1]["reasoning_modes"] == [{"id": "persistent", "description": "Long-running work"}]
         initial = {**spec("EXPECT_EFFORT:low"), "reasoning_effort": "low"}
         first = request({"op": "start", "spec": initial})
         assert collect(initial["id"])[1]["status"] == "completed"
         thread = initial["thread_id"]
         initial_setting = reasoning(thread)
         assert initial_setting["reasoning_effort"] == "low"
-        saved = reasoning(thread, expected_version=initial_setting["version"], reasoning_effort="high")
+        saved = reasoning(thread, expected_version=initial_setting["version"], reasoning_effort="persistent")
         try:
             reasoning(thread, expected_version=initial_setting["version"], reasoning_effort="medium")
             raise AssertionError("stale settings write accepted")
@@ -209,8 +214,8 @@ with DaemonCluster(extra_args=["--codex", str(fixture)], env=env, prefix="boxen-
             assert b"version conflict" in error.read()
         assert reasoning(thread) == saved
         assert request({"op": "start", "spec": initial})["record"] == first["record"]
-        follow = spec("EXPECT_EFFORT:high", thread)
-        assert request({"op": "start", "spec": follow})["record"]["reasoning_effort"] == "high"
+        follow = spec("EXPECT_EFFORT:persistent", thread)
+        assert request({"op": "start", "spec": follow})["record"]["reasoning_effort"] == "persistent"
         _, completed = collect(follow["id"])
         assert completed["status"] == "completed"
         assert completed["backend_thread"] == collect(initial["id"])[1]["backend_thread"]
@@ -231,8 +236,8 @@ with DaemonCluster(extra_args=["--codex", str(fixture)], env=env, prefix="boxen-
             return state
         resident_first = activate("medium")
         r = request({"op": "resident_update", "id": r["id"], "patch": {
-                     "expected_revision": r["revision"], "reasoning_effort": "high"}})
-        assert activate("high")["backend_thread"] == resident_first["backend_thread"]
+                     "expected_revision": r["revision"], "reasoning_effort": "persistent"}})
+        assert activate("persistent")["backend_thread"] == resident_first["backend_thread"]
         print("PASS Codex reasoning effort for new, updated and reset threads and revisioned residents")
 
         phase_dir=pathlib.Path(temporary)/"startup-phases"

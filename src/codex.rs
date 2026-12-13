@@ -909,6 +909,16 @@ pub fn execute(
     if let Some(browser) = &browser {
         params["config"]["mcp_servers.boxen_browser"] = browser.config();
     }
+    // Codex can constrain turn effort to the effort used when loading the thread.
+    if let Some(effort) = crate::reasoning::requested(record.reasoning_effort.as_deref()) {
+        params["config"]["model_reasoning_effort"] = json!(effort);
+        run.diagnostic(
+            Level::Debug,
+            "backend.reasoning_load_requested",
+            || json!({"reasoning_effort":effort}),
+            || Value::Null,
+        );
+    }
     if !spec.model.is_empty() {
         params["model"] = json!(spec.model);
     }

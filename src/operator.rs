@@ -304,7 +304,16 @@ pub fn operation(jobs: &Arc<Jobs>, actor: &str, request: &Value) -> Result<Value
                 None => Ok(jobs.runtime_info()),
             },
             "codex_models" => jobs.codex_models(actor),
-            "antigravity_models" => jobs.antigravity_models(actor),
+            "antigravity_models" => {
+                let model = match request.get("model").filter(|model| !model.is_null()) {
+                    Some(model) => model.as_str().filter(|s| s.len() <= 256).ok_or(
+                        "Antigravity model selection requires a model ID of at most 256 bytes",
+                    )?,
+                    None => "",
+                };
+                jobs.antigravity_models(actor, model)
+            }
+            "openrouter_reasoning_modes" => Ok(jobs.openrouter_reasoning_modes(actor)),
             "claude_models" => jobs.claude_models(actor),
             "messaging" => {
                 let args = &request["args"];

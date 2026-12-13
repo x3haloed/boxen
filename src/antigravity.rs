@@ -311,7 +311,7 @@ fn collect_models(
     Ok(())
 }
 
-pub fn models(command: Command, cwd: &Path, owner: &str) -> Result<Value> {
+pub fn models(command: Command, cwd: &Path, owner: &str, chosen_model: &str) -> Result<Value> {
     let deadline = Instant::now() + Duration::from_secs(8);
     let (_process, mut rpc) = Rpc::launch(command, cwd, DiagnosticScope::Catalog(owner.into()))?;
     let capabilities = rpc.initialize(deadline)?;
@@ -321,6 +321,34 @@ pub fn models(command: Command, cwd: &Path, owner: &str) -> Result<Value> {
         .as_str()
         .filter(|id| !id.is_empty() && id.len() <= 256)
         .ok_or("Antigravity returned an invalid catalog session ID")?;
+    let catalog = (|| {
+        let mut options = session["configOptions"].clone();
+        if !chosen_model.is_empty() {
+            select(&mut rpc, id, &mut options, "model", chosen_model, deadline)?;
+        }
+        let model =
+            config(&options, "model").ok_or("Antigravity catalog session has no model selector")?;
+        let mut models = Vec::new();
+        collect_models(&model["options"], &mut models, &mut HashSet::new())?;
+        let mut modes = Vec::new();
+        if let Some(reasoning) = config(&options, "thought_level") {
+            let mut choices = Vec::new();
+            collect_models(&reasoning["options"], &mut choices, &mut HashSet::new())?;
+            modes.extend(choices.into_iter().filter_map(|choice| {
+                let id = choice["model"]
+                    .as_str()
+                    .filter(|id| *id != "default" && crate::reasoning::valid_name(id))?;
+                Some(json!({"id":id,"label":choice["label"]}))
+            }));
+        }
+        for entry in &mut models {
+            if entry["model"] == model["currentValue"] {
+                entry["is_default"] = json!(chosen_model.is_empty());
+                entry["reasoning_modes"] = json!(modes);
+            }
+        }
+        Ok(json!({"models":models}))
+    })();
     if !capabilities["sessionCapabilities"]["close"].is_null() {
         let close = rpc
             .setup_until("session/close", json!({"sessionId":id}), deadline)
@@ -335,14 +363,17 @@ pub fn models(command: Command, cwd: &Path, owner: &str) -> Result<Value> {
             || json!({"session_id":id,"confirmed":close.is_ok()}),
         );
     }
-    let mut models = Vec::new();
-    let model = config(&session["configOptions"], "model")
-        .ok_or("Antigravity catalog session has no model selector")?;
-    collect_models(&model["options"], &mut models, &mut HashSet::new())?;
-    Ok(json!({"models":models}))
+    catalog
 }
 
-fn select(rpc: &mut Rpc, session: &str, options: &mut Value, key: &str, value: &str) -> Result<()> {
+fn select(
+    rpc: &mut Rpc,
+    session: &str,
+    options: &mut Value,
+    key: &str,
+    value: &str,
+    deadline: Instant,
+) -> Result<()> {
     let option =
         config(options, key).ok_or_else(|| format!("Antigravity session has no {key} selector"))?;
     if !offered(&option["options"], value) {
@@ -351,9 +382,10 @@ fn select(rpc: &mut Rpc, session: &str, options: &mut Value, key: &str, value: &
         );
     }
     if option["currentValue"] != value {
-        let selected = rpc.setup(
+        let selected = rpc.setup_until(
             "session/set_config_option",
             json!({"sessionId":session,"configId":key,"value":value}),
+            deadline,
         )?;
         *options = result(&selected, "session/set_config_option")?["configOptions"].clone();
         if config(options, key).is_none_or(|option| option["currentValue"] != value) {
@@ -897,10 +929,24 @@ pub fn execute(
             .ok_or("Antigravity returned an invalid session ID")?;
         let mut options = state["configOptions"].clone();
         if !spec.model.is_empty() {
-            select(&mut rpc, &id, &mut options, "model", &spec.model)?;
+            select(
+                &mut rpc,
+                &id,
+                &mut options,
+                "model",
+                &spec.model,
+                Instant::now() + SETUP_TIMEOUT,
+            )?;
         }
         if let Some(level) = crate::reasoning::requested(record.reasoning_effort.as_deref()) {
-            select(&mut rpc, &id, &mut options, "thought_level", level)?;
+            select(
+                &mut rpc,
+                &id,
+                &mut options,
+                "thought_level",
+                level,
+                Instant::now() + SETUP_TIMEOUT,
+            )?;
         }
         Ok((id, options, rebuild))
     })();

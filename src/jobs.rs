@@ -1985,6 +1985,7 @@ impl History {
 }
 
 struct ModelCatalogCache {
+    model: String,
     execution: crate::execution::Execution,
     binary: PathBuf,
     fetched: Instant,
@@ -2001,7 +2002,8 @@ struct RunLaunch {
     resume: Option<String>,
 }
 
-struct CatalogMeta {
+struct CatalogMeta<'a> {
+    model: &'a str,
     event: &'static str,
     busy_error: &'static str,
     desktop_error: &'static str,
@@ -3100,7 +3102,7 @@ impl Jobs {
         &self,
         owner: &str,
         cache: &Mutex<Option<ModelCatalogCache>>,
-        meta: CatalogMeta,
+        meta: CatalogMeta<'_>,
         resolve_binary: impl FnOnce(&crate::execution::Execution) -> Result<PathBuf>,
         fetch: impl FnOnce(std::process::Command, &Path) -> Result<Value>,
     ) -> Result<Value> {
@@ -3113,6 +3115,7 @@ impl Jobs {
             if let Some(catalog) = &*cached
                 && catalog.execution == execution
                 && catalog.binary == binary
+                && catalog.model == meta.model
                 && catalog.fetched.elapsed() < Duration::from_secs(60)
             {
                 return Ok(catalog.models.clone());
@@ -3129,6 +3132,7 @@ impl Jobs {
             execution.own_managed_path(&cwd)?;
             let models = fetch(execution.command(&binary), &cwd)?;
             *cached = Some(ModelCatalogCache {
+                model: meta.model.to_owned(),
                 execution,
                 binary,
                 fetched: Instant::now(),
@@ -3138,6 +3142,22 @@ impl Jobs {
         })();
         Self::log_model_catalog(owner, meta.event, &result);
         result
+    }
+
+    pub fn openrouter_reasoning_modes(&self, owner: &str) -> Value {
+        let modes = crate::reasoning::OPENROUTER_EFFORTS;
+        logging::record(
+            Level::Debug,
+            Target::Runtime,
+            "openrouter.reasoning_modes",
+            Context::peer(owner),
+            || json!({"count":modes.len()}),
+            || Value::Null,
+        );
+        json!({
+            "models": [],
+            "reasoning_modes": modes.iter().map(|id| json!({"id":id})).collect::<Vec<_>>()
+        })
     }
 
     pub fn codex_models(&self, owner: &str) -> Result<Value> {
@@ -3159,11 +3179,12 @@ impl Jobs {
         result
     }
 
-    pub fn antigravity_models(&self, owner: &str) -> Result<Value> {
+    pub fn antigravity_models(&self, owner: &str, model: &str) -> Result<Value> {
         self.cached_model_catalog(
             owner,
             &self.antigravity_catalog,
             CatalogMeta {
+                model,
                 event: "antigravity_models.lookup",
                 busy_error: "An Antigravity model lookup is already running on this machine",
                 desktop_error: "Antigravity model lookup becomes available when the configured account has a macOS login session",
@@ -3182,7 +3203,7 @@ impl Jobs {
                 );
                 binary.ok_or_else(|| crate::antigravity::UNAVAILABLE.into())
             },
-            |command, cwd| crate::antigravity::models(command, cwd, owner),
+            |command, cwd| crate::antigravity::models(command, cwd, owner, model),
         )
     }
 
@@ -3191,6 +3212,7 @@ impl Jobs {
             owner,
             &self.claude_catalog,
             CatalogMeta {
+                model: "",
                 event: "claude_models.lookup",
                 busy_error: "A Claude Code model lookup is already running on this machine",
                 desktop_error: "Claude Code model lookup becomes available when the configured account has a macOS login session",

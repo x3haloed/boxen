@@ -149,6 +149,8 @@ with tempfile.TemporaryDirectory(prefix='boxen-acp-smoke-') as temp:
         assert not runtime(local=True)['configured']
         expected_models = {'models': [{'model': name, 'label': name}
                                       for name in ('fixture-default', 'fixture-model')]}
+        expected_models['models'][0].update(is_default=True, reasoning_modes=[
+            {'id': level, 'label': level} for level in ('low', 'high')])
         assert api({'op': 'antigravity_models'}) == expected_models
         assert api({'op': 'antigravity_models'}) == expected_models
         assert (paths[1] / 'antigravity-model-catalog' / 'catalog-opened').read_text() == 'open\n'
@@ -161,6 +163,10 @@ with tempfile.TemporaryDirectory(prefix='boxen-acp-smoke-') as temp:
             (install_dir / 'agy').unlink()
             assert runtime()['configured']
             print('PASS running daemon discovers the standard installation and prefers a usable PATH entry')
+        selected = api({'op': 'antigravity_models', 'model': 'fixture-model'})['models']
+        assert 'reasoning_modes' not in selected[0]
+        assert [mode['id'] for mode in selected[1]['reasoning_modes']] == ['medium', 'high']
+        assert api({'op': 'antigravity_models'}) == expected_models
         assert api({'op': 'list'}) == []
         print('PASS authenticated Antigravity catalog, grouped models, native close, cache and no accepted run')
         request_id = uid()

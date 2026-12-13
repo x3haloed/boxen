@@ -49,6 +49,14 @@ fn next_run_settings(
             .clicked()
     {
         data.editing_thread_settings = Some((key.clone(), settings_for(data, key)));
+        if crate::model_catalogs::supports_reasoning(backend)
+            && !matches!(
+                data.thread_reasoning.get(key),
+                Some(ReasoningSetting::Loading { .. })
+            )
+        {
+            data.thread_reasoning.remove(key);
+        }
     }
     if data
         .editing_thread_settings
@@ -136,10 +144,20 @@ fn next_run_settings(
                 );
                 true
             };
+            if crate::model_catalogs::supports_reasoning(backend) {
+                ui.separator();
+                future_reasoning(ui, data, key, &settings, actions);
+            }
             ui.horizontal(|ui| {
                 (
                     ui.button("Cancel").clicked(),
-                    ui.add_enabled(target_valid && model_valid, egui::Button::new("Done"))
+                    ui.add_enabled(
+                        target_valid && model_valid && !matches!(
+                            data.thread_reasoning.get(key),
+                            Some(ReasoningSetting::Loading { saving: true })
+                        ),
+                        egui::Button::new("Done"),
+                    )
                         .clicked(),
                 )
             })
@@ -156,6 +174,77 @@ fn next_run_settings(
         }
     } else if !modal.inner.0 && !modal.should_close() {
         data.editing_thread_settings = Some((key.clone(), settings));
+    }
+}
+
+#[derive(Debug)]
+pub enum ReasoningSetting {
+    Loading { saving: bool },
+    Ready { setting: Value, selected: String },
+    Failed(String),
+}
+
+impl ReasoningSetting {
+    pub fn received(result: Result<Value, String>) -> Self {
+        match result {
+            Ok(setting) => Self::Ready {
+                selected: setting["reasoning_effort"]
+                    .as_str()
+                    .unwrap_or("default")
+                    .into(),
+                setting,
+            },
+            Err(error) => Self::Failed(error),
+        }
+    }
+}
+
+fn future_reasoning(
+    ui: &mut egui::Ui,
+    data: &mut Data,
+    key: &ThreadKey,
+    settings: &RunSettings,
+    actions: &mut Vec<Action>,
+) {
+    let destination = view::destination(data, settings.target.as_deref().unwrap_or(&key.peer));
+    ui.label("Reasoning for future runs");
+    match data.thread_reasoning.get_mut(key) {
+        None => actions.push(Action::ThreadReasoning(key.clone(), None)),
+        Some(ReasoningSetting::Loading { saving }) => {
+            ui.spinner().on_hover_text(if *saving {
+                "Saving reasoning"
+            } else {
+                "Checking reasoning setting"
+            });
+        }
+        Some(ReasoningSetting::Failed(error)) => {
+            ui.label(error.as_str());
+            if ui.button("Check saved reasoning").clicked() {
+                actions.push(Action::ThreadReasoning(key.clone(), None));
+            }
+        }
+        Some(ReasoningSetting::Ready { setting, selected }) => {
+            let backend = setting["backend"].as_str().unwrap_or_default();
+            let model = settings.model.as_deref()
+                .unwrap_or_else(|| setting["model"].as_str().unwrap_or_default());
+            let current = setting["reasoning_effort"].as_str().unwrap_or("default");
+            data.model_catalogs.reasoning_picker(
+                ui, Some(210.), &destination, backend, model, selected, actions,
+            );
+            if *selected != current
+                && let Some(version) = setting["version"].as_str()
+                && ui.add_enabled(
+                    data.model_catalogs.can_choose_reasoning(
+                        Some(&destination), backend, model, selected,
+                    ),
+                    egui::Button::new("Save reasoning"),
+                ).clicked()
+            {
+                actions.push(Action::ThreadReasoning(key.clone(), Some(json!({
+                    "expected_version":version, "reasoning_effort":selected
+                }))));
+            }
+        }
     }
 }
 
@@ -232,6 +321,32 @@ fn start_receipt(ui: &mut egui::Ui, number: usize, refused_update: Option<&str>)
 }
 
 impl Desktop {
+    pub fn thread_reasoning(&mut self, key: ThreadKey, patch: Option<Value>) {
+        if matches!(
+            self.data.thread_reasoning.get(&key),
+            Some(ReasoningSetting::Loading { .. })
+        ) {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let destination = view::destination(&self.data, &key.peer);
+        let publisher = self.bus.publisher();
+        let mut request = json!({"op":"thread_reasoning","id":key.id});
+        let saving = patch.is_some();
+        if let Some(patch) = patch {
+            request["patch"] = patch;
+        }
+        self.data
+            .thread_reasoning
+            .insert(key.clone(), ReasoningSetting::Loading { saving });
+        std::thread::spawn(move || {
+            let result = client.operation(&destination, request);
+            publisher.send(Update::ThreadReasoning(key, result));
+        });
+    }
+
     pub fn move_conversation(&mut self, key: ThreadKey, settings: RunSettings) {
         let Some(target) = settings.target.as_deref() else {
             return;
@@ -911,6 +1026,14 @@ pub fn title_status(ui: &mut egui::Ui, data: &mut Data, key: &ThreadKey, actions
     ui.label(egui::RichText::new(&backend).monospace().size(10.5).weak());
     crate::console_style::dot(ui, status_color).on_hover_text(status);
     if open_settings {
+        if crate::model_catalogs::supports_reasoning(&backend)
+            && !matches!(
+                data.thread_reasoning.get(key),
+                Some(ReasoningSetting::Loading { .. })
+            )
+        {
+            data.thread_reasoning.remove(key);
+        }
         data.editing_thread_settings = Some((key.clone(), settings_for(data, key)));
     }
 }
@@ -2025,7 +2148,7 @@ mod tests {
             let (_, actions) = click(&mut frame, choose);
             assert!(actions.iter().any(|action| matches!(action,
             Action::LoadModelCatalog(actual, target)
-                if *actual == runtime && target.key == destination.key && target.address == destination.address)));
+                if *actual == runtime.into() && target.key == destination.key && target.address == destination.address)));
         }
     }
 

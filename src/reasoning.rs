@@ -1,27 +1,25 @@
 //! Requested reasoning effort. The runtimes remain the authorities on model support.
 use crate::Result;
 
+pub const OPENROUTER_EFFORTS: &[&str] =
+    &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+pub fn valid_name(effort: &str) -> bool {
+    !effort.is_empty()
+        && effort.len() <= 64
+        && effort
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
 pub fn validate(backend: &str, effort: &str) -> Result<()> {
     if effort == "default" {
         return Ok(());
     }
     use crate::runtime::Backend;
-    let valid_name = !effort.is_empty()
-        && effort.len() <= 64
-        && effort
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
     match Backend::parse(backend) {
-        Ok(Backend::Codex) if valid_name => Ok(()),
-        Ok(Backend::Antigravity) if valid_name => Ok(()),
-        Ok(Backend::OpenRouter)
-            if matches!(
-                effort,
-                "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
-            ) =>
-        {
-            Ok(())
-        }
+        Ok(Backend::Codex | Backend::Antigravity) if valid_name(effort) => Ok(()),
+        Ok(Backend::OpenRouter) if OPENROUTER_EFFORTS.contains(&effort) => Ok(()),
         Ok(Backend::Codex) => Err("Codex reasoning effort requires a model-advertised name of 1–64 lowercase letters, digits, underscores or hyphens, or default".into()),
         Ok(Backend::Antigravity) => Err("Antigravity thinking level requires a model-advertised name of 1–64 lowercase letters, digits, underscores or hyphens, or default".into()),
         Ok(Backend::OpenRouter) => Err("OpenRouter reasoning effort accepts default, none, minimal, low, medium, high, xhigh or max; model and provider support vary".into()),

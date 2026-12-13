@@ -63,7 +63,7 @@ struct OperatorInbox {
     error: Option<String>,
 }
 pub enum MailUpdate {
-    Access(ThreadKey, Result<Value, String>),
+    ResidentSetting(ThreadKey, &'static str, Result<Value, String>),
     OperatorInbox {
         key: ThreadKey,
         request_id: String,
@@ -100,6 +100,7 @@ pub enum MailUpdate {
 }
 pub enum MailAction {
     Access(ThreadKey, u64, String),
+    Reasoning(ThreadKey, u64, String),
     Open(ThreadKey, bool),
     Pin(Pane),
     New,
@@ -354,17 +355,17 @@ impl Mailbox {
 impl Desktop {
     pub(crate) fn mail_update(&mut self, update: MailUpdate) {
         match update {
-            MailUpdate::Access(key, result) => {
+            MailUpdate::ResidentSetting(key, setting, result) => {
                 self.data.notice = match result {
                     Ok(r) => {
-                        self.data.agents.access_saved(&key, &r);
+                        self.data.agents.setting_saved(&key, &r);
                         format!(
-                            "Access saved for future activations · revision {}",
+                            "{setting} saved for future activations · revision {}",
                             r["revision"]
                         )
                     }
                     Err(e) => format!(
-                        "Access change unconfirmed. Check the latest revision before retrying. {e}"
+                        "{setting} change unconfirmed. Check the latest revision before retrying. {e}"
                     ),
                 };
             }
@@ -562,21 +563,37 @@ impl Desktop {
             }
         }
     }
+    fn save_resident_setting(&mut self, key: ThreadKey, label: &'static str, patch: Value) {
+        let Some(client) = self.client.clone() else {
+            self.data.notice = "Daemon unavailable".into();
+            return;
+        };
+        let destination = crate::conversation::destination(&self.data, &key.peer);
+        let publisher = self.bus.publisher();
+        self.data.notice = format!("Saving resident {}…", label.to_lowercase());
+        std::thread::spawn(move || {
+            let result = client.operation(
+                &destination,
+                json!({"op":"resident_update","id":key.id,"patch":patch}),
+            );
+            publisher.send(Update::Mail(MailUpdate::ResidentSetting(
+                key, label, result,
+            )));
+        });
+    }
+
     pub(crate) fn mail_action(&mut self, action: MailAction) {
         match action {
-            MailAction::Access(key, revision, access) => {
-                let Some(client) = self.client.clone() else {
-                    self.data.notice = "Daemon unavailable".into();
-                    return;
-                };
-                let destination = crate::conversation::destination(&self.data, &key.peer);
-                let publisher = self.bus.publisher();
-                self.data.notice = "Saving resident access…".into();
-                std::thread::spawn(move || {
-                    let result=client.operation(&destination,json!({"op":"resident_update","id":key.id,"patch":{"expected_revision":revision,"access":access}}));
-                    publisher.send(Update::Mail(MailUpdate::Access(key, result)));
-                });
-            }
+            MailAction::Access(key, revision, access) => self.save_resident_setting(
+                key,
+                "Access",
+                json!({"expected_revision":revision,"access":access}),
+            ),
+            MailAction::Reasoning(key, revision, effort) => self.save_resident_setting(
+                key,
+                "Reasoning",
+                json!({"expected_revision":revision,"reasoning_effort":effort}),
+            ),
             MailAction::OperatorInbox(key, after) => {
                 let Some(client) = self.client.clone() else {
                     return;
